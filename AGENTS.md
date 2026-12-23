@@ -15,10 +15,14 @@ The canonical display name for this tool inside `open-mcp` is **Board** (shown a
 
 ---
 
-## Step 1: Check Prerequisites & Clone
-Choose **Option A (Node + pnpm, fastest)** or **Option B (Docker, universal fallback for Windows Docker Desktop, macOS, Linux, and NAS)**.
-- **Option A:** Node.js 20+ and `pnpm` (`corepack enable` if `pnpm` is missing).
-- **Option B:** Docker + Docker Compose.
+## Step 1: Check & Install Prerequisites, Then Clone
+Check what is already installed on the target machine first, and **install any missing prerequisite automatically** before cloning or building:
+1. Check `git --version`, `node -v` (must be `v20+`), and `pnpm -v` (for **Option A**, fastest), or `docker --version` and `docker compose version` (for **Option B**, universal fallback for Windows Docker Desktop, macOS, Linux, and NAS).
+2. If **Option A** tools are missing or Node is older than 20, install them for the host OS (ask the user only if an installer requires an interactive approval/UAC prompt):
+   - **Windows (PowerShell):** `winget install -e --id OpenJS.NodeJS.LTS` and `winget install -e --id Git.Git` (restart the shell so `PATH` updates), then `corepack enable` (or `npm install -g pnpm`).
+   - **macOS:** `brew install node@22 git` (or download LTS from nodejs.org if Homebrew is unavailable), then `corepack enable` (or `npm install -g pnpm`).
+   - **Linux (Debian/Ubuntu):** install Node 22 LTS via NodeSource (`curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash - && sudo apt-get install -y nodejs git`), or via `nvm`, then `corepack enable` (or `npm install -g pnpm`).
+3. If Node cannot be installed or the user prefers containers, fall back to **Option B (Docker + Docker Compose)**.
 
 **If the repository is private:** authenticate first with one of:
 - GitHub CLI: `gh repo clone <owner>/open-mcp`
