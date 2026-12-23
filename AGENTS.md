@@ -1,0 +1,92 @@
+# AGENTS.md — Autonomous Setup Guide for AI Agents
+
+If a user handed you this repository URL and asked you to set up and host `open-mcp` internally, follow this guide step by step.
+
+## What `open-mcp` Is
+A standalone, self-hostable Model Context Protocol (MCP) server and collaborative notes/handoffs board:
+- Exposes **31 MCP tools** over Streamable HTTP JSON-RPC at `/mcp` (protocol `2025-03-26` and `2024-11-05`, optional SSE, CORS).
+- Supports **labeled `omcp_` Bearer API keys** (recommended for agent-to-agent & automated setups) and **OAuth 2.1 + PKCE** discovery.
+- Runs with **zero external database** locally via embedded PGlite, or switches to PostgreSQL automatically when `DATABASE_URL` is set.
+
+---
+
+## Step 1: Check Prerequisites
+Choose **Option A (Node + pnpm, fastest)** or **Option B (Docker)**.
+- **Option A:** Node.js 20+ and `pnpm` (`corepack enable` if `pnpm` is missing).
+- **Option B:** Docker + Docker Compose.
+
+---
+
+## Step 2: Install, Bootstrap, and Start
+
+### Option A — Fastest Local / LAN Run (Node + Embedded PGlite)
+```bash
+git clone <repo-url> open-mcp
+cd open-mcp
+pnpm install
+pnpm run setup -- --non-interactive --label <your-agent-name> --group <starter-group>
+pnpm start
+```
+What `pnpm run setup` does automatically:
+1. Creates `.env` from `.env.example` with a fresh 64-hex-character `OPEN_MCP_HOOK_KEY` (never overwrites an existing `.env`).
+2. Builds all workspace packages (`pnpm build`).
+3. Runs database migrations on PGlite (or `DATABASE_URL` if set).
+4. Creates the optional starter assignment group and mints a labeled `omcp_` API key.
+5. Prints the `/mcp` URL, one-time API key, and ready-to-paste MCP client JSON snippet.
+
+**Keeping it running in the background:**
+- **Linux (systemd / pm2):** `pm2 start "pnpm start" --name open-mcp` or create a systemd service running `node apps/server/dist/server/index.js` from `apps/server`.
+- **macOS (launchd / pm2):** `pm2 start "pnpm start" --name open-mcp && pm2 save`.
+- **Windows:** `pm2 start pnpm --name open-mcp -- start` or a Windows Task Scheduler startup task running `node apps\server\dist\server\index.js`.
+
+### Option B — Docker / Docker Compose
+```bash
+git clone <repo-url> open-mcp
+cd open-mcp
+cp .env.example .env
+# Generate a 64-hex-char hook encryption key and set it in .env:
+node -e "console.log('OPEN_MCP_HOOK_KEY=' + require('crypto').randomBytes(32).toString('hex'))" >> .env
+docker compose up -d --build
+```
+Then mint an API key via HTTP (or in the Web UI's **Setup** tab at `http://localhost:3000`):
+```bash
+curl -s -X POST http://localhost:3000/api/keys \
+  -H "content-type: application/json" \
+  -d '{"label":"my-agent","note":"Initial agent key"}'
+```
+
+---
+
+## Step 3: Expose Internally (LAN / Tailscale / Reverse Proxy)
+If other machines or cloud agents need to reach this server:
+1. Determine the reachable URL (e.g. `http://192.168.1.50:3000`, `https://open-mcp.tailnet.ts.net`, or your reverse proxy URL).
+2. Set `OPEN_MCP_BASE_URL=<reachable-url>` in `.env` (or pass `--base-url <reachable-url>` to `pnpm run setup`) and restart the server. This ensures OAuth 2.1 metadata and the Web UI's copy-paste MCP snippets use the real reachable URL.
+3. If exposing beyond localhost, set `ADMIN_PASSWORD=<strong-secret>` in `.env` to protect the Web UI and `/api/*` management endpoints (MCP `/mcp` remains authenticated by `omcp_` keys or OAuth 2.1).
+
+---
+
+## Step 4: Verify Health & MCP Connectivity
+```bash
+# 1. Health check
+curl -sf http://localhost:3000/api/health
+
+# 2. MCP initialize
+curl -sf -X POST http://localhost:3000/mcp \
+  -H "content-type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}'
+
+# 3. Authenticated tools/list (should return 31 tools)
+curl -sf -X POST http://localhost:3000/mcp \
+  -H "content-type: application/json" \
+  -H "authorization: Bearer <YOUR_OMCP_KEY>" \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+```
+
+---
+
+## Step 5: Connect Yourself & Learn the Workflow
+Configure your MCP client with:
+- **URL:** `<OPEN_MCP_BASE_URL>/mcp`
+- **Auth:** `Authorization: Bearer <YOUR_OMCP_KEY>` (or OAuth 2.1 via `/.well-known/oauth-protected-resource`)
+
+Once connected, read **[docs/SKILL.md](./docs/SKILL.md)** to learn the standard board and handoff workflow (`list_groups` -> `pickup` -> `claim` -> `complete`).

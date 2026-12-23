@@ -3,15 +3,31 @@ import { apiFetch, type AppConfig } from "./api";
 import { BoardTab } from "./components/BoardTab";
 import { GroupsProjectsTab } from "./components/GroupsProjectsTab";
 import { KeysConnectTab } from "./components/KeysConnectTab";
+import { SetupTab } from "./components/SetupTab";
 import { WebhooksTab } from "./components/WebhooksTab";
 
-type TabId = "board" | "groups" | "keys" | "webhooks";
+type TabId = "setup" | "board" | "groups" | "keys" | "webhooks";
+
+const VALID_TABS: TabId[] = ["setup", "board", "groups", "keys", "webhooks"];
+
+function tabFromHash(): TabId {
+  const hash = window.location.hash.replace(/^#/, "").toLowerCase() as TabId;
+  return VALID_TABS.includes(hash) ? hash : "setup";
+}
 
 export function App() {
   const [config, setConfig] = useState<AppConfig | null>(null);
-  const [tab, setTab] = useState<TabId>("board");
+  const [tab, setTab] = useState<TabId>(tabFromHash);
   const [password, setPassword] = useState("");
   const [authError, setAuthError] = useState("");
+  const [copiedUrl, setCopiedUrl] = useState(false);
+
+  function selectTab(next: TabId) {
+    setTab(next);
+    if (window.location.hash !== `#${next}`) {
+      window.history.replaceState(null, "", `#${next}`);
+    }
+  }
 
   async function loadConfig() {
     const data = await apiFetch<AppConfig>("/api/config");
@@ -20,6 +36,9 @@ export function App() {
 
   useEffect(() => {
     void loadConfig();
+    const onHash = () => setTab(tabFromHash());
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
   }, []);
 
   async function handleLogin(e: React.FormEvent) {
@@ -67,7 +86,9 @@ export function App() {
                 required
               />
             </div>
-            <button type="submit">Sign In</button>
+            <button type="submit" style={{ width: "100%" }}>
+              Sign In
+            </button>
           </form>
         </div>
       </div>
@@ -78,37 +99,64 @@ export function App() {
     <div className="app-shell">
       <header className="topbar">
         <div className="brand">
-          <h1>{config.serverName}</h1>
-          <span className="pill ok">{config.toolCount} MCP tools</span>
-          <span className="pill">db: {config.driver}</span>
+          <div className="brand-mark">M</div>
+          <div className="brand-text">
+            <h1>{config.serverName}</h1>
+            <div className="brand-sub">Modular MCP Server &amp; Shared Notes Board</div>
+          </div>
         </div>
-        <div className="row">
-          <span className="muted">
-            MCP: <code>{config.mcpUrl}</code>
+        <div className="topbar-meta">
+          <span className="pill ok">
+            <span className="status-dot" /> {config.toolCount} tools
           </span>
+          <span className="pill">db: {config.driver}</span>
+          <div className="endpoint-chip">
+            <code title={config.mcpUrl}>{config.mcpUrl}</code>
+            <button
+              type="button"
+              className="secondary sm"
+              onClick={() => {
+                void navigator.clipboard.writeText(config.mcpUrl);
+                setCopiedUrl(true);
+                setTimeout(() => setCopiedUrl(false), 1500);
+              }}
+            >
+              {copiedUrl ? "Copied" : "Copy"}
+            </button>
+          </div>
           {config.authRequired && (
-            <button type="button" className="secondary" onClick={handleLogout}>
+            <button type="button" className="secondary sm" onClick={handleLogout}>
               Sign Out
             </button>
           )}
         </div>
       </header>
 
-      <nav className="tabs">
-        <button type="button" className={`tab-btn ${tab === "board" ? "active" : ""}`} onClick={() => setTab("board")}>
+      <nav className="tabs-bar" aria-label="Primary navigation">
+        <button type="button" className={`tab-btn ${tab === "setup" ? "active" : ""}`} onClick={() => selectTab("setup")}>
+          Setup
+        </button>
+        <button type="button" className={`tab-btn ${tab === "board" ? "active" : ""}`} onClick={() => selectTab("board")}>
           Board
         </button>
-        <button type="button" className={`tab-btn ${tab === "groups" ? "active" : ""}`} onClick={() => setTab("groups")}>
+        <button type="button" className={`tab-btn ${tab === "groups" ? "active" : ""}`} onClick={() => selectTab("groups")}>
           Groups &amp; Projects
         </button>
-        <button type="button" className={`tab-btn ${tab === "keys" ? "active" : ""}`} onClick={() => setTab("keys")}>
+        <button type="button" className={`tab-btn ${tab === "keys" ? "active" : ""}`} onClick={() => selectTab("keys")}>
           API Keys &amp; Connect
         </button>
-        <button type="button" className={`tab-btn ${tab === "webhooks" ? "active" : ""}`} onClick={() => setTab("webhooks")}>
+        <button type="button" className={`tab-btn ${tab === "webhooks" ? "active" : ""}`} onClick={() => selectTab("webhooks")}>
           Webhooks
         </button>
       </nav>
 
+      {tab === "setup" && (
+        <SetupTab
+          config={config}
+          onGoToBoard={() => selectTab("board")}
+          onGoToKeys={() => selectTab("keys")}
+        />
+      )}
       {tab === "board" && <BoardTab defaultProject={config.defaultProject} />}
       {tab === "groups" && <GroupsProjectsTab />}
       {tab === "keys" && <KeysConnectTab mcpUrl={config.mcpUrl} serverName={config.serverName} />}

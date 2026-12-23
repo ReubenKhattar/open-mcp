@@ -1,0 +1,240 @@
+#!/usr/bin/env node
+import { randomBytes } from "node:crypto";
+import { execSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { createInterface } from "node:readline/promises";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const ROOT = resolve(__dirname, "..");
+
+function parseArgs(argv) {
+  const opts = {
+    label: "",
+    group: "",
+    port: "",
+    baseUrl: "",
+    dataDir: "",
+    envFile: "",
+    nonInteractive: false,
+    help: false,
+  };
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    const next = () => argv[++i] ?? "";
+    if (arg === "--help" || arg === "-h") opts.help = true;
+    else if (arg === "--non-interactive" || arg === "-y") opts.nonInteractive = true;
+    else if (arg === "--label") opts.label = next();
+    else if (arg.startsWith("--label=")) opts.label = arg.slice("--label=".length);
+    else if (arg === "--group") opts.group = next();
+    else if (arg.startsWith("--group=")) opts.group = arg.slice("--group=".length);
+    else if (arg === "--port") opts.port = next();
+    else if (arg.startsWith("--port=")) opts.port = arg.slice("--port=".length);
+    else if (arg === "--base-url") opts.baseUrl = next();
+    else if (arg.startsWith("--base-url=")) opts.baseUrl = arg.slice("--base-url=".length);
+    else if (arg === "--data-dir") opts.dataDir = next();
+    else if (arg.startsWith("--data-dir=")) opts.dataDir = arg.slice("--data-dir=".length);
+    else if (arg === "--env-file") opts.envFile = next();
+    else if (arg.startsWith("--env-file=")) opts.envFile = arg.slice("--env-file=".length);
+  }
+  return opts;
+}
+
+function printHelp() {
+  console.log(`open-mcp setup bootstrapper
+
+Usage:
+  pnpm run setup -- [options]
+
+Options:
+  --label <name>       Label for the initial omcp_ API key (default: default-agent)
+  --group <name>       Optional starter assignment group to create (e.g. Engineering)
+  --port <port>        Server port written to .env (default: 3000)
+  --base-url <url>     Public/LAN base URL written to .env (default: http://localhost:<port>)
+  --data-dir <path>    PGlite storage directory (default: .open-mcp-data)
+  --env-file <path>    Path to .env file to create if missing (default: ./.env)
+  --non-interactive    Skip interactive prompts and use flags/defaults
+  -h, --help           Show this help message
+`);
+}
+
+function readEnvFile(filePath) {
+  const map = {};
+  if (!existsSync(filePath)) return map;
+  const text = readFileSync(filePath, "utf8");
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const eq = line.indexOf("=");
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    let val = line.slice(eq + 1).trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1);
+    }
+    map[key] = val;
+  }
+  return map;
+}
+
+function ensureBuilt() {
+  const coreDist = resolve(ROOT, "packages/mcp-core/dist/index.js");
+  const notesDist = resolve(ROOT, "packages/tools-notes/dist/index.js");
+  const serverDist = resolve(ROOT, "apps/server/dist/server/index.js");
+  if (existsSync(coreDist) && existsSync(notesDist) && existsSync(serverDist)) {
+    return;
+  }
+  console.log("[open-mcp setup] Building workspace packages...");
+  execSync("pnpm build", { cwd: ROOT, stdio: "inherit" });
+}
+
+async function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  if (opts.help) {
+    printHelp();
+    return;
+  }
+
+  const interactive = !opts.nonInteractive && process.stdin.isTTY && !opts.label;
+  let rl = null;
+  if (interactive) {
+    rl = createInterface({ input: process.stdin, output: process.stdout });
+  }
+
+  try {
+    const ask = async (question, fallback) => {
+      if (!rl) return fallback;
+      const ans = (await rl.question(`${question} [${fallback}]: `)).trim();
+      return ans || fallback;
+    };
+
+    const port = opts.port || (await ask("Server port", "3000"));
+    const defaultBaseUrl = `http://localhost:${port}`;
+    const baseUrl = (opts.baseUrl || (await ask("Reachable base URL (LAN/Tailscale/localhost)", defaultBaseUrl))).replace(/\/+$/, "");
+    const label = opts.label || (await ask("Initial API key label (agent/client name)", "default-agent"));
+    const group = opts.group || (interactive ? await ask("Starter assignment group (optional, Enter to skip)", "") : "");
+    const dataDir = opts.dataDir || ".open-mcp-data";
+    const envPath = opts.envFile ? resolve(ROOT, opts.envFile) : resolve(ROOT, ".env");
+
+    // 1. Create .env if missing (never overwrite an existing .env)
+    let createdEnv = false;
+    if (!existsSync(envPath)) {
+      mkdirSync(dirname(envPath), { recursive: true });
+      const examplePath = resolve(ROOT, ".env.example");
+      let content = existsSync(examplePath) ? readFileSync(examplePath, "utf8") : "";
+      const hookKey = randomBytes(32).toString("hex"); // 64 hex chars
+
+      const setVar = (src, key, value) => {
+        const re = new RegExp(`^#?\\s*${key}=.*$`, "m");
+        if (re.test(src)) return src.replace(re, `${key}=${value}`);
+        return `${src.trimEnd()}\n${key}=${value}\n`;
+      };
+
+      content = setVar(content, "PORT", port);
+      content = setVar(content, "OPEN_MCP_BASE_URL", baseUrl);
+      content = setVar(content, "PGLITE_DATA_DIR", dataDir);
+      content = setVar(content, "OPEN_MCP_HOOK_KEY", hookKey);
+
+      writeFileSync(envPath, content, "utf8");
+      createdEnv = true;
+      console.log(`[open-mcp setup] Created ${envPath} with generated 64-char OPEN_MCP_HOOK_KEY.`);
+    } else {
+      console.log(`[open-mcp setup] Using existing env file: ${envPath} (not overwritten).`);
+    }
+
+    const fileEnv = readEnvFile(envPath);
+    const effectiveBaseUrl = (opts.baseUrl || fileEnv.OPEN_MCP_BASE_URL || fileEnv.OPEN_MCP_PUBLIC_URL || baseUrl).replace(/\/+$/, "");
+    const effectiveServerName = process.env.OPEN_MCP_SERVER_NAME || fileEnv.OPEN_MCP_SERVER_NAME || "open-mcp";
+    const effectiveDbUrl = process.env.DATABASE_URL || fileEnv.DATABASE_URL || "";
+    const effectiveDataDir = opts.dataDir || process.env.PGLITE_DATA_DIR || fileEnv.PGLITE_DATA_DIR || ".open-mcp-data";
+    const resolvedDataDir =
+      effectiveDataDir === "memory://"
+        ? "memory://"
+        : resolve(ROOT, "apps/server", effectiveDataDir);
+    const effectiveHookKey = process.env.OPEN_MCP_HOOK_KEY || fileEnv.OPEN_MCP_HOOK_KEY || undefined;
+
+    // 2. Ensure workspace is built
+    ensureBuilt();
+
+    // 3. Load compiled packages, run migrations, seed optional group, mint omcp_ key
+    const coreMod = await import(pathToFileURL(resolve(ROOT, "packages/mcp-core/dist/index.js")).href);
+    const notesMod = await import(pathToFileURL(resolve(ROOT, "packages/tools-notes/dist/index.js")).href);
+
+    if (!effectiveDbUrl && resolvedDataDir !== "memory://") {
+      mkdirSync(resolvedDataDir, { recursive: true });
+    }
+
+    const db = await coreMod.createDbClient({
+      databaseUrl: effectiveDbUrl || undefined,
+      pgliteDataDir: resolvedDataDir,
+    });
+
+    try {
+      await coreMod.runMigrations(db, [...coreMod.CORE_MIGRATIONS, ...notesMod.NOTES_MIGRATIONS]);
+
+      let createdGroup = null;
+      if (group.trim()) {
+        const notesStore = new notesMod.NotesStore(db, { hookSecret: effectiveHookKey });
+        const existing = await notesStore.findGroup(group.trim());
+        if (existing) {
+          createdGroup = { name: existing.name, status: "existing" };
+        } else {
+          const g = await notesStore.createGroup({ name: group.trim() });
+          createdGroup = { name: g.name, status: "created" };
+        }
+      }
+
+      const keyStore = new coreMod.ApiKeyStore(db);
+      const { key, token } = await keyStore.createKey({
+        label: label.trim() || "default-agent",
+        note: "Minted via pnpm run setup",
+        createdBy: "setup-cli",
+      });
+
+      const mcpUrl = `${effectiveBaseUrl}/mcp`;
+      const snippet = JSON.stringify(
+        {
+          mcpServers: {
+            [effectiveServerName]: {
+              url: mcpUrl,
+              headers: {
+                Authorization: `Bearer ${token}`,
+              },
+            },
+          },
+        },
+        null,
+        2,
+      );
+
+      console.log("\n============================================================");
+      console.log("  open-mcp setup complete");
+      console.log("============================================================");
+      console.log(`Database driver : ${db.driver}${db.driver === "pglite" ? ` (${resolvedDataDir})` : ""}`);
+      console.log(`Env file        : ${envPath}${createdEnv ? " (created)" : " (existing)"}`);
+      if (createdGroup) {
+        console.log(`Assignment group: ${createdGroup.name} (${createdGroup.status})`);
+      }
+      console.log(`MCP endpoint    : ${mcpUrl}`);
+      console.log(`API key label   : ${key.label}`);
+      console.log(`API key (once)  : ${token}`);
+      console.log("\nCopy-paste MCP client config:");
+      console.log(snippet);
+      console.log("\nStart the server:");
+      console.log("  pnpm start        # production build");
+      console.log("  pnpm dev          # watch mode");
+      console.log("============================================================\n");
+    } finally {
+      await db.close();
+    }
+  } finally {
+    if (rl) rl.close();
+  }
+}
+
+main().catch((err) => {
+  console.error("[open-mcp setup] Error:", err instanceof Error ? err.message : err);
+  process.exit(1);
+});
