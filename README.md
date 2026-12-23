@@ -79,7 +79,18 @@ docs/
 | `DEFAULT_PROJECT` | `Inbox` | Default project name when omitted |
 | `ALLOW_QUERY_TOKEN` | `false` | Set to `true` to allow `?token=` auth on `/mcp` |
 
-## Docker
+## Running on Windows (PowerShell)
+
+`open-mcp` is cross-platform (Node.js 20+ on Windows, macOS, and Linux):
+
+```powershell
+pnpm install
+pnpm run setup -- --non-interactive --label my-agent --group Engineering
+Start-Process pnpm -ArgumentList "start" -WindowStyle Hidden
+Invoke-RestMethod -Uri "http://localhost:3000/api/health"
+```
+
+## Docker (Universal Fallback — Windows Docker Desktop, macOS, Linux, NAS)
 
 ```bash
 docker compose up -d --build

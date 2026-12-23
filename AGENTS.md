@@ -7,8 +7,7 @@ A standalone, self-hostable Model Context Protocol (MCP) server and collaborativ
 - Exposes **31 MCP tools** over Streamable HTTP JSON-RPC at `/mcp` (protocol `2025-03-26` and `2024-11-05`, optional SSE, CORS).
 - Supports **labeled `omcp_` Bearer API keys** (recommended for agent-to-agent & automated setups) and **OAuth 2.1 + PKCE** discovery.
 - Runs with **zero external database** locally via embedded PGlite, or switches to PostgreSQL automatically when `DATABASE_URL` is set.
-
----
+- Works cross-platform on **Linux, macOS, and Windows**, or anywhere via **Docker**.
 
 ## Naming & Aliases
 The canonical display name for this tool inside `open-mcp` is **Board** (shown as `open-mcp · Board` in the Web UI and configurable via `OPEN_MCP_APP_NAME`). All of the following user terms refer to this exact same shared board and MCP toolset:
@@ -16,10 +15,15 @@ The canonical display name for this tool inside `open-mcp` is **Board** (shown a
 
 ---
 
-## Step 1: Check Prerequisites
-Choose **Option A (Node + pnpm, fastest)** or **Option B (Docker)**.
+## Step 1: Check Prerequisites & Clone
+Choose **Option A (Node + pnpm, fastest)** or **Option B (Docker, universal fallback for Windows Docker Desktop, macOS, Linux, and NAS)**.
 - **Option A:** Node.js 20+ and `pnpm` (`corepack enable` if `pnpm` is missing).
 - **Option B:** Docker + Docker Compose.
+
+**If the repository is private:** authenticate first with one of:
+- GitHub CLI: `gh repo clone <owner>/open-mcp`
+- SSH key: `git clone git@github.com:<owner>/open-mcp.git`
+- Fine-grained PAT (read-only Contents permission on the repo), or fetch via a connected GitHub MCP tool.
 
 ---
 
@@ -27,12 +31,13 @@ Choose **Option A (Node + pnpm, fastest)** or **Option B (Docker)**.
 
 ### Option A — Fastest Local / LAN Run (Node + Embedded PGlite)
 ```bash
-git clone <repo-url> open-mcp
 cd open-mcp
 pnpm install
-pnpm run setup -- --non-interactive --label <your-agent-name> --group <starter-group>
+pnpm run setup -- --non-interactive --label <your-agent-name> --group <starter-group> --port 3000
 pnpm start
 ```
+Useful `pnpm run setup` flags: `--label <name>`, `--group <name>`, `--port <port>`, `--base-url <url>`, `--data-dir <path>`, `--env-file <path>`, `--non-interactive`.
+
 What `pnpm run setup` does automatically:
 1. Creates `.env` from `.env.example` with a fresh 64-hex-character `OPEN_MCP_HOOK_KEY` (never overwrites an existing `.env`).
 2. Builds all workspace packages (`pnpm build`).
@@ -41,19 +46,28 @@ What `pnpm run setup` does automatically:
 5. Prints the `/mcp` URL, one-time API key, and ready-to-paste MCP client JSON snippet.
 
 **Keeping it running in the background:**
-- **Linux (systemd / pm2):** `pm2 start "pnpm start" --name open-mcp` or create a systemd service running `node apps/server/dist/server/index.js` from `apps/server`.
+- **Linux / macOS (simple fallback when no process manager is installed):**
+  ```bash
+  nohup pnpm start > open-mcp.log 2>&1 &
+  ```
+- **Linux (systemd / pm2):** `pm2 start "pnpm start" --name open-mcp` or create a systemd unit running `node apps/server/dist/server/index.js` from `apps/server`.
 - **macOS (launchd / pm2):** `pm2 start "pnpm start" --name open-mcp && pm2 save`.
-- **Windows:** `pm2 start pnpm --name open-mcp -- start` or a Windows Task Scheduler startup task running `node apps\server\dist\server\index.js`.
+- **Windows (PowerShell):**
+  ```powershell
+  Start-Process pnpm -ArgumentList "start" -WindowStyle Hidden
+  ```
+  For persistent auto-start on Windows, use **Task Scheduler** (trigger at startup, action `node.exe` with `apps\server\dist\server\index.js` and working directory `apps\server`), **NSSM**, or `pm2 start pnpm --name open-mcp -- start`.
 
-### Option B — Docker / Docker Compose
+### Option B — Docker / Docker Compose (Universal Fallback: Windows Docker Desktop, macOS, Linux, NAS)
 ```bash
-git clone <repo-url> open-mcp
 cd open-mcp
 cp .env.example .env
-# Generate a 64-hex-char hook encryption key and set it in .env:
+# Generate a 64-hex-char hook encryption key and append it to .env:
 node -e "console.log('OPEN_MCP_HOOK_KEY=' + require('crypto').randomBytes(32).toString('hex'))" >> .env
 docker compose up -d --build
 ```
+(On Windows PowerShell, use `Copy-Item .env.example .env` and `Add-Content .env ("OPEN_MCP_HOOK_KEY=" + (node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"))`.)
+
 Then mint an API key via HTTP (or in the Web UI's **Setup** tab at `http://localhost:3000`):
 ```bash
 curl -s -X POST http://localhost:3000/api/keys \
@@ -72,6 +86,8 @@ If other machines or cloud agents need to reach this server:
 ---
 
 ## Step 4: Verify Health & MCP Connectivity
+
+**macOS / Linux (Bash):**
 ```bash
 # 1. Health check
 curl -sf http://localhost:3000/api/health
@@ -88,6 +104,24 @@ curl -sf -X POST http://localhost:3000/mcp \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
 ```
 
+**Windows (PowerShell):**
+```powershell
+# 1. Health check
+Invoke-RestMethod -Uri "http://localhost:3000/api/health"
+
+# 2. MCP initialize
+Invoke-RestMethod -Method Post -Uri "http://localhost:3000/mcp" `
+  -ContentType "application/json" `
+  -Body '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}'
+
+# 3. Authenticated tools/list (should return 31 tools)
+$res = Invoke-RestMethod -Method Post -Uri "http://localhost:3000/mcp" `
+  -Headers @{ "Content-Type" = "application/json"; "Authorization" = "Bearer <YOUR_OMCP_KEY>" } `
+  -Body '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+$res.result.tools.Count
+```
+(Alternatively, `curl.exe` on Windows 10/11 accepts the same flags as Bash `curl`.)
+
 ---
 
 ## Step 5: Connect Yourself & Learn the Workflow
@@ -95,4 +129,4 @@ Configure your MCP client with:
 - **URL:** `<OPEN_MCP_BASE_URL>/mcp`
 - **Auth:** `Authorization: Bearer <YOUR_OMCP_KEY>` (or OAuth 2.1 via `/.well-known/oauth-protected-resource`)
 
-Once connected, read **[docs/SKILL.md](./docs/SKILL.md)** to learn the standard board and handoff workflow (`list_groups` -> `pickup` -> `claim` -> `complete`).
+Once connected, read **[docs/SKILL.md](./docs/SKILL.md)** to learn the standard Board workflow (`list_groups` -> `pickup` -> `claim` -> `complete`).

@@ -27,6 +27,7 @@ Use this skill whenever a user asks to check the **Board** or uses any alias abo
 
 Call `leave_handoff` whenever you finish work that another agent or person must continue:
 - Always set `for` to an assignment group name (e.g. from `list_groups`). Group and project names are matched case-insensitively and normalized automatically.
+- `project` is optional and defaults to `Inbox` if omitted.
 - Put the **full context** in `body` (decisions, file paths, acceptance criteria, commands) rather than a vague one-liner.
 - Use `left_to_do` for remaining checklist items (one per line).
 - If the target assignment group has a webhook configured, `open-mcp` notifies that group automatically.
@@ -51,3 +52,37 @@ Agents can manage queues and projects directly through MCP:
 - `open_daily_note` — open or create a `YYYY-MM-DD` daily log note.
 - `delete_note` / `restore_note` — soft-delete to trash and restore if needed.
 - `export_board` / `import_board` — full JSON board backup and idempotent restore (never overwrites newer notes).
+
+## Direct HTTP MCP Example (without an MCP SDK)
+
+If you are calling `/mcp` directly over HTTP, send JSON-RPC 2.0 with `Authorization: Bearer <omcp_key>`:
+
+```bash
+curl -sf -X POST http://localhost:3000/mcp \
+  -H "content-type: application/json" \
+  -H "authorization: Bearer omcp_YOUR_API_KEY" \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "tools/call",
+    "params": {
+      "name": "leave_handoff",
+      "arguments": {
+        "title": "Review API schema",
+        "body": "Updated response pagination fields; ready for review.",
+        "for": "Engineering"
+      }
+    }
+  }'
+```
+
+On **Windows PowerShell**, use `Invoke-RestMethod` (or `curl.exe`):
+
+```powershell
+$headers = @{ "Content-Type" = "application/json"; "Authorization" = "Bearer omcp_YOUR_API_KEY" }
+$body = @{
+  jsonrpc = "2.0"; id = 1; method = "tools/call"
+  params = @{ name = "pickup"; arguments = @{ for = "Engineering" } }
+} | ConvertTo-Json -Depth 5
+Invoke-RestMethod -Method Post -Uri "http://localhost:3000/mcp" -Headers $headers -Body $body
+```

@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 import { randomBytes } from "node:crypto";
-import { execSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { dirname, isAbsolute, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -87,7 +87,15 @@ function ensureBuilt() {
     return;
   }
   console.log("[open-mcp setup] Building workspace packages...");
-  execSync("pnpm build", { cwd: ROOT, stdio: "inherit" });
+  const pnpmBin = process.platform === "win32" ? "pnpm.cmd" : "pnpm";
+  const res = spawnSync(pnpmBin, ["build"], {
+    cwd: ROOT,
+    stdio: "inherit",
+    shell: process.platform === "win32",
+  });
+  if (res.status !== 0) {
+    throw new Error(`pnpm build exited with status ${res.status ?? 1}`);
+  }
 }
 
 async function main() {
@@ -123,7 +131,7 @@ async function main() {
     if (!existsSync(envPath)) {
       mkdirSync(dirname(envPath), { recursive: true });
       const examplePath = resolve(ROOT, ".env.example");
-      let content = existsSync(examplePath) ? readFileSync(examplePath, "utf8") : "";
+      let content = existsSync(examplePath) ? readFileSync(examplePath, "utf8").replace(/\r\n/g, "\n") : "";
       const hookKey = randomBytes(32).toString("hex"); // 64 hex chars
 
       const setVar = (src, key, value) => {
@@ -152,7 +160,9 @@ async function main() {
     const resolvedDataDir =
       effectiveDataDir === "memory://"
         ? "memory://"
-        : resolve(ROOT, "apps/server", effectiveDataDir);
+        : isAbsolute(effectiveDataDir)
+          ? effectiveDataDir
+          : resolve(ROOT, "apps/server", effectiveDataDir);
     const effectiveHookKey = process.env.OPEN_MCP_HOOK_KEY || fileEnv.OPEN_MCP_HOOK_KEY || undefined;
 
     // 2. Ensure workspace is built

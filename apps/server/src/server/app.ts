@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
 import { Hono } from "hono";
 import { getCookie, setCookie, deleteCookie } from "hono/cookie";
@@ -563,7 +563,7 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
       const reqPath = c.req.path === "/" ? "/index.html" : c.req.path;
       const safeRel = reqPath.replace(/^\/+/, "").replace(/\.\./g, "");
       const candidate = join(clientDistDir, safeRel);
-      const target = existsSync(candidate) && !candidate.endsWith("/")
+      const target = existsSync(candidate) && statSync(candidate).isFile()
         ? candidate
         : join(clientDistDir, "index.html");
       if (!existsSync(target)) return c.text("Not found", 404);

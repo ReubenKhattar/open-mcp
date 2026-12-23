@@ -4,8 +4,16 @@
   "private": true,
   "type": "module",
   "packageManager": "pnpm@10.34.10",
+  "engines": {
+    "node": ">=20"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild"
+    ]
+  },
   "scripts": {
-    "setup": "node scripts/setup.mjs --",
+    "setup": "node scripts/setup.mjs",
     "dev": "pnpm --filter @open-mcp/server dev",
     "build": "pnpm -r --workspace-concurrency=1 build",
     "typecheck": "pnpm -r typecheck",

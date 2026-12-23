@@ -148,6 +148,21 @@ describe("@open-mcp/tools-notes", () => {
     const ap = await registry.callTool("archive_project", { id: "Platform Core" }, ctxBotA);
     expect(ap.text).toContain("Archived");
 
+    // Leave handoff with no project passed — must succeed and default to Inbox
+    const inboxHo = await registry.callTool(
+      "leave_handoff",
+      {
+        title: "Quick triage item",
+        body: "Check logs after deploy.",
+        for: "Backend Team",
+      },
+      ctxBotA,
+    );
+    expect(inboxHo.isError).toBeFalsy();
+    const inboxNote = await store.getNoteById(inboxHo.target!);
+    expect(inboxNote?.project).toBe("Inbox");
+    expect(inboxNote?.audience).toBe("Backend Team");
+
     const tempGroup = await registry.callTool("create_group", { name: "Temp Queue" }, ctxBotA);
     expect(tempGroup.isError).toBeFalsy();
     const dg = await registry.callTool("delete_group", { id: "Temp Queue" }, ctxBotA);

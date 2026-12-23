@@ -162,19 +162,19 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     {
       name: "leave_handoff",
       description:
-        "Create a handoff card for another agent or assignment group. Put the full document in body. The caller's key label is stamped as source.",
+        "Create a handoff card for another agent or assignment group. Project is optional and defaults to Inbox when omitted. Put the full document in body. The caller's key label is stamped as source.",
       inputSchema: schema(
         {
-          project: str,
+          project: { ...str, description: "Optional project name (defaults to Inbox when omitted)." },
           title: str,
           body: { ...str, description: "Full handoff document or instructions." },
           for: { ...str, description: "Assignment group or agent who should pick this up." },
           left_to_do: { ...str, description: "Optional open steps, one per line." },
         },
-        ["project", "title", "body", "for"],
+        ["title", "body", "for"],
       ),
       async handler(args, ctx): Promise<McpToolResult> {
-        const project = need(args, "project", 80);
+        const project = optional(args, "project", 80);
         const title = need(args, "title", 200);
         const rawBody = need(args, "body", 90_000);
         const targetFor = need(args, "for", 80);
