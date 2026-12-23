@@ -1,0 +1,72 @@
+import type { DbMigration } from "./db.js";
+
+export const CORE_MIGRATIONS: DbMigration[] = [
+  {
+    id: "core_0001_mcp_keys",
+    sql: `
+      create table if not exists mcp_keys (
+        id text primary key,
+        label text not null,
+        note text not null default '',
+        token_hash text not null unique,
+        token_prefix text not null,
+        status text not null default 'active',
+        created_by text not null default '',
+        created_at timestamptz not null default now(),
+        last_used_at timestamptz,
+        revoked_at timestamptz
+      );
+
+      create index if not exists mcp_keys_label_idx on mcp_keys (lower(label));
+      create index if not exists mcp_keys_status_idx on mcp_keys (status, created_at desc);
+
+      create table if not exists mcp_key_events (
+        id text primary key,
+        key_id text not null,
+        key_label text not null default '',
+        at timestamptz not null default now(),
+        kind text not null,
+        tool text not null default '',
+        ok boolean,
+        error text not null default '',
+        target text not null default '',
+        actor text not null default ''
+      );
+
+      create index if not exists mcp_key_events_key_idx on mcp_key_events (key_id, at desc);
+      create index if not exists mcp_key_events_at_idx on mcp_key_events (at desc);
+    `,
+  },
+  {
+    id: "core_0002_mcp_oauth",
+    sql: `
+      create table if not exists mcp_oauth_clients (
+        client_id text primary key,
+        client_name text not null default '',
+        redirect_uris text not null,
+        token_endpoint_auth_method text not null default 'none',
+        created_at timestamptz not null default now()
+      );
+
+      create table if not exists mcp_oauth_codes (
+        code_hash text primary key,
+        client_id text not null,
+        user_id text not null,
+        redirect_uri text not null,
+        code_challenge text not null,
+        expires_at timestamptz not null,
+        created_at timestamptz not null default now()
+      );
+
+      create table if not exists mcp_oauth_tokens (
+        token_hash text primary key,
+        user_id text not null,
+        client_id text not null,
+        expires_at timestamptz not null,
+        created_at timestamptz not null default now()
+      );
+
+      create index if not exists mcp_oauth_tokens_user_id_idx on mcp_oauth_tokens (user_id);
+    `,
+  },
+];

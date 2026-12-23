@@ -1,0 +1,594 @@
+import { existsSync, readFileSync } from "node:fs";
+import { extname, join, resolve } from "node:path";
+import { Hono } from "hono";
+import { getCookie, setCookie, deleteCookie } from "hono/cookie";
+import {
+  ApiKeyStore,
+  AuthRateLimiter,
+  authorizationServerMetadata,
+  CORE_MIGRATIONS,
+  createDbClient,
+  createMcpHttpHandler,
+  mcpCorsHeaders,
+  McpToolRegistry,
+  OAuthStore,
+  protectedResourceMetadata,
+  publicOriginFromRequest,
+  runMigrations,
+  sha256Hex,
+  timingSafeEqualStr,
+  type DbClient,
+} from "@open-mcp/core";
+import {
+  createNotesToolModule,
+  NOTES_MIGRATIONS,
+  NotesStore,
+  testWebhookEndpoint,
+} from "@open-mcp/tools-notes";
+import { loadConfig, type ServerConfig } from "./config.js";
+
+export interface OpenMcpAppInstance {
+  app: Hono;
+  db: DbClient;
+  keyStore: ApiKeyStore;
+  oauthStore: OAuthStore;
+  notesStore: NotesStore;
+  registry: McpToolRegistry;
+  close(): Promise<void>;
+}
+
+const MIME_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".json": "application/json; charset=utf-8",
+  ".ico": "image/x-icon",
+};
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+export async function createOpenMcpApp(
+  overrides: Partial<ServerConfig> & { db?: DbClient; clientDistDir?: string } = {},
+): Promise<OpenMcpAppInstance> {
+  const config: ServerConfig = { ...loadConfig(), ...overrides };
+
+  const db =
+    overrides.db ??
+    (await createDbClient({
+      databaseUrl: config.databaseUrl,
+      pgliteDataDir: config.pgliteDataDir,
+    }));
+
+  await runMigrations(db, [...CORE_MIGRATIONS, ...NOTES_MIGRATIONS]);
+
+  const keyStore = new ApiKeyStore(db);
+  const oauthStore = new OAuthStore(db);
+  const rateLimiter = new AuthRateLimiter();
+  const notesStore = new NotesStore(db, {
+    defaultProject: config.defaultProject,
+    hookSecret: config.hookSecret,
+    globalWebhookUrl: config.globalWebhookUrl,
+  });
+
+  const registry = new McpToolRegistry();
+  registry.register(createNotesToolModule(notesStore));
+
+  const mcpHandler = createMcpHttpHandler({
+    registry,
+    keyStore,
+    oauthStore,
+    rateLimiter,
+    serverName: config.serverName,
+    serverVersion: "0.1.0",
+    publicOrigin: config.publicUrl,
+    staticToken: config.staticToken,
+    allowQueryToken: config.allowQueryToken,
+  });
+
+  const adminSecret = config.adminToken || config.adminPassword || "";
+  const sessionToken = adminSecret ? sha256Hex(`open-mcp-session:${adminSecret}`) : "";
+
+  function isAdminAuthorized(c: Parameters<Parameters<Hono["use"]>[1]>[0]): boolean {
+    if (!adminSecret) return true; // Open local dev mode by default
+    const header = c.req.header("authorization") ?? "";
+    const bearer = /^Bearer\s+(\S+)$/i.exec(header)?.[1] ?? "";
+    if (bearer && timingSafeEqualStr(bearer, adminSecret)) return true;
+    const xAdmin = c.req.header("x-admin-token") ?? "";
+    if (xAdmin && timingSafeEqualStr(xAdmin, adminSecret)) return true;
+    const cookie = getCookie(c, "omcp_admin") ?? "";
+    if (cookie && sessionToken && timingSafeEqualStr(cookie, sessionToken)) return true;
+    return false;
+  }
+
+  const app = new Hono();
+
+  // ---- MCP Endpoint ----
+  app.all("/mcp", (c) => mcpHandler(c.req.raw));
+
+  // ---- OAuth 2.1 + PKCE Discovery & Endpoints ----
+  app.get("/.well-known/oauth-protected-resource", (c) => {
+    const origin = publicOriginFromRequest(c.req.raw, config.publicUrl);
+    return c.json(protectedResourceMetadata(origin), 200, mcpCorsHeaders());
+  });
+
+  app.get("/.well-known/oauth-authorization-server", (c) => {
+    const origin = publicOriginFromRequest(c.req.raw, config.publicUrl);
+    return c.json(authorizationServerMetadata(origin), 200, mcpCorsHeaders());
+  });
+
+  app.options("/oauth/*", () => new Response(null, { status: 204, headers: mcpCorsHeaders() }));
+
+  app.post("/oauth/register", async (c) => {
+    try {
+      const body = (await c.req.json()) as {
+        redirect_uris?: string[];
+        client_name?: string;
+        token_endpoint_auth_method?: string;
+      };
+      const client = await oauthStore.registerClient({
+        redirectUris: Array.isArray(body.redirect_uris) ? body.redirect_uris : [],
+        clientName: body.client_name,
+        tokenEndpointAuthMethod: body.token_endpoint_auth_method,
+      });
+      return c.json(
+        {
+          client_id: client.clientId,
+          client_name: client.clientName,
+          redirect_uris: client.redirectUris,
+          token_endpoint_auth_method: client.tokenEndpointAuthMethod,
+        },
+        201,
+        mcpCorsHeaders(),
+      );
+    } catch (err) {
+      return c.json(
+        { error: "invalid_client_metadata", error_description: err instanceof Error ? err.message : "Invalid request" },
+        400,
+        mcpCorsHeaders(),
+      );
+    }
+  });
+
+  app.get("/oauth/authorize", async (c) => {
+    const clientId = c.req.query("client_id") ?? "";
+    const redirectUri = c.req.query("redirect_uri") ?? "";
+    const state = c.req.query("state") ?? "";
+    const codeChallenge = c.req.query("code_challenge") ?? "";
+    const method = c.req.query("code_challenge_method") ?? "S256";
+
+    const client = await oauthStore.getClient(clientId);
+    if (!client || !client.redirectUris.includes(redirectUri) || method !== "S256" || !codeChallenge) {
+      return c.text("Invalid OAuth authorization request.", 400);
+    }
+
+    const html = `<!doctype html>
+<html><head><meta charset="utf-8"><title>Authorize ${escapeHtml(config.serverName)}</title>
+<style>body{font-family:system-ui,sans-serif;max-width:440px;margin:4rem auto;padding:1.5rem;background:#0f172a;color:#e2e8f0}
+.card{background:#1e293b;border:1px solid #334155;border-radius:12px;padding:1.5rem}
+input,button{width:100%;padding:0.65rem;border-radius:8px;margin-top:0.75rem;box-sizing:border-box}
+input{background:#0f172a;color:#f8fafc;border:1px solid #475569}
+button{background:#2563eb;color:#fff;border:none;font-weight:600;cursor:pointer}</style></head>
+<body><div class="card">
+<h2>Authorize MCP Client</h2>
+<p><strong>${escapeHtml(client.clientName || client.clientId)}</strong> wants access to <code>${escapeHtml(config.serverName)}</code>.</p>
+<form method="POST" action="/oauth/authorize">
+<input type="hidden" name="client_id" value="${escapeHtml(clientId)}" />
+<input type="hidden" name="redirect_uri" value="${escapeHtml(redirectUri)}" />
+<input type="hidden" name="state" value="${escapeHtml(state)}" />
+<input type="hidden" name="code_challenge" value="${escapeHtml(codeChallenge)}" />
+<label>Label / User ID<input name="user_id" value="workspace-user" required /></label>
+${adminSecret ? '<label>Admin Password<input type="password" name="password" required /></label>' : ""}
+<button type="submit">Approve Access</button>
+</form></div></body></html>`;
+    return c.html(html);
+  });
+
+  app.post("/oauth/authorize", async (c) => {
+    const contentType = c.req.header("content-type") ?? "";
+    let body: Record<string, string> = {};
+    if (contentType.includes("application/json")) {
+      body = (await c.req.json()) as Record<string, string>;
+    } else {
+      const form = await c.req.parseBody();
+      for (const [k, v] of Object.entries(form)) {
+        if (typeof v === "string") body[k] = v;
+      }
+    }
+
+    if (adminSecret) {
+      const pass = body.password ?? "";
+      if (!pass || !timingSafeEqualStr(pass, adminSecret)) {
+        return c.text("Unauthorized", 401);
+      }
+    }
+
+    try {
+      const code = await oauthStore.createAuthorizationCode({
+        clientId: body.client_id ?? "",
+        redirectUri: body.redirect_uri ?? "",
+        codeChallenge: body.code_challenge ?? "",
+        userId: (body.user_id ?? "workspace-user").trim() || "workspace-user",
+      });
+      const redirect = new URL(body.redirect_uri);
+      redirect.searchParams.set("code", code);
+      if (body.state) redirect.searchParams.set("state", body.state);
+      return c.redirect(redirect.toString(), 302);
+    } catch (err) {
+      return c.text(err instanceof Error ? err.message : "Authorization failed", 400);
+    }
+  });
+
+  app.post("/oauth/token", async (c) => {
+    const contentType = c.req.header("content-type") ?? "";
+    let body: Record<string, string> = {};
+    if (contentType.includes("application/json")) {
+      body = (await c.req.json()) as Record<string, string>;
+    } else {
+      const form = await c.req.parseBody();
+      for (const [k, v] of Object.entries(form)) {
+        if (typeof v === "string") body[k] = v;
+      }
+    }
+
+    if (body.grant_type !== "authorization_code") {
+      return c.json({ error: "unsupported_grant_type" }, 400, mcpCorsHeaders());
+    }
+
+    try {
+      const token = await oauthStore.exchangeAuthorizationCode({
+        code: body.code ?? "",
+        clientId: body.client_id ?? "",
+        redirectUri: body.redirect_uri ?? "",
+        codeVerifier: body.code_verifier ?? "",
+      });
+      return c.json(token, 200, mcpCorsHeaders());
+    } catch {
+      return c.json({ error: "invalid_grant" }, 400, mcpCorsHeaders());
+    }
+  });
+
+  // ---- Health & Public Config ----
+  app.get("/api/health", (c) =>
+    c.json({
+      ok: true,
+      serverName: config.serverName,
+      driver: db.driver,
+      tools: registry.listDescriptors().length,
+    }),
+  );
+
+  app.get("/api/config", (c) => {
+    const origin = publicOriginFromRequest(c.req.raw, config.publicUrl);
+    return c.json({
+      serverName: config.serverName,
+      publicUrl: origin,
+      mcpUrl: `${origin}/mcp`,
+      driver: db.driver,
+      authRequired: Boolean(adminSecret),
+      authenticated: isAdminAuthorized(c),
+      defaultProject: config.defaultProject,
+      toolCount: registry.listDescriptors().length,
+      modules: registry.listModules().map((m) => ({
+        name: m.name,
+        version: m.version ?? "0.1.0",
+        description: m.description ?? "",
+        toolCount: m.tools.length,
+      })),
+    });
+  });
+
+  app.post("/api/auth/login", async (c) => {
+    if (!adminSecret) return c.json({ ok: true });
+    const body = (await c.req.json().catch(() => ({}))) as { password?: string };
+    if (!body.password || !timingSafeEqualStr(body.password, adminSecret)) {
+      return c.json({ error: "Invalid credentials" }, 401);
+    }
+    setCookie(c, "omcp_admin", sessionToken, {
+      httpOnly: true,
+      sameSite: "Lax",
+      path: "/",
+      maxAge: 60 * 60 * 24 * 14,
+    });
+    return c.json({ ok: true });
+  });
+
+  app.post("/api/auth/logout", (c) => {
+    deleteCookie(c, "omcp_admin", { path: "/" });
+    return c.json({ ok: true });
+  });
+
+  // ---- Admin API Guard ----
+  app.use("/api/board/*", async (c, next) => {
+    if (!isAdminAuthorized(c)) return c.json({ error: "Unauthorized" }, 401);
+    await next();
+  });
+  app.use("/api/board", async (c, next) => {
+    if (!isAdminAuthorized(c)) return c.json({ error: "Unauthorized" }, 401);
+    await next();
+  });
+  app.use("/api/groups*", async (c, next) => {
+    if (!isAdminAuthorized(c)) return c.json({ error: "Unauthorized" }, 401);
+    await next();
+  });
+  app.use("/api/projects*", async (c, next) => {
+    if (!isAdminAuthorized(c)) return c.json({ error: "Unauthorized" }, 401);
+    await next();
+  });
+  app.use("/api/keys*", async (c, next) => {
+    if (!isAdminAuthorized(c)) return c.json({ error: "Unauthorized" }, 401);
+    await next();
+  });
+  app.use("/api/hooks*", async (c, next) => {
+    if (!isAdminAuthorized(c)) return c.json({ error: "Unauthorized" }, 401);
+    await next();
+  });
+
+  // ---- Board API ----
+  app.get("/api/board", async (c) => {
+    const includeTrashed = c.req.query("includeTrashed") === "true";
+    const [notes, projects, groups] = await Promise.all([
+      notesStore.listAllNotes(includeTrashed),
+      notesStore.listProjects(true),
+      notesStore.listGroups(),
+    ]);
+    return c.json({ notes, projects, groups });
+  });
+
+  app.post("/api/board", async (c) => {
+    try {
+      const body = (await c.req.json()) as Record<string, unknown>;
+      const note = await notesStore.createNote({
+        title: String(body.title ?? ""),
+        body: String(body.body ?? ""),
+        project: body.project ? String(body.project) : undefined,
+        folder: body.folder ? String(body.folder) : undefined,
+        source: body.source ? String(body.source) : "web-ui",
+        tags: Array.isArray(body.tags) ? body.tags.map(String) : undefined,
+        kind: body.kind === "handoff" || body.kind === "task" ? body.kind : "note",
+        audience: body.audience ? String(body.audience) : body.for ? String(body.for) : undefined,
+      });
+      return c.json({ note }, 201);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Failed to create note" }, 400);
+    }
+  });
+
+  app.patch("/api/board/:id", async (c) => {
+    try {
+      const id = c.req.param("id");
+      const body = (await c.req.json()) as Record<string, unknown>;
+      const note = await notesStore.updateNote(id, {
+        ...(body.title !== undefined ? { title: String(body.title) } : {}),
+        ...(body.body !== undefined ? { body: String(body.body) } : {}),
+        ...(body.project !== undefined ? { project: String(body.project) } : {}),
+        ...(body.folder !== undefined ? { folder: String(body.folder) } : {}),
+        ...(body.tags !== undefined ? { tags: Array.isArray(body.tags) ? body.tags.map(String) : [] } : {}),
+        ...(body.audience !== undefined ? { audience: String(body.audience) } : {}),
+        ...(body.kind === "note" || body.kind === "handoff" || body.kind === "task" ? { kind: body.kind } : {}),
+        ...(body.status === "" || body.status === "open" || body.status === "claimed" || body.status === "done"
+          ? { status: body.status }
+          : {}),
+        ...(body.claimedBy !== undefined ? { claimedBy: String(body.claimedBy) } : {}),
+        ...(body.pinned !== undefined ? { pinned: Boolean(body.pinned) } : {}),
+      });
+      return c.json({ note });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Failed to update note" }, 400);
+    }
+  });
+
+  app.post("/api/board/:id/trash", async (c) => {
+    try {
+      const note = await notesStore.trashNote(c.req.param("id"));
+      return c.json({ note });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Not found" }, 404);
+    }
+  });
+
+  app.post("/api/board/:id/restore", async (c) => {
+    try {
+      const note = await notesStore.restoreNote(c.req.param("id"));
+      return c.json({ note });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Not found" }, 404);
+    }
+  });
+
+  app.get("/api/board/export", async (c) => {
+    const payload = await notesStore.exportBoard();
+    return c.json(payload);
+  });
+
+  app.post("/api/board/import", async (c) => {
+    try {
+      const body = (await c.req.json()) as { notes?: Record<string, unknown>[] };
+      const result = await notesStore.importBoard(Array.isArray(body.notes) ? body.notes : []);
+      return c.json(result);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Import failed" }, 400);
+    }
+  });
+
+  // ---- Groups API ----
+  app.get("/api/groups", async (c) => c.json({ groups: await notesStore.listGroups() }));
+
+  app.post("/api/groups", async (c) => {
+    try {
+      const body = (await c.req.json()) as {
+        name?: string;
+        description?: string;
+        webhookUrl?: string;
+        webhookBearer?: string;
+      };
+      const group = await notesStore.createGroup({
+        name: body.name ?? "",
+        description: body.description,
+        webhookUrl: body.webhookUrl,
+        webhookBearer: body.webhookBearer,
+      });
+      return c.json({ group }, 201);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Failed to create group" }, 400);
+    }
+  });
+
+  app.patch("/api/groups/:id", async (c) => {
+    try {
+      const body = (await c.req.json()) as {
+        name?: string;
+        description?: string;
+        webhookUrl?: string | null;
+        webhookBearer?: string | null;
+      };
+      const group = await notesStore.updateGroup(c.req.param("id"), body);
+      return c.json({ group });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Failed to update group" }, 400);
+    }
+  });
+
+  app.delete("/api/groups/:id", async (c) => {
+    const deleted = await notesStore.deleteGroup(c.req.param("id"));
+    if (!deleted) return c.json({ error: "Group not found" }, 404);
+    return c.json({ deleted });
+  });
+
+  // ---- Projects API ----
+  app.get("/api/projects", async (c) => {
+    const includeArchived = c.req.query("includeArchived") !== "false";
+    return c.json({ projects: await notesStore.listProjects(includeArchived) });
+  });
+
+  app.post("/api/projects", async (c) => {
+    try {
+      const body = (await c.req.json()) as { name?: string; description?: string };
+      const project = await notesStore.createProject({
+        name: body.name ?? "",
+        description: body.description,
+      });
+      return c.json({ project }, 201);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Failed to create project" }, 400);
+    }
+  });
+
+  app.post("/api/projects/:id/archive", async (c) => {
+    const project = await notesStore.archiveProject(c.req.param("id"));
+    if (!project) return c.json({ error: "Project not found" }, 404);
+    return c.json({ project });
+  });
+
+  // ---- API Keys & Audit API ----
+  app.get("/api/keys", async (c) => {
+    const [keys, events] = await Promise.all([
+      keyStore.listKeys(),
+      keyStore.listEvents({ limit: 50 }),
+    ]);
+    return c.json({ keys, events });
+  });
+
+  app.post("/api/keys", async (c) => {
+    try {
+      const body = (await c.req.json()) as { label?: string; note?: string };
+      const created = await keyStore.createKey({
+        label: body.label ?? "",
+        note: body.note,
+        createdBy: "web-ui",
+      });
+      return c.json(created, 201);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Failed to create key" }, 400);
+    }
+  });
+
+  app.post("/api/keys/:id/revoke", async (c) => {
+    const revoked = await keyStore.revokeKey(c.req.param("id"), "web-ui");
+    if (!revoked) return c.json({ error: "Active key not found" }, 404);
+    return c.json({ key: revoked });
+  });
+
+  // ---- Global Webhooks API ----
+  app.get("/api/hooks", async (c) => c.json({ hooks: await notesStore.listHooks() }));
+
+  app.post("/api/hooks", async (c) => {
+    try {
+      const body = (await c.req.json()) as {
+        id?: string;
+        name?: string;
+        url?: string;
+        bearer?: string;
+        environment?: "preview" | "production" | "all";
+      };
+      const hook = await notesStore.saveHook({
+        id: body.id,
+        name: body.name ?? "",
+        url: body.url ?? "",
+        bearer: body.bearer,
+        environment: body.environment ?? "all",
+      });
+      return c.json({ hook }, 201);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Failed to save webhook" }, 400);
+    }
+  });
+
+  app.delete("/api/hooks/:id", async (c) => {
+    const ok = await notesStore.deleteHook(c.req.param("id"));
+    if (!ok) return c.json({ error: "Webhook not found" }, 404);
+    return c.json({ ok: true });
+  });
+
+  app.post("/api/hooks/:id/test", async (c) => {
+    const hook = await notesStore.getDecryptedHook(c.req.param("id"));
+    if (!hook) return c.json({ error: "Webhook not found" }, 404);
+    const result = await testWebhookEndpoint(hook.url, hook.bearer);
+    return c.json(result);
+  });
+
+  // ---- Static Client UI (built Vite SPA) ----
+  const clientDistDir = overrides.clientDistDir ?? resolve(process.cwd(), "dist/client");
+  if (existsSync(clientDistDir)) {
+    app.get("*", (c) => {
+      const reqPath = c.req.path === "/" ? "/index.html" : c.req.path;
+      const safeRel = reqPath.replace(/^\/+/, "").replace(/\.\./g, "");
+      const candidate = join(clientDistDir, safeRel);
+      const target = existsSync(candidate) && !candidate.endsWith("/")
+        ? candidate
+        : join(clientDistDir, "index.html");
+      if (!existsSync(target)) return c.text("Not found", 404);
+      const ext = extname(target);
+      const content = readFileSync(target);
+      return new Response(content, {
+        status: 200,
+        headers: { "Content-Type": MIME_TYPES[ext] ?? "application/octet-stream" },
+      });
+    });
+  } else {
+    app.get("/", (c) =>
+      c.html(
+        `<!doctype html><html><body style="font-family:system-ui;padding:2rem"><h1>${escapeHtml(config.serverName)}</h1><p>MCP endpoint is live at <code>/mcp</code>. Build the web UI with <code>pnpm build</code> or run Vite dev server.</p></body></html>`,
+      ),
+    );
+  }
+
+  return {
+    app,
+    db,
+    keyStore,
+    oauthStore,
+    notesStore,
+    registry,
+    async close() {
+      await db.close();
+    },
+  };
+}
