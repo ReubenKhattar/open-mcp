@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 export interface ServerConfig {
   port: number;
   serverName: string;
+  appName: string;
   publicUrl?: string;
   databaseUrl?: string;
   pgliteDataDir: string;
@@ -54,6 +55,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
   return {
     port,
     serverName: env.OPEN_MCP_SERVER_NAME?.trim() || "open-mcp",
+    appName: env.OPEN_MCP_APP_NAME?.trim() || "Board",
     publicUrl: env.OPEN_MCP_BASE_URL?.trim() || env.OPEN_MCP_PUBLIC_URL?.trim() || undefined,
     databaseUrl: env.DATABASE_URL?.trim() || undefined,
     pgliteDataDir: env.PGLITE_DATA_DIR?.trim() || ".open-mcp-data",

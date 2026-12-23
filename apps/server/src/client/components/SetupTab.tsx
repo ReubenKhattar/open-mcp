@@ -135,9 +135,9 @@ export function SetupTab({
       <div className="card hero-card">
         <div className="row space-between">
           <div>
-            <h2>Welcome to {config.serverName}</h2>
+            <h2>Welcome to {config.serverName} · {config.appName}</h2>
             <p className="muted" style={{ margin: "0 0 0.75rem", maxWidth: 680 }}>
-              Your standalone MCP server and shared notes/handoffs board is running. Follow the quick steps below to create a queue, mint an API key, and connect any MCP client.
+              Your standalone MCP server for {config.appName} (shared notes, tickets, and handoffs) is running. Follow the quick steps below to create a queue, mint an API key, and connect any MCP client.
             </p>
             <div className="row">
               <span className="pill ok">

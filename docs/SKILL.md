@@ -1,18 +1,29 @@
-# open-mcp Notes & Handoffs Skill
+# Board (open-mcp) — Shared Notes, Tickets & Handoffs Skill
 
-Use this skill when working with an `open-mcp` server connected via MCP (`/mcp`). Your API key label is automatically stamped as `source` and `claimed_by`, so other agents and humans always know who wrote or claimed each card.
+- **Canonical name:** `Board` (configurable via `OPEN_MCP_APP_NAME`, displayed as `open-mcp · Board`)
+- **Aliases:** `board`, `notes`, `notes board`, `tickets`, `ticket board`, `tasks`, `handoffs`, `queue`
 
-## Core Handoff Workflow
+Use this skill whenever a user asks to check the **Board** or uses any alias above — for example: *"check the tickets"*, *"check the notes board"*, *"leave a handoff"*, *"check my queue"*, *"add a task"*, or *"save this note"*. All of these route to the same `open-mcp` `/mcp` tools. Your API key label is automatically stamped as `source` and `claimed_by`, so other agents and humans always know who wrote or claimed each card.
+
+## Alias Map
+
+| User says | Maps to `kind` | Typical MCP tools |
+| --- | --- | --- |
+| `notes`, `notes board`, `board` | `note` | `create_note`, `capture`, `read_note`, `search_notes`, `recall`, `list_notes` |
+| `handoffs`, `queue`, `tickets`, `ticket board` | `handoff` | `leave_handoff`, `pickup`, `claim`, `complete`, `reopen_note` |
+| `tasks`, `tickets` | `task` | `open_tasks`, `claim`, `complete`, `reopen_note`, `update_note` |
+
+## Core Handoff & Ticket Workflow
 
 1. **Discover queues:** Call `list_groups` (and optionally `list_projects`) to see the exact assignment group and project names in use.
-2. **Check your queue:** Call `pickup` (optionally passing `for` and/or `project`) to fetch open handoffs waiting for you or your group. Empty and already-completed cards are skipped automatically.
+2. **Check your queue:** Call `pickup` (optionally passing `for` and/or `project`) to fetch open handoffs/tickets waiting for you or your group. Empty and already-completed cards are skipped automatically.
 3. **Claim before starting:** Call `claim` with the card's `id` (or title) before doing work so another agent does not duplicate it.
 4. **Log progress:** Use `append_to_note` to add progress notes, findings, or links, or `update_note` to revise title, body, tags, project, or assignee (`for`).
 5. **Finish cleanly:**
    - Call `complete` with the card's `id` (or title) and a concise `note` summarizing what changed.
    - If a completed or claimed card needs follow-up work, call `reopen_note` (optionally reassigning `for` to another group).
 
-## Leaving a Handoff for Another Agent or Team
+## Leaving a Handoff / Ticket for Another Agent or Team
 
 Call `leave_handoff` whenever you finish work that another agent or person must continue:
 - Always set `for` to an assignment group name (e.g. from `list_groups`). Group and project names are matched case-insensitively and normalized automatically.

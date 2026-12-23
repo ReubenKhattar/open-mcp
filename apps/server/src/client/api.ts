@@ -1,5 +1,6 @@
 export interface AppConfig {
   serverName: string;
+  appName: string;
   publicUrl: string;
   mcpUrl: string;
   driver: "postgres" | "pglite";

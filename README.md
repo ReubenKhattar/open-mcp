@@ -68,6 +68,7 @@ docs/
 | --- | --- | --- |
 | `PORT` | `3000` | HTTP port for the Node server |
 | `OPEN_MCP_SERVER_NAME` | `open-mcp` | Server name shown in MCP `initialize` and Web UI |
+| `OPEN_MCP_APP_NAME` | `Board` | Primary display name shown in the Web UI wordmark (`open-mcp · <name>`) |
 | `OPEN_MCP_BASE_URL` | *(inferred)* | Reachable base URL for OAuth metadata and connect snippets (alias: `OPEN_MCP_PUBLIC_URL`) |
 | `DATABASE_URL` | *(unset)* | PostgreSQL connection string; omit to use embedded PGlite |
 | `PGLITE_DATA_DIR` | `.open-mcp-data` | Local directory for PGlite storage |

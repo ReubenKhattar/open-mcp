@@ -10,6 +10,12 @@ A standalone, self-hostable Model Context Protocol (MCP) server and collaborativ
 
 ---
 
+## Naming & Aliases
+The canonical display name for this tool inside `open-mcp` is **Board** (shown as `open-mcp · Board` in the Web UI and configurable via `OPEN_MCP_APP_NAME`). All of the following user terms refer to this exact same shared board and MCP toolset:
+`board`, `notes`, `notes board`, `tickets`, `ticket board`, `tasks`, `handoffs`, `queue`.
+
+---
+
 ## Step 1: Check Prerequisites
 Choose **Option A (Node + pnpm, fastest)** or **Option B (Docker)**.
 - **Option A:** Node.js 20+ and `pnpm` (`corepack enable` if `pnpm` is missing).

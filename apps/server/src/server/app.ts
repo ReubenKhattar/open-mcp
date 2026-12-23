@@ -260,6 +260,7 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
     c.json({
       ok: true,
       serverName: config.serverName,
+      appName: config.appName,
       driver: db.driver,
       tools: registry.listDescriptors().length,
     }),
@@ -269,6 +270,7 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
     const origin = publicOriginFromRequest(c.req.raw, config.publicUrl);
     return c.json({
       serverName: config.serverName,
+      appName: config.appName,
       publicUrl: origin,
       mcpUrl: `${origin}/mcp`,
       driver: db.driver,

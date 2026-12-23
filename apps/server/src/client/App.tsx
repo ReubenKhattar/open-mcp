@@ -32,6 +32,7 @@ export function App() {
   async function loadConfig() {
     const data = await apiFetch<AppConfig>("/api/config");
     setConfig(data);
+    document.title = `${data.serverName} · ${data.appName}`;
   }
 
   useEffect(() => {
@@ -73,7 +74,7 @@ export function App() {
     return (
       <div className="app-shell" style={{ maxWidth: 420, marginTop: "4rem" }}>
         <div className="card">
-          <h2>{config.serverName} — Sign In</h2>
+          <h2>{config.serverName} · {config.appName} — Sign In</h2>
           <p className="muted">Admin protection is enabled for this deployment.</p>
           {authError && <div className="error-banner">{authError}</div>}
           <form onSubmit={handleLogin}>
@@ -101,8 +102,8 @@ export function App() {
         <div className="brand">
           <div className="brand-mark">M</div>
           <div className="brand-text">
-            <h1>{config.serverName}</h1>
-            <div className="brand-sub">Modular MCP Server &amp; Shared Notes Board</div>
+            <h1>{config.serverName} · {config.appName}</h1>
+            <div className="brand-sub">Shared Notes, Tickets &amp; Handoffs</div>
           </div>
         </div>
         <div className="topbar-meta">
