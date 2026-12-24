@@ -1,6 +1,6 @@
 import type { BoardNote, NoteKind, NotePriority, NoteStatus } from "../api";
 
-export type DisplayStatus = "open" | "in_progress" | "done";
+export type DisplayStatus = "open" | "in_progress" | "done" | "blocked";
 
 export function shortId(id: string): string {
   const compact = id.replace(/-/g, "");
@@ -10,13 +10,19 @@ export function shortId(id: string): string {
 export function displayStatus(note: Pick<BoardNote, "status" | "kind">): DisplayStatus {
   if (note.status === "claimed") return "in_progress";
   if (note.status === "done") return "done";
+  if (note.status === "blocked") return "blocked";
   return "open";
 }
 
 export function statusLabel(status: DisplayStatus): string {
   if (status === "in_progress") return "In Progress";
   if (status === "done") return "Done";
+  if (status === "blocked") return "Blocked";
   return "Open";
+}
+
+export function memberName(member: { name: string } | null | undefined, fallback = ""): string {
+  return member?.name || fallback;
 }
 
 export function kindLabel(kind: NoteKind): string {

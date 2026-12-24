@@ -3,29 +3,37 @@ import {
   ChevronsLeft,
   ChevronsRight,
   FolderKanban,
+  Inbox,
   KeyRound,
   LayoutDashboard,
   ListTodo,
   Settings,
-  Webhook,
+  UserRound,
+  Users,
 } from "lucide-react";
 
-export type ViewId = "board" | "queue" | "groups" | "keys" | "webhooks" | "setup";
+export type ViewId = "board" | "queue" | "assigned" | "opened" | "unassigned" | "directory" | "groups" | "keys" | "webhooks" | "setup";
 
 export interface NavCounts {
   board: number;
   queue: number;
+  assigned: number;
+  opened: number;
+  unassigned: number;
+  directory: number;
   groups: number;
   keys: number;
-  webhooks: number;
 }
 
 const ITEMS: { id: ViewId; label: string; icon: typeof LayoutDashboard; countKey?: keyof NavCounts }[] = [
   { id: "board", label: "Board", icon: LayoutDashboard, countKey: "board" },
+  { id: "assigned", label: "Assigned to Me", icon: UserRound, countKey: "assigned" },
+  { id: "opened", label: "Opened by Me", icon: Inbox, countKey: "opened" },
+  { id: "unassigned", label: "Unassigned", icon: ListTodo, countKey: "unassigned" },
   { id: "queue", label: "Queue / Handoffs", icon: ListTodo, countKey: "queue" },
+  { id: "directory", label: "Directory", icon: Users, countKey: "directory" },
   { id: "groups", label: "Groups & Projects", icon: FolderKanban, countKey: "groups" },
   { id: "keys", label: "API Keys & Connect", icon: KeyRound, countKey: "keys" },
-  { id: "webhooks", label: "Webhooks", icon: Webhook, countKey: "webhooks" },
   { id: "setup", label: "Setup", icon: Settings },
 ];
 

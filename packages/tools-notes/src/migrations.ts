@@ -69,4 +69,40 @@ export const NOTES_MIGRATIONS: DbMigration[] = [
       create index if not exists board_notes_priority_idx on board_notes (priority);
     `,
   },
+  {
+    id: "notes_0003_directory_ownership",
+    sql: `
+      create table if not exists directory_members (
+        id text primary key,
+        name text not null,
+        handle text not null unique,
+        kind text not null default 'user',
+        role text not null default '',
+        webhook_url text not null default '',
+        webhook_secret_encrypted text not null default '',
+        webhook_events text not null default '["created","assigned","reassigned","reopened","resolved","closed","blocked","status_changed","work_note","comment"]',
+        created_at timestamptz not null default now(),
+        updated_at timestamptz not null default now()
+      );
+
+      create unique index if not exists directory_members_handle_idx on directory_members (lower(handle));
+      create index if not exists directory_members_kind_idx on directory_members (kind, lower(name));
+
+      alter table board_notes add column if not exists caller_id text not null default '';
+      alter table board_notes add column if not exists assigned_to_id text not null default '';
+      alter table board_notes add column if not exists watch_list text not null default '[]';
+      alter table board_notes add column if not exists group_id text not null default '';
+
+      create index if not exists board_notes_caller_idx on board_notes (caller_id);
+      create index if not exists board_notes_assigned_idx on board_notes (assigned_to_id);
+      create index if not exists board_notes_group_id_idx on board_notes (group_id);
+
+      update board_notes n
+      set group_id = g.id
+      from assignment_groups g
+      where coalesce(n.group_id, '') = ''
+        and coalesce(n.audience, '') <> ''
+        and (lower(n.audience) = lower(g.name) or n.audience = g.slug);
+    `,
+  },
 ];

@@ -1,17 +1,22 @@
 import { useState } from "react";
 import { X } from "lucide-react";
-import type { AssignmentGroup, NoteKind, NotePriority, ProjectRecord } from "../api";
+import type { AssignmentGroup, DirectoryMember, NoteKind, NotePriority, ProjectRecord } from "../api";
+import { MemberSelect, WatchListPicker } from "./MemberSelect";
 
 export function NewRecordModal({
   defaultProject,
   projects,
   groups,
+  members,
+  actingAsId,
   onClose,
   onCreate,
 }: {
   defaultProject: string;
   projects: ProjectRecord[];
   groups: AssignmentGroup[];
+  members: DirectoryMember[];
+  actingAsId: string;
   onClose: () => void;
   onCreate: (payload: {
     title: string;
@@ -21,6 +26,10 @@ export function NewRecordModal({
     audience: string;
     tags: string[];
     priority: NotePriority;
+    callerId: string;
+    assignedToId: string;
+    watchList: string[];
+    actor_id?: string;
   }) => Promise<void>;
 }) {
   const [title, setTitle] = useState("");
@@ -30,6 +39,9 @@ export function NewRecordModal({
   const [audience, setAudience] = useState("");
   const [priority, setPriority] = useState<NotePriority>("normal");
   const [tagsText, setTagsText] = useState("");
+  const [callerId, setCallerId] = useState(actingAsId);
+  const [assignedToId, setAssignedToId] = useState("");
+  const [watchList, setWatchList] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
 
@@ -46,6 +58,10 @@ export function NewRecordModal({
         audience,
         priority,
         tags: tagsText.split(",").map((t) => t.trim()).filter(Boolean),
+        callerId,
+        assignedToId,
+        watchList,
+        actor_id: actingAsId || undefined,
       });
       onClose();
     } catch (err) {
@@ -62,7 +78,7 @@ export function NewRecordModal({
         <div className="modal-head">
           <div>
             <h2 id="new-record-title">New Record</h2>
-            <p className="muted">Create a note, task, checklist, or handoff.</p>
+            <p className="muted">Set Caller and Assigned To from the Directory. Assignment Group is optional.</p>
           </div>
           <button type="button" className="icon-btn" onClick={onClose} aria-label="Close">
             <X size={16} />
@@ -71,8 +87,8 @@ export function NewRecordModal({
         <form className="modal-body" onSubmit={handleSubmit}>
           {error && <div className="error-banner">{error}</div>}
           <div className="field">
-            <label>Title</label>
-            <input value={title} onChange={(e) => setTitle(e.target.value)} required placeholder="Short descriptive title" />
+            <label htmlFor="new-record-title-input">Title</label>
+            <input id="new-record-title-input" value={title} onChange={(e) => setTitle(e.target.value)} required placeholder="Short descriptive title" />
           </div>
           <div className="row">
             <div className="field">
@@ -95,6 +111,22 @@ export function NewRecordModal({
           </div>
           <div className="row">
             <div className="field">
+              <label>Caller</label>
+              <MemberSelect members={members} value={callerId} onChange={setCallerId} placeholder="Acting user" />
+            </div>
+            <div className="field">
+              <label htmlFor="new-record-assigned">Assigned To</label>
+              <MemberSelect
+                id="new-record-assigned"
+                members={members}
+                value={assignedToId}
+                onChange={setAssignedToId}
+                placeholder={kind === "handoff" ? "Required for 1-to-1 handoffs" : "Unassigned"}
+              />
+            </div>
+          </div>
+          <div className="row">
+            <div className="field">
               <label>Project</label>
               <input list="new-project-options" value={project} onChange={(e) => setProject(e.target.value)} />
               <datalist id="new-project-options">
@@ -104,20 +136,18 @@ export function NewRecordModal({
               </datalist>
             </div>
             <div className="field">
-              <label>Assignment Group</label>
-              <input
-                list="new-group-options"
-                value={audience}
-                onChange={(e) => setAudience(e.target.value)}
-                required={kind === "handoff"}
-                placeholder={kind === "handoff" ? "Required for handoffs" : "Optional"}
-              />
-              <datalist id="new-group-options">
+              <label>Assignment Group (optional)</label>
+              <select value={audience} onChange={(e) => setAudience(e.target.value)}>
+                <option value="">No group</option>
                 {groups.map((g) => (
-                  <option key={g.id} value={g.name} />
+                  <option key={g.id} value={g.name}>{g.name}</option>
                 ))}
-              </datalist>
+              </select>
             </div>
+          </div>
+          <div className="field">
+            <label>Watch List</label>
+            <WatchListPicker members={members} value={watchList} onChange={setWatchList} />
           </div>
           <div className="field">
             <label>Body (Markdown, checklists supported)</label>
@@ -133,7 +163,7 @@ export function NewRecordModal({
           </div>
           <div className="row space-between">
             <button type="button" className="secondary" onClick={onClose}>Cancel</button>
-            <button type="submit" disabled={saving}>{saving ? "Creating…" : "Create Record"}</button>
+            <button type="submit" disabled={saving || (kind === "handoff" && !assignedToId && !audience)}>{saving ? "Creating…" : "Create Record"}</button>
           </div>
         </form>
       </div>

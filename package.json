@@ -21,6 +21,7 @@
     "start": "pnpm --filter @open-mcp/server start"
   },
   "devDependencies": {
+    "@playwright/test": "^1.66.1",
     "@types/node": "^22.13.0",
     "typescript": "^5.8.2",
     "vitest": "^3.0.8"

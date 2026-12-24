@@ -40,7 +40,7 @@ export function StatusPill({
   status: DisplayStatus;
   onClick?: () => void;
 }) {
-  const cls = status === "done" ? "ok" : status === "in_progress" ? "warn" : "info";
+  const cls = status === "done" ? "ok" : status === "in_progress" ? "warn" : status === "blocked" ? "danger" : "info";
   const Icon = status === "done" ? CheckCircle2 : status === "in_progress" ? CircleDot : AlertTriangle;
   return (
     <button type="button" className={`pill ${cls}`} onClick={(e) => { e.stopPropagation(); onClick?.(); }}>
@@ -81,6 +81,23 @@ export function GroupPill({ name, onClick }: { name: string; onClick?: () => voi
   return (
     <button type="button" className="pill" onClick={(e) => { e.stopPropagation(); onClick?.(); }}>
       <Users size={12} />
+      {name}
+    </button>
+  );
+}
+
+export function MemberPill({
+  name,
+  kind,
+  onClick,
+}: {
+  name: string;
+  kind?: "user" | "bot";
+  onClick?: () => void;
+}) {
+  if (!name) return <span className="muted">Unassigned</span>;
+  return (
+    <button type="button" className={`pill ${kind === "bot" ? "accent" : ""}`} onClick={(e) => { e.stopPropagation(); onClick?.(); }}>
       {name}
     </button>
   );

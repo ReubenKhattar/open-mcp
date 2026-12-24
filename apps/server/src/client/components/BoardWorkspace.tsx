@@ -11,15 +11,16 @@ import {
   UserRound,
   Users,
 } from "lucide-react";
-import type { AssignmentGroup, BoardNote, ProjectRecord } from "../api";
+import type { AssignmentGroup, BoardNote, DirectoryMember, ProjectRecord } from "../api";
 import {
   displayStatus,
   matchesStatusFilter,
+  memberName,
   previewLine,
   relativeTime,
   shortId,
 } from "../lib/display";
-import { GroupPill, KindIcon, PriorityPill, ProjectPill, StatusPill } from "./Pills";
+import { GroupPill, KindIcon, MemberPill, PriorityPill, ProjectPill, StatusPill } from "./Pills";
 
 export interface BoardFilters {
   search: string;
@@ -29,8 +30,11 @@ export interface BoardFilters {
   status: string;
   priority: string;
   tag: string;
+  callerId: string;
+  assignedToId: string;
   includeTrashed: boolean;
   kpi: "" | "active" | "queue" | "progress" | "done";
+  slice: "" | "assigned" | "opened" | "unassigned";
 }
 
 export const EMPTY_FILTERS: BoardFilters = {
@@ -41,11 +45,19 @@ export const EMPTY_FILTERS: BoardFilters = {
   status: "",
   priority: "",
   tag: "",
+  callerId: "",
+  assignedToId: "",
   includeTrashed: false,
   kpi: "",
+  slice: "",
 };
 
-export function applyBoardFilters(notes: BoardNote[], filters: BoardFilters, queueOnly = false): BoardNote[] {
+export function applyBoardFilters(
+  notes: BoardNote[],
+  filters: BoardFilters,
+  queueOnly = false,
+  actingAsId = "",
+): BoardNote[] {
   return notes.filter((note) => {
     if (!filters.includeTrashed && note.trashedAt) return false;
     if (queueOnly && note.kind === "note") return false;
@@ -55,6 +67,11 @@ export function applyBoardFilters(notes: BoardNote[], filters: BoardFilters, que
     if (filters.kind && note.kind !== filters.kind) return false;
     if (filters.priority && (note.priority || "normal") !== filters.priority) return false;
     if (filters.tag && !note.tags.map((t) => t.toLowerCase()).includes(filters.tag.toLowerCase())) return false;
+    if (filters.callerId && note.callerId !== filters.callerId) return false;
+    if (filters.assignedToId && note.assignedToId !== filters.assignedToId) return false;
+    if (filters.slice === "assigned" && note.assignedToId !== actingAsId) return false;
+    if (filters.slice === "opened" && note.callerId !== actingAsId) return false;
+    if (filters.slice === "unassigned" && (note.assignedToId || note.claimedBy)) return false;
     if (!matchesStatusFilter(note, filters.status)) return false;
     if (filters.kpi === "active" && note.trashedAt) return false;
     if (filters.kpi === "queue" && !(note.kind !== "note" && displayStatus(note) === "open")) return false;
@@ -62,7 +79,7 @@ export function applyBoardFilters(notes: BoardNote[], filters: BoardFilters, que
     if (filters.kpi === "done" && displayStatus(note) !== "done") return false;
     if (filters.search.trim()) {
       const q = filters.search.trim().toLowerCase();
-      const hay = `${note.id} ${note.title} ${note.body} ${note.project} ${note.audience} ${note.claimedBy} ${note.tags.join(" ")}`.toLowerCase();
+      const hay = `${note.id} ${note.title} ${note.body} ${note.project} ${note.audience} ${note.claimedBy} ${note.caller?.name ?? ""} ${note.assignedTo?.name ?? ""} ${note.tags.join(" ")}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -75,10 +92,12 @@ export function BoardWorkspace({
   notes,
   projects,
   groups,
+  members,
   filters,
   viewMode,
   selectedId,
   queueOnly,
+  actingAsId,
   loading,
   onFilters,
   onViewMode,
@@ -89,10 +108,12 @@ export function BoardWorkspace({
   notes: BoardNote[];
   projects: ProjectRecord[];
   groups: AssignmentGroup[];
+  members: DirectoryMember[];
   filters: BoardFilters;
   viewMode: "table" | "kanban";
   selectedId: string | null;
   queueOnly?: boolean;
+  actingAsId: string;
   loading: boolean;
   onFilters: (next: BoardFilters) => void;
   onViewMode: (mode: "table" | "kanban") => void;
@@ -105,7 +126,7 @@ export function BoardWorkspace({
     progress: activeNotes.filter((n) => displayStatus(n) === "in_progress").length,
     done: activeNotes.filter((n) => displayStatus(n) === "done").length,
   };
-  const filtered = applyBoardFilters(notes, filters, queueOnly);
+  const filtered = applyBoardFilters(notes, filters, queueOnly, actingAsId);
   const chips = [
     filters.project && { key: "project", label: `Project: ${filters.project}` },
     filters.group && { key: "group", label: `Group: ${filters.group}` },
@@ -113,6 +134,8 @@ export function BoardWorkspace({
     filters.status && { key: "status", label: `Status: ${filters.status.replace("_", " ")}` },
     filters.priority && { key: "priority", label: `Priority: ${filters.priority}` },
     filters.tag && { key: "tag", label: `Tag: ${filters.tag}` },
+    filters.callerId && { key: "callerId", label: `Caller: ${members.find((m) => m.id === filters.callerId)?.name ?? filters.callerId}` },
+    filters.assignedToId && { key: "assignedToId", label: `Assigned: ${members.find((m) => m.id === filters.assignedToId)?.name ?? filters.assignedToId}` },
     filters.kpi && { key: "kpi", label: `KPI: ${filters.kpi}` },
     filters.search && { key: "search", label: `Search: ${filters.search}` },
   ].filter(Boolean) as { key: keyof BoardFilters; label: string }[];
@@ -122,12 +145,13 @@ export function BoardWorkspace({
   }
 
   function clearAll() {
-    onFilters({ ...EMPTY_FILTERS, includeTrashed: filters.includeTrashed });
+    onFilters({ ...EMPTY_FILTERS, includeTrashed: filters.includeTrashed, slice: filters.slice });
   }
 
-  const columns: { id: "open" | "in_progress" | "done"; label: string }[] = [
+  const columns: { id: "open" | "in_progress" | "blocked" | "done"; label: string }[] = [
     { id: "open", label: "Open" },
     { id: "in_progress", label: "In Progress" },
+    { id: "blocked", label: "Blocked" },
     { id: "done", label: "Done" },
   ];
 
@@ -173,6 +197,7 @@ export function BoardWorkspace({
           <option value="">All statuses</option>
           <option value="open">Open</option>
           <option value="in_progress">In Progress</option>
+          <option value="blocked">Blocked</option>
           <option value="done">Done</option>
         </select>
         <select value={filters.priority} onChange={(e) => setFilter("priority", e.target.value)}>
@@ -191,6 +216,14 @@ export function BoardWorkspace({
         <select value={filters.project} onChange={(e) => setFilter("project", e.target.value)}>
           <option value="">All projects</option>
           {projects.map((p) => <option key={p.id} value={p.name}>{p.name}</option>)}
+        </select>
+        <select value={filters.assignedToId} onChange={(e) => setFilter("assignedToId", e.target.value)}>
+          <option value="">All assignees</option>
+          {members.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
+        </select>
+        <select value={filters.callerId} onChange={(e) => setFilter("callerId", e.target.value)}>
+          <option value="">All callers</option>
+          {members.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
         </select>
         <select value={filters.group} onChange={(e) => setFilter("group", e.target.value)}>
           <option value="">All groups</option>
@@ -216,7 +249,7 @@ export function BoardWorkspace({
       {loading ? (
         <p className="muted">Loading records…</p>
       ) : viewMode === "kanban" ? (
-        <div className="kanban">
+        <div className="kanban kanban-4">
           {columns.map((col) => {
             const items = filtered.filter((n) => displayStatus(n) === col.id);
             return (
@@ -233,6 +266,19 @@ export function BoardWorkspace({
                       <div className="record-preview">{previewLine(note.body)}</div>
                       <div className="row" style={{ marginTop: 8 }}>
                         <ProjectPill name={note.project} onClick={() => setFilter("project", note.project)} />
+                        <MemberPill
+                          name={memberName(note.assignedTo, note.claimedBy)}
+                          kind={note.assignedTo?.kind}
+                          onClick={() => note.assignedToId && setFilter("assignedToId", note.assignedToId)}
+                        />
+                      </div>
+                      <div className="row" style={{ marginTop: 6 }}>
+                        <span className="muted">Caller</span>
+                        <MemberPill
+                          name={memberName(note.caller, note.source)}
+                          kind={note.caller?.kind}
+                          onClick={() => note.callerId && setFilter("callerId", note.callerId)}
+                        />
                         <GroupPill name={note.audience} onClick={() => setFilter("group", note.audience)} />
                       </div>
                     </button>
@@ -253,14 +299,15 @@ export function BoardWorkspace({
                   <th><span className="th-label"><CircleDot size={12} /> Status</span></th>
                   <th><span className="th-label"><Flag size={12} /> Priority</span></th>
                   <th><span className="th-label"><FolderKanban size={12} /> Project</span></th>
+                  <th><span className="th-label"><UserRound size={12} /> Caller</span></th>
+                  <th><span className="th-label"><UserRound size={12} /> Assigned To</span></th>
                   <th><span className="th-label"><Users size={12} /> Group</span></th>
-                  <th><span className="th-label"><UserRound size={12} /> Assigned</span></th>
                   <th><span className="th-label"><Clock3 size={12} /> Updated</span></th>
                 </tr>
               </thead>
               <tbody>
                 {filtered.length === 0 ? (
-                  <tr><td colSpan={8} className="muted">No records match the current filters.</td></tr>
+                  <tr><td colSpan={9} className="muted">No records match the current filters.</td></tr>
                 ) : filtered.map((note) => (
                   <tr key={note.id} className={selectedId === note.id ? "selected" : ""} onClick={() => onOpen(note.id)}>
                     <td>
@@ -272,13 +319,27 @@ export function BoardWorkspace({
                       <div className="mobile-meta">
                         <StatusPill status={displayStatus(note)} onClick={() => setFilter("status", displayStatus(note))} />
                         <PriorityPill priority={note.priority || "normal"} onClick={() => setFilter("priority", note.priority || "normal")} />
+                        <MemberPill name={memberName(note.assignedTo, note.claimedBy) || "Unassigned"} onClick={() => note.assignedToId && setFilter("assignedToId", note.assignedToId)} />
                       </div>
                     </td>
                     <td><StatusPill status={displayStatus(note)} onClick={() => setFilter("status", displayStatus(note))} /></td>
                     <td><PriorityPill priority={note.priority || "normal"} onClick={() => setFilter("priority", note.priority || "normal")} /></td>
                     <td><ProjectPill name={note.project} onClick={() => setFilter("project", note.project)} /></td>
+                    <td>
+                      <MemberPill
+                        name={memberName(note.caller, note.source) || "—"}
+                        kind={note.caller?.kind}
+                        onClick={() => note.callerId && setFilter("callerId", note.callerId)}
+                      />
+                    </td>
+                    <td>
+                      <MemberPill
+                        name={memberName(note.assignedTo, note.claimedBy)}
+                        kind={note.assignedTo?.kind}
+                        onClick={() => note.assignedToId && setFilter("assignedToId", note.assignedToId)}
+                      />
+                    </td>
                     <td><GroupPill name={note.audience} onClick={() => setFilter("group", note.audience)} /></td>
-                    <td>{note.claimedBy || <span className="muted">Unassigned</span>}</td>
                     <td className="muted">{relativeTime(note.updatedAt)}</td>
                   </tr>
                 ))}

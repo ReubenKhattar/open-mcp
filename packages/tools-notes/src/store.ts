@@ -1,23 +1,45 @@
 import { randomUUID } from "node:crypto";
 import type { DbClient } from "@open-mcp/core";
+import {
+  deriveHandleFromName,
+  memberMatchesQuery,
+  normalizeHandle,
+  normalizeMemberWebhookUrl,
+  parseMemberKind,
+  parseWatchList,
+  parseWebhookEvents,
+  serializeWatchList,
+  serializeWebhookEvents,
+  toActorRef,
+  toMemberSummary,
+} from "./directory.js";
 import { normalizeTags, slugify, todayKey } from "./match.js";
 import type {
+  ActorRef,
   AssignmentGroup,
   BoardExportPayload,
   BoardNote,
+  DirectoryMember,
   ExportedBoardNote,
+  MemberKind,
+  MemberSummary,
+  MutationActorInput,
   NoteHookRecord,
   NoteKind,
   NoteNotice,
   NotePriority,
   NoteStatus,
   ProjectRecord,
+  RoutingEvent,
 } from "./types.js";
+import { ASSIGNEE_ROUTING_EVENTS, WATCH_ROUTING_EVENTS } from "./types.js";
 import {
   decryptHookBearer,
+  dispatchMemberWebhooks,
   dispatchNoteWebhooks,
   encryptHookBearer,
   normalizeHookUrl,
+  postMemberWebhook,
   type WebhookTarget,
 } from "./webhooks.js";
 
@@ -34,6 +56,10 @@ type NoteRow = {
   status: string;
   priority: string;
   claimed_by: string;
+  caller_id?: string | null;
+  assigned_to_id?: string | null;
+  watch_list?: string | null;
+  group_id?: string | null;
   pinned: boolean;
   daily_on: string | Date | null;
   trashed_at: string | Date | null;
@@ -71,6 +97,19 @@ type HookRow = {
   updated_at: string | Date;
 };
 
+type MemberRow = {
+  id: string;
+  name: string;
+  handle: string;
+  kind: string;
+  role: string;
+  webhook_url: string;
+  webhook_secret_encrypted: string;
+  webhook_events: string;
+  created_at: string | Date;
+  updated_at: string | Date;
+};
+
 function iso(value: string | Date | null | undefined): string {
   if (!value) return "";
   return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
@@ -93,11 +132,41 @@ export function normalizePriority(value: unknown): NotePriority {
   return "normal";
 }
 
-function toNote(row: NoteRow): BoardNote {
+function normalizeStatus(value: unknown): NoteStatus {
+  const raw = String(value ?? "").trim().toLowerCase();
+  if (raw === "open" || raw === "claimed" || raw === "done" || raw === "blocked") return raw;
+  if (raw === "in_progress") return "claimed";
+  if (raw === "closed" || raw === "resolved") return "done";
+  return "";
+}
+
+function toMember(row: MemberRow): DirectoryMember {
+  return {
+    id: row.id,
+    name: row.name,
+    handle: row.handle,
+    kind: parseMemberKind(row.kind),
+    role: row.role ?? "",
+    webhookUrl: row.webhook_url ?? "",
+    hasWebhookSecret: Boolean(row.webhook_secret_encrypted),
+    webhookEvents: parseWebhookEvents(row.webhook_events),
+    createdAt: iso(row.created_at),
+    updatedAt: iso(row.updated_at),
+  };
+}
+
+function toNote(row: NoteRow, members: Map<string, DirectoryMember> = new Map()): BoardNote {
   const kind: NoteKind =
     row.kind === "handoff" || row.kind === "task" ? row.kind : "note";
-  const status: NoteStatus =
-    row.status === "open" || row.status === "claimed" || row.status === "done" ? row.status : "";
+  const status = normalizeStatus(row.status);
+  const callerId = row.caller_id ?? "";
+  const assignedToId = row.assigned_to_id ?? "";
+  const watchList = parseWatchList(row.watch_list ?? "[]");
+  const caller = toMemberSummary(members.get(callerId) ?? null);
+  const assignedTo = toMemberSummary(members.get(assignedToId) ?? null);
+  const watchers = watchList
+    .map((id) => toMemberSummary(members.get(id) ?? null))
+    .filter((item): item is MemberSummary => Boolean(item));
   return {
     id: row.id,
     title: row.title ?? "",
@@ -111,6 +180,13 @@ function toNote(row: NoteRow): BoardNote {
     status,
     priority: normalizePriority(row.priority),
     claimedBy: row.claimed_by ?? "",
+    callerId,
+    assignedToId,
+    watchList,
+    groupId: row.group_id ?? "",
+    caller,
+    assignedTo,
+    watchers,
     pinned: Boolean(row.pinned),
     dailyOn: dateOnly(row.daily_on),
     trashedAt: row.trashed_at ? iso(row.trashed_at) : "",
@@ -157,6 +233,23 @@ function toHook(row: HookRow): NoteHookRecord {
   };
 }
 
+function recordSnapshot(note: BoardNote): Record<string, unknown> {
+  return {
+    id: note.id,
+    title: note.title,
+    status: note.status,
+    priority: note.priority,
+    kind: note.kind,
+    project: note.project,
+    caller_id: note.callerId,
+    assigned_to_id: note.assignedToId,
+    watch_list: note.watchList,
+    group_id: note.groupId,
+    for: note.audience,
+    claimed_by: note.claimedBy,
+  };
+}
+
 export interface NotesStoreOptions {
   defaultProject?: string;
   hookSecret?: string;
@@ -164,11 +257,56 @@ export interface NotesStoreOptions {
   environment?: "preview" | "production";
 }
 
+export interface NoteWriteInput extends MutationActorInput {
+  id?: string;
+  title: string;
+  body?: string;
+  project?: string;
+  folder?: string;
+  source?: string;
+  tags?: string[];
+  kind?: NoteKind;
+  audience?: string;
+  groupId?: string;
+  status?: NoteStatus;
+  priority?: NotePriority | string;
+  claimedBy?: string;
+  callerId?: string;
+  caller?: string;
+  assignedToId?: string;
+  assignedTo?: string;
+  watchList?: string[] | string;
+  pinned?: boolean;
+  dailyOn?: string | null;
+}
+
+export interface NotePatchInput extends MutationActorInput {
+  title?: string;
+  body?: string;
+  project?: string;
+  folder?: string;
+  tags?: string[];
+  audience?: string;
+  groupId?: string | null;
+  kind?: NoteKind;
+  status?: NoteStatus | string;
+  priority?: NotePriority | string;
+  claimedBy?: string;
+  callerId?: string | null;
+  caller?: string | null;
+  assignedToId?: string | null;
+  assignedTo?: string | null;
+  watchList?: string[] | string;
+  pinned?: boolean;
+  comment?: string;
+}
+
 export class NotesStore {
   readonly defaultProject: string;
   private readonly hookSecret?: string;
   private readonly globalWebhookUrl: string;
   private readonly environment: "preview" | "production";
+  private pendingNotify: Promise<void> = Promise.resolve();
 
   constructor(
     private readonly db: DbClient,
@@ -182,6 +320,261 @@ export class NotesStore {
       (process.env.VERCEL_ENV === "production" || process.env.NODE_ENV === "production"
         ? "production"
         : "preview");
+  }
+
+  private async memberMap(): Promise<Map<string, DirectoryMember>> {
+    const members = await this.listMembers();
+    return new Map(members.map((member) => [member.id, member]));
+  }
+
+  private async hydrate(row: NoteRow): Promise<BoardNote> {
+    return toNote(row, await this.memberMap());
+  }
+
+  private async hydrateMany(rows: NoteRow[]): Promise<BoardNote[]> {
+    const members = await this.memberMap();
+    return rows.map((row) => toNote(row, members));
+  }
+
+  // ---- Directory ----
+
+  async listMembers(): Promise<DirectoryMember[]> {
+    const res = await this.db.query<MemberRow>(
+      "select * from directory_members order by kind desc, lower(name) asc",
+    );
+    return res.rows.map(toMember);
+  }
+
+  async getMemberById(id: string): Promise<DirectoryMember | null> {
+    const res = await this.db.query<MemberRow>("select * from directory_members where id = $1 limit 1", [id]);
+    return res.rows[0] ? toMember(res.rows[0]) : null;
+  }
+
+  async findMember(idOrHandleOrName: string): Promise<DirectoryMember | null> {
+    const trimmed = idOrHandleOrName.trim();
+    if (!trimmed) return null;
+    const handle = normalizeHandle(trimmed);
+    const res = await this.db.query<MemberRow>(
+      `select * from directory_members
+       where id = $1 or lower(handle) = lower($2) or lower(name) = lower($1)
+       limit 1`,
+      [trimmed, handle || trimmed],
+    );
+    if (res.rows[0]) return toMember(res.rows[0]);
+    const members = await this.listMembers();
+    return members.find((member) => memberMatchesQuery(member, trimmed)) ?? null;
+  }
+
+  async resolveMemberId(raw?: string | null): Promise<string> {
+    const value = (raw ?? "").trim();
+    if (!value) return "";
+    const member = await this.findMember(value);
+    return member?.id ?? "";
+  }
+
+  async resolveActor(input: MutationActorInput & { source?: string } = {}): Promise<ActorRef | null> {
+    const candidates = [input.actorId, input.actorHandle, input.actor, input.source]
+      .map((value) => (value ?? "").trim())
+      .filter(Boolean);
+    for (const candidate of candidates) {
+      const member = await this.findMember(candidate);
+      if (member) return toActorRef(member);
+    }
+    const fallback = (input.actor || input.actorHandle || input.source || "").trim();
+    return toActorRef(null, fallback);
+  }
+
+  async createMember(input: {
+    name: string;
+    handle?: string;
+    kind?: MemberKind | string;
+    role?: string;
+    webhookUrl?: string;
+    webhookSecret?: string;
+    webhookEvents?: string[] | string;
+    upsert?: boolean;
+  }): Promise<DirectoryMember> {
+    const name = input.name.trim().slice(0, 80);
+    if (!name) throw new Error("Member name is required");
+    const handle = normalizeHandle(input.handle?.trim() || deriveHandleFromName(name));
+    if (!handle) throw new Error("Member handle must contain letters or numbers");
+    const kind = parseMemberKind(input.kind);
+    const role = (input.role ?? "").trim().slice(0, 80);
+
+    let webhookUrl = "";
+    if (input.webhookUrl?.trim()) {
+      const normalized = normalizeMemberWebhookUrl(input.webhookUrl);
+      if (!normalized) throw new Error("Invalid webhook URL (must be http:// or https://)");
+      webhookUrl = normalized;
+    }
+    const secretEnc = input.webhookSecret?.trim()
+      ? encryptHookBearer(input.webhookSecret, this.hookSecret)
+      : "";
+    const events = serializeWebhookEvents(
+      input.webhookEvents !== undefined ? parseWebhookEvents(input.webhookEvents) : undefined,
+    );
+
+    const existing = await this.findMember(handle);
+    if (existing) {
+      if (!input.upsert) throw new Error(`Directory member "${existing.handle}" already exists`);
+      return this.updateMember(existing.id, {
+        name,
+        handle,
+        kind,
+        role,
+        webhookUrl: input.webhookUrl !== undefined ? webhookUrl : undefined,
+        webhookSecret: input.webhookSecret,
+        webhookEvents: input.webhookEvents,
+      });
+    }
+
+    const res = await this.db.query<MemberRow>(
+      `insert into directory_members
+         (id, name, handle, kind, role, webhook_url, webhook_secret_encrypted, webhook_events)
+       values ($1, $2, $3, $4, $5, $6, $7, $8)
+       returning *`,
+      [randomUUID(), name, handle, kind, role, webhookUrl, secretEnc, events],
+    );
+    return toMember(res.rows[0]);
+  }
+
+  async updateMember(
+    idOrHandle: string,
+    input: {
+      name?: string;
+      handle?: string;
+      kind?: MemberKind | string;
+      role?: string;
+      webhookUrl?: string | null;
+      webhookSecret?: string | null;
+      webhookEvents?: string[] | string;
+    },
+  ): Promise<DirectoryMember> {
+    const existingRow = await this.db.query<MemberRow>(
+      `select * from directory_members
+       where id = $1 or lower(handle) = lower($2) or lower(name) = lower($1)
+       limit 1`,
+      [idOrHandle.trim(), normalizeHandle(idOrHandle)],
+    );
+    const existing = existingRow.rows[0];
+    if (!existing) throw new Error(`Directory member not found: ${idOrHandle}`);
+
+    const nextName = input.name !== undefined ? input.name.trim().slice(0, 80) : existing.name;
+    if (!nextName) throw new Error("Member name cannot be empty");
+    const nextHandle = input.handle !== undefined
+      ? normalizeHandle(input.handle)
+      : existing.handle;
+    if (!nextHandle) throw new Error("Member handle must contain letters or numbers");
+    if (nextHandle !== existing.handle) {
+      const clash = await this.findMember(nextHandle);
+      if (clash && clash.id !== existing.id) {
+        throw new Error(`Directory member "${nextHandle}" already exists`);
+      }
+    }
+    const nextKind = input.kind !== undefined ? parseMemberKind(input.kind) : parseMemberKind(existing.kind);
+    const nextRole = input.role !== undefined ? input.role.trim().slice(0, 80) : existing.role;
+
+    let nextUrl = existing.webhook_url;
+    if (input.webhookUrl !== undefined) {
+      if (!input.webhookUrl || !String(input.webhookUrl).trim()) {
+        nextUrl = "";
+      } else {
+        const normalized = normalizeMemberWebhookUrl(String(input.webhookUrl));
+        if (!normalized) throw new Error("Invalid webhook URL (must be http:// or https://)");
+        nextUrl = normalized;
+      }
+    }
+
+    let nextSecret = existing.webhook_secret_encrypted;
+    if (input.webhookSecret !== undefined) {
+      nextSecret = input.webhookSecret && String(input.webhookSecret).trim()
+        ? encryptHookBearer(String(input.webhookSecret), this.hookSecret)
+        : "";
+    }
+
+    const nextEvents = input.webhookEvents !== undefined
+      ? serializeWebhookEvents(parseWebhookEvents(input.webhookEvents))
+      : existing.webhook_events;
+
+    const res = await this.db.query<MemberRow>(
+      `update directory_members
+       set name = $2, handle = $3, kind = $4, role = $5, webhook_url = $6,
+           webhook_secret_encrypted = $7, webhook_events = $8, updated_at = now()
+       where id = $1
+       returning *`,
+      [existing.id, nextName, nextHandle, nextKind, nextRole, nextUrl, nextSecret, nextEvents],
+    );
+    return toMember(res.rows[0]);
+  }
+
+  async deleteMember(idOrHandle: string): Promise<DirectoryMember | null> {
+    const existing = await this.findMember(idOrHandle);
+    if (!existing) return null;
+    await this.db.query("delete from directory_members where id = $1", [existing.id]);
+    await this.db.query("update board_notes set caller_id = '' where caller_id = $1", [existing.id]);
+    await this.db.query("update board_notes set assigned_to_id = '' where assigned_to_id = $1", [existing.id]);
+    const notes = await this.db.query<{ id: string; watch_list: string }>(
+      "select id, watch_list from board_notes where watch_list like $1",
+      [`%${existing.id}%`],
+    );
+    for (const note of notes.rows) {
+      const next = parseWatchList(note.watch_list).filter((id) => id !== existing.id);
+      await this.db.query("update board_notes set watch_list = $2 where id = $1", [
+        note.id,
+        serializeWatchList(next),
+      ]);
+    }
+    return existing;
+  }
+
+  async getDecryptedMemberSecret(idOrHandle: string): Promise<{ member: DirectoryMember; secret: string } | null> {
+    const member = await this.findMember(idOrHandle);
+    if (!member) return null;
+    const res = await this.db.query<MemberRow>("select * from directory_members where id = $1", [member.id]);
+    const row = res.rows[0];
+    if (!row) return null;
+    return {
+      member,
+      secret: decryptHookBearer(row.webhook_secret_encrypted, this.hookSecret),
+    };
+  }
+
+  async testMemberWebhook(
+    idOrHandle: string,
+    actor?: ActorRef | null,
+  ): Promise<{ ok: boolean; status?: number; latencyMs: number; text: string }> {
+    const decrypted = await this.getDecryptedMemberSecret(idOrHandle);
+    if (!decrypted) {
+      return { ok: false, latencyMs: 0, text: "Directory member not found." };
+    }
+    if (!decrypted.member.webhookUrl) {
+      return { ok: false, latencyMs: 0, text: "This member has no webhook URL configured." };
+    }
+    const recipient = toActorRef(decrypted.member)!;
+    return postMemberWebhook(decrypted.member.webhookUrl, decrypted.secret, {
+      event: "test",
+      timestamp: new Date().toISOString(),
+      actor: actor ?? null,
+      recipient,
+      record: null,
+      test: true,
+      source: "open-mcp",
+    });
+  }
+
+  async ensureOwnerMember(input: { name?: string; handle?: string; role?: string } = {}): Promise<DirectoryMember> {
+    const name = (input.name ?? "Owner").trim().slice(0, 80) || "Owner";
+    const handle = normalizeHandle(input.handle?.trim() || deriveHandleFromName(name) || "owner");
+    const existing = (await this.findMember(handle)) ?? (await this.findMember(name));
+    if (existing) return existing;
+    const users = (await this.listMembers()).filter((member) => member.kind === "user");
+    if (users.length > 0 && !input.name && !input.handle) return users[0];
+    return this.createMember({
+      name,
+      handle,
+      kind: "user",
+      role: input.role?.trim() || "Owner",
+    });
   }
 
   // ---- Projects ----
@@ -364,6 +757,7 @@ export class NotesStore {
     const existing = await this.findGroup(idOrName);
     if (!existing) return null;
     await this.db.query("delete from assignment_groups where id = $1", [existing.id]);
+    await this.db.query("update board_notes set group_id = '' where group_id = $1", [existing.id]);
     return toGroup(existing);
   }
 
@@ -374,6 +768,19 @@ export class NotesStore {
     if (existing) return existing.name;
     const created = await this.createGroup({ name });
     return created.name;
+  }
+
+  async resolveOptionalGroup(raw?: string | null, groupId?: string | null): Promise<{ name: string; id: string }> {
+    if (groupId?.trim()) {
+      const byId = await this.findGroup(groupId.trim());
+      if (byId) return { name: byId.name, id: byId.id };
+    }
+    const name = (raw ?? "").trim();
+    if (!name) return { name: "", id: "" };
+    const existing = await this.findGroup(name);
+    if (existing) return { name: existing.name, id: existing.id };
+    const created = await this.createGroup({ name });
+    return { name: created.name, id: created.id };
   }
 
   // ---- Global Webhooks ----
@@ -484,8 +891,135 @@ export class NotesStore {
     }
   }
 
+  private enqueueNotify(task: () => Promise<void>): void {
+    this.pendingNotify = this.pendingNotify.then(task).catch(() => undefined);
+  }
+
+  async flushNotifications(): Promise<void> {
+    await this.pendingNotify;
+  }
+
   private fireNotice(notice: NoteNotice): void {
-    void this.notifyNoteChange(notice);
+    this.enqueueNotify(() => this.notifyNoteChange(notice));
+  }
+
+  private async routeMemberWebhooks(input: {
+    event: RoutingEvent;
+    note: BoardNote;
+    actor: ActorRef | null;
+    comment?: string;
+    changes?: Record<string, unknown>;
+  }): Promise<void> {
+    const recipientIds = new Set<string>();
+    if (ASSIGNEE_ROUTING_EVENTS.includes(input.event) && input.note.assignedToId) {
+      recipientIds.add(input.note.assignedToId);
+    }
+    if (WATCH_ROUTING_EVENTS.includes(input.event)) {
+      if (input.note.callerId) recipientIds.add(input.note.callerId);
+      for (const id of input.note.watchList) recipientIds.add(id);
+    }
+
+    const deliveries: { url: string; bearer: string; payload: Parameters<typeof postMemberWebhook>[2] }[] = [];
+    for (const memberId of recipientIds) {
+      if (input.actor?.id && input.actor.id === memberId) continue;
+      const decrypted = await this.getDecryptedMemberSecret(memberId);
+      if (!decrypted?.member.webhookUrl) continue;
+      if (!decrypted.member.webhookEvents.includes(input.event)) continue;
+      deliveries.push({
+        url: decrypted.member.webhookUrl,
+        bearer: decrypted.secret,
+        payload: {
+          event: input.event,
+          timestamp: new Date().toISOString(),
+          actor: input.actor,
+          recipient: toActorRef(decrypted.member)!,
+          record: recordSnapshot(input.note),
+          ...(input.comment ? { comment: input.comment } : {}),
+          ...(input.changes ? { changes: input.changes } : {}),
+        },
+      });
+    }
+    await dispatchMemberWebhooks(deliveries);
+  }
+
+  private fireRouting(input: {
+    event: RoutingEvent;
+    note: BoardNote;
+    actor: ActorRef | null;
+    comment?: string;
+    changes?: Record<string, unknown>;
+    noticeEvent?: NoteNotice["event"];
+  }): void {
+    this.fireNotice({
+      id: input.note.id,
+      event: input.noticeEvent ?? (input.note.status === "done" ? "done" : input.event === "created" ? "created" : "updated"),
+      title: input.note.title,
+      status: input.note.status,
+      for: input.note.audience,
+      project: input.note.project,
+    });
+    this.enqueueNotify(() => this.routeMemberWebhooks(input));
+  }
+
+  private async resolveWatchList(raw: string[] | string | undefined, fallback: string[] = []): Promise<string[]> {
+    if (raw === undefined) return fallback;
+    const tokens = parseWatchList(raw);
+    const ids: string[] = [];
+    for (const token of tokens) {
+      const member = await this.findMember(token);
+      const id = member?.id ?? token;
+      if (id && !ids.includes(id)) ids.push(id);
+    }
+    return ids;
+  }
+
+  private async resolveOwnership(input: {
+    callerId?: string | null;
+    caller?: string | null;
+    assignedToId?: string | null;
+    assignedTo?: string | null;
+    claimedBy?: string | null;
+    audience?: string | null;
+    actor: ActorRef | null;
+    existing?: BoardNote;
+    isCreate?: boolean;
+  }): Promise<{ callerId: string; assignedToId: string; claimedBy: string; audienceHint: string }> {
+    let callerId = input.existing?.callerId ?? "";
+    if (input.callerId !== undefined) callerId = (input.callerId ?? "").trim();
+    else if (input.caller !== undefined) callerId = await this.resolveMemberId(input.caller);
+    else if (input.isCreate && input.actor?.id) callerId = input.actor.id;
+
+    let assignedToId = input.existing?.assignedToId ?? "";
+    if (input.assignedToId !== undefined) assignedToId = (input.assignedToId ?? "").trim();
+    else if (input.assignedTo !== undefined) assignedToId = await this.resolveMemberId(input.assignedTo);
+    else if (input.claimedBy !== undefined && (input.claimedBy ?? "").trim()) {
+      assignedToId = (await this.resolveMemberId(input.claimedBy ?? "")) || assignedToId;
+    }
+
+    let audienceHint = (input.audience ?? "").trim();
+    if (!assignedToId && audienceHint) {
+      const asMember = await this.findMember(audienceHint);
+      if (asMember) {
+        assignedToId = asMember.id;
+        audienceHint = "";
+      }
+    }
+
+    let claimedBy = input.existing?.claimedBy ?? "";
+    if (input.claimedBy !== undefined) claimedBy = (input.claimedBy ?? "").trim().slice(0, 80);
+    if (assignedToId) {
+      const member = await this.getMemberById(assignedToId);
+      if (member && !claimedBy) claimedBy = member.name;
+      if (member && input.assignedToId !== undefined) claimedBy = member.name;
+      if (member && input.assignedTo !== undefined) claimedBy = member.name;
+    }
+    if (!assignedToId && input.assignedToId === null) claimedBy = input.claimedBy !== undefined ? claimedBy : "";
+    if (input.assignedTo === null || input.assignedToId === null) {
+      assignedToId = "";
+      if (input.claimedBy === undefined) claimedBy = "";
+    }
+
+    return { callerId, assignedToId, claimedBy: claimedBy.slice(0, 80), audienceHint };
   }
 
   // ---- Board Notes ----
@@ -495,30 +1029,15 @@ export class NotesStore {
       ? "select * from board_notes order by pinned desc, updated_at desc"
       : "select * from board_notes where trashed_at is null order by pinned desc, updated_at desc";
     const res = await this.db.query<NoteRow>(sql);
-    return res.rows.map(toNote);
+    return this.hydrateMany(res.rows);
   }
 
   async getNoteById(id: string): Promise<BoardNote | null> {
     const res = await this.db.query<NoteRow>("select * from board_notes where id = $1 limit 1", [id]);
-    return res.rows[0] ? toNote(res.rows[0]) : null;
+    return res.rows[0] ? this.hydrate(res.rows[0]) : null;
   }
 
-  async createNote(input: {
-    id?: string;
-    title: string;
-    body?: string;
-    project?: string;
-    folder?: string;
-    source?: string;
-    tags?: string[];
-    kind?: NoteKind;
-    audience?: string;
-    status?: NoteStatus;
-    priority?: NotePriority | string;
-    claimedBy?: string;
-    pinned?: boolean;
-    dailyOn?: string | null;
-  }): Promise<BoardNote> {
+  async createNote(input: NoteWriteInput): Promise<BoardNote> {
     const title = input.title.trim().slice(0, 200);
     if (!title) throw new Error("Title is required");
     const body = (input.body ?? "").slice(0, 100_000);
@@ -526,14 +1045,29 @@ export class NotesStore {
     const folder = (input.folder ?? "Notes").trim().slice(0, 80) || "Notes";
     const source = (input.source ?? "").trim().slice(0, 80);
     const tags = normalizeTags(input.tags ?? []);
-    const audience = await this.resolveGroupName(input.audience);
+    const actor = await this.resolveActor({ ...input, source });
+
+    const ownership = await this.resolveOwnership({
+      callerId: input.callerId,
+      caller: input.caller,
+      assignedToId: input.assignedToId,
+      assignedTo: input.assignedTo,
+      claimedBy: input.claimedBy,
+      audience: input.audience,
+      actor,
+      isCreate: true,
+    });
+
+    const group = await this.resolveOptionalGroup(ownership.audienceHint || input.audience, input.groupId);
+    const audience = group.name;
+    const watchList = await this.resolveWatchList(input.watchList, []);
 
     const isHandoff =
       input.kind === "handoff" ||
       folder.toLowerCase() === "handoff" ||
       tags.includes("handoff");
-    if (isHandoff && !audience) {
-      throw new Error("A handoff requires a 'for' assignment group or assignee.");
+    if (isHandoff && !audience && !ownership.assignedToId) {
+      throw new Error("A handoff requires an Assigned To member or an optional assignment group.");
     }
 
     const kind: NoteKind = isHandoff ? "handoff" : input.kind === "task" ? "task" : "note";
@@ -544,8 +1078,9 @@ export class NotesStore {
     const id = input.id?.trim() || randomUUID();
     const res = await this.db.query<NoteRow>(
       `insert into board_notes
-         (id, title, body, project, folder, source, tags, kind, audience, status, priority, claimed_by, pinned, daily_on)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+         (id, title, body, project, folder, source, tags, kind, audience, status, priority, claimed_by,
+          caller_id, assigned_to_id, watch_list, group_id, pinned, daily_on)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
        returning *`,
       [
         id,
@@ -559,82 +1094,159 @@ export class NotesStore {
         audience,
         status,
         priority,
-        (input.claimedBy ?? "").trim().slice(0, 80),
+        ownership.claimedBy,
+        ownership.callerId,
+        ownership.assignedToId,
+        serializeWatchList(watchList),
+        group.id,
         Boolean(input.pinned),
         input.dailyOn || null,
       ],
     );
-    const note = toNote(res.rows[0]);
-    this.fireNotice({
-      id: note.id,
+    const note = await this.hydrate(res.rows[0]);
+    this.fireRouting({
       event: "created",
-      title: note.title,
-      status: note.status,
-      for: note.audience,
-      project: note.project,
+      note,
+      actor,
+      noticeEvent: "created",
     });
     return note;
   }
 
-  async updateNote(
-    id: string,
-    patch: {
-      title?: string;
-      body?: string;
-      project?: string;
-      folder?: string;
-      tags?: string[];
-      audience?: string;
-      kind?: NoteKind;
-      status?: NoteStatus;
-      priority?: NotePriority | string;
-      claimedBy?: string;
-      pinned?: boolean;
-    },
-  ): Promise<BoardNote> {
+  async updateNote(id: string, patch: NotePatchInput): Promise<BoardNote> {
     const existing = await this.getNoteById(id);
     if (!existing) throw new Error(`Note not found: ${id}`);
+    const actor = await this.resolveActor(patch);
 
     const title = patch.title !== undefined ? patch.title.trim().slice(0, 200) : existing.title;
     if (!title) throw new Error("Title cannot be empty");
-    const body = patch.body !== undefined ? patch.body.slice(0, 100_000) : existing.body;
+    let body = patch.body !== undefined ? patch.body.slice(0, 100_000) : existing.body;
+    if (patch.comment?.trim()) {
+      const addition = patch.comment.trim();
+      body = body.trim() ? `${body.trimEnd()}\n\n${addition}` : addition;
+    }
     const project = patch.project !== undefined ? await this.resolveProjectName(patch.project) : existing.project;
     const folder = patch.folder !== undefined ? patch.folder.trim().slice(0, 80) || "Notes" : existing.folder;
     const tags = patch.tags !== undefined ? normalizeTags(patch.tags) : existing.tags;
-    const audience = patch.audience !== undefined ? await this.resolveGroupName(patch.audience) : existing.audience;
     const kind = patch.kind ?? existing.kind;
-    const status = patch.status !== undefined ? patch.status : existing.status;
+    const status = patch.status !== undefined ? normalizeStatus(patch.status) || (patch.status === "" ? "" : existing.status) : existing.status;
     const priority = patch.priority !== undefined ? normalizePriority(patch.priority) : existing.priority;
-    const claimedBy = patch.claimedBy !== undefined ? patch.claimedBy.trim().slice(0, 80) : existing.claimedBy;
     const pinned = patch.pinned !== undefined ? Boolean(patch.pinned) : existing.pinned;
+
+    const ownership = await this.resolveOwnership({
+      callerId: patch.callerId,
+      caller: patch.caller,
+      assignedToId: patch.assignedToId,
+      assignedTo: patch.assignedTo,
+      claimedBy: patch.claimedBy,
+      audience: patch.audience,
+      actor,
+      existing,
+    });
+
+    let audience = existing.audience;
+    let groupId = existing.groupId;
+    if (patch.audience !== undefined || patch.groupId !== undefined) {
+      const group = await this.resolveOptionalGroup(
+        patch.audience !== undefined ? ownership.audienceHint || patch.audience : existing.audience,
+        patch.groupId === null ? "" : patch.groupId ?? existing.groupId,
+      );
+      audience = patch.audience !== undefined || patch.groupId !== undefined ? group.name : existing.audience;
+      groupId = group.id;
+      if (patch.audience === "" && (patch.groupId === undefined || patch.groupId === null || patch.groupId === "")) {
+        audience = "";
+        groupId = "";
+      }
+    }
+
+    const watchList = await this.resolveWatchList(patch.watchList, existing.watchList);
 
     const res = await this.db.query<NoteRow>(
       `update board_notes
        set title = $2, body = $3, project = $4, folder = $5, tags = $6,
-           audience = $7, kind = $8, status = $9, priority = $10, claimed_by = $11, pinned = $12, updated_at = now()
+           audience = $7, kind = $8, status = $9, priority = $10, claimed_by = $11, pinned = $12,
+           caller_id = $13, assigned_to_id = $14, watch_list = $15, group_id = $16, updated_at = now()
        where id = $1
        returning *`,
-      [id, title, body, project, folder, tags.join(","), audience, kind, status, priority, claimedBy, pinned],
+      [
+        id,
+        title,
+        body,
+        project,
+        folder,
+        tags.join(","),
+        audience,
+        kind,
+        status,
+        priority,
+        ownership.claimedBy,
+        pinned,
+        ownership.callerId,
+        ownership.assignedToId,
+        serializeWatchList(watchList),
+        groupId,
+      ],
     );
-    const note = toNote(res.rows[0]);
-    this.fireNotice({
-      id: note.id,
-      event: note.status === "done" ? "done" : "updated",
-      title: note.title,
-      status: note.status,
-      for: note.audience,
-      project: note.project,
-    });
+    const note = await this.hydrate(res.rows[0]);
+
+    const assignedChanged = note.assignedToId !== existing.assignedToId;
+    const reopened = existing.status === "done" && note.status !== "done" && note.status !== "blocked";
+    const closed = note.status === "done" && existing.status !== "done";
+    const blocked = note.status === "blocked" && existing.status !== "blocked";
+    const statusChanged = note.status !== existing.status;
+    const bodyChanged = body !== existing.body;
+
+    let event: RoutingEvent = "status_changed";
+    if (reopened) event = "reopened";
+    else if (assignedChanged && existing.assignedToId) event = "reassigned";
+    else if (assignedChanged) event = "assigned";
+    else if (closed) event = "closed";
+    else if (blocked) event = "blocked";
+    else if (patch.comment?.trim()) event = "comment";
+    else if (bodyChanged) event = "work_note";
+    else if (statusChanged) event = "status_changed";
+    else event = "work_note";
+
+    if (assignedChanged || reopened || closed || blocked || statusChanged || bodyChanged || patch.comment) {
+      this.fireRouting({
+        event: reopened ? "reopened" : event,
+        note,
+        actor,
+        comment: patch.comment,
+        changes: {
+          status: statusChanged ? { from: existing.status, to: note.status } : undefined,
+          assigned_to_id: assignedChanged ? { from: existing.assignedToId, to: note.assignedToId } : undefined,
+        },
+        noticeEvent: note.status === "done" ? "done" : "updated",
+      });
+      if (reopened && assignedChanged) {
+        this.fireRouting({
+          event: existing.assignedToId ? "reassigned" : "assigned",
+          note,
+          actor,
+          noticeEvent: "updated",
+        });
+      }
+    } else {
+      this.fireNotice({
+        id: note.id,
+        event: note.status === "done" ? "done" : "updated",
+        title: note.title,
+        status: note.status,
+        for: note.audience,
+        project: note.project,
+      });
+    }
     return note;
   }
 
-  async appendToNote(id: string, text: string): Promise<BoardNote> {
+  async appendToNote(id: string, text: string, actor?: MutationActorInput): Promise<BoardNote> {
     const existing = await this.getNoteById(id);
     if (!existing) throw new Error(`Note not found: ${id}`);
     const addition = text.trim();
     if (!addition) throw new Error("Text to append is required");
     const body = existing.body.trim() ? `${existing.body.trimEnd()}\n\n${addition}` : addition;
-    return this.updateNote(id, { body });
+    return this.updateNote(id, { body, comment: addition, ...actor });
   }
 
   async openDailyNote(day?: string, source = ""): Promise<{ note: BoardNote; created: boolean }> {
@@ -644,7 +1256,7 @@ export class NotesStore {
       [targetDay],
     );
     if (res.rows[0]) {
-      return { note: toNote(res.rows[0]), created: false };
+      return { note: await this.hydrate(res.rows[0]), created: false };
     }
     const note = await this.createNote({
       title: `Daily Note ${targetDay}`,
@@ -665,7 +1277,7 @@ export class NotesStore {
       [id],
     );
     if (!res.rows[0]) throw new Error(`Note not found: ${id}`);
-    return toNote(res.rows[0]);
+    return this.hydrate(res.rows[0]);
   }
 
   async restoreNote(id: string): Promise<BoardNote> {
@@ -674,14 +1286,15 @@ export class NotesStore {
       [id],
     );
     if (!res.rows[0]) throw new Error(`Note not found: ${id}`);
-    return toNote(res.rows[0]);
+    return this.hydrate(res.rows[0]);
   }
 
   async exportBoard(): Promise<BoardExportPayload> {
-    const notes = await this.listAllNotes(true);
+    const [notes, members] = await Promise.all([this.listAllNotes(true), this.listMembers()]);
     return {
-      version: 1,
+      version: 2,
       exportedAt: new Date().toISOString(),
+      members,
       notes: notes.map((n): ExportedBoardNote => ({
         id: n.id,
         title: n.title,
@@ -695,6 +1308,10 @@ export class NotesStore {
         status: n.status,
         priority: n.priority,
         claimedBy: n.claimedBy,
+        callerId: n.callerId || undefined,
+        assignedToId: n.assignedToId || undefined,
+        watchList: n.watchList.length ? n.watchList : undefined,
+        groupId: n.groupId || undefined,
         pinned: n.pinned,
         dailyOn: n.dailyOn || undefined,
         trashedAt: n.trashedAt || undefined,
@@ -723,14 +1340,18 @@ export class NotesStore {
       const source = String(raw.source ?? "").trim().slice(0, 80);
       const tags = normalizeTags(raw.tags ?? []);
       const audienceRaw = String(raw.for ?? raw.audience ?? "").trim();
-      const audience = audienceRaw ? await this.resolveGroupName(audienceRaw) : "";
+      const group = audienceRaw || raw.groupId || raw.group_id
+        ? await this.resolveOptionalGroup(audienceRaw, String(raw.groupId ?? raw.group_id ?? ""))
+        : { name: "", id: "" };
+      const audience = group.name;
       const kindRaw = String(raw.kind ?? "note").trim();
       const kind: NoteKind = kindRaw === "handoff" || kindRaw === "task" ? kindRaw : "note";
-      const statusRaw = String(raw.status ?? "").trim();
-      const status: NoteStatus =
-        statusRaw === "open" || statusRaw === "claimed" || statusRaw === "done" ? statusRaw : "";
+      const status = normalizeStatus(raw.status);
       const priority = normalizePriority(raw.priority);
       const claimedBy = String(raw.claimedBy ?? raw.claimed_by ?? "").trim().slice(0, 80);
+      const callerId = String(raw.callerId ?? raw.caller_id ?? "").trim();
+      const assignedToId = String(raw.assignedToId ?? raw.assigned_to_id ?? "").trim();
+      const watchList = serializeWatchList(parseWatchList(raw.watchList ?? raw.watch_list ?? []));
       const pinned = Boolean(raw.pinned);
       const dailyOnRaw = String(raw.dailyOn ?? raw.daily_on ?? "").trim();
       const dailyOn = /^\d{4}-\d{2}-\d{2}$/.test(dailyOnRaw) ? dailyOnRaw : null;
@@ -751,17 +1372,18 @@ export class NotesStore {
           `update board_notes
            set title = $2, body = $3, project = $4, folder = $5, source = $6, tags = $7,
                kind = $8, audience = $9, status = $10, priority = $11, claimed_by = $12, pinned = $13,
-               daily_on = $14, trashed_at = $15, updated_at = $16
+               daily_on = $14, trashed_at = $15, updated_at = $16, caller_id = $17, assigned_to_id = $18,
+               watch_list = $19, group_id = $20
            where id = $1`,
-          [id, title, body, project, folder, source, tags.join(","), kind, audience, status, priority, claimedBy, pinned, dailyOn, trashedAt, updatedAt],
+          [id, title, body, project, folder, source, tags.join(","), kind, audience, status, priority, claimedBy, pinned, dailyOn, trashedAt, updatedAt, callerId, assignedToId, watchList, group.id],
         );
         updated++;
       } else {
         await this.db.query(
           `insert into board_notes
-             (id, title, body, project, folder, source, tags, kind, audience, status, priority, claimed_by, pinned, daily_on, trashed_at, created_at, updated_at)
-           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
-          [id, title, body, project, folder, source, tags.join(","), kind, audience, status, priority, claimedBy, pinned, dailyOn, trashedAt, createdAt, updatedAt],
+             (id, title, body, project, folder, source, tags, kind, audience, status, priority, claimed_by, pinned, daily_on, trashed_at, created_at, updated_at, caller_id, assigned_to_id, watch_list, group_id)
+           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)`,
+          [id, title, body, project, folder, source, tags.join(","), kind, audience, status, priority, claimedBy, pinned, dailyOn, trashedAt, createdAt, updatedAt, callerId, assignedToId, watchList, group.id],
         );
         imported++;
       }

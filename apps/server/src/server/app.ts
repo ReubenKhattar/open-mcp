@@ -77,6 +77,13 @@ export async function createOpenMcpApp(
     hookSecret: config.hookSecret,
     globalWebhookUrl: config.globalWebhookUrl,
   });
+  if ((await notesStore.listMembers()).length === 0) {
+    await notesStore.ensureOwnerMember({
+      name: process.env.OPEN_MCP_OWNER_NAME?.trim() || "Owner",
+      handle: process.env.OPEN_MCP_OWNER_HANDLE?.trim() || undefined,
+      role: "Owner",
+    });
+  }
 
   const registry = new McpToolRegistry();
   registry.register(createNotesToolModule(notesStore));
@@ -332,16 +339,25 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
     if (!isAdminAuthorized(c)) return c.json({ error: "Unauthorized" }, 401);
     await next();
   });
+  app.use("/api/directory*", async (c, next) => {
+    if (!isAdminAuthorized(c)) return c.json({ error: "Unauthorized" }, 401);
+    await next();
+  });
+  app.use("/api/directory", async (c, next) => {
+    if (!isAdminAuthorized(c)) return c.json({ error: "Unauthorized" }, 401);
+    await next();
+  });
 
   // ---- Board API ----
   app.get("/api/board", async (c) => {
     const includeTrashed = c.req.query("includeTrashed") === "true";
-    const [notes, projects, groups] = await Promise.all([
+    const [notes, projects, groups, members] = await Promise.all([
       notesStore.listAllNotes(includeTrashed),
       notesStore.listProjects(true),
       notesStore.listGroups(),
+      notesStore.listMembers(),
     ]);
-    return c.json({ notes, projects, groups });
+    return c.json({ notes, projects, groups, members });
   });
 
   app.post("/api/board", async (c) => {
@@ -366,6 +382,15 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
                 ? "open"
                 : undefined,
         claimedBy: body.claimedBy ? String(body.claimedBy) : undefined,
+        callerId: body.callerId ? String(body.callerId) : body.caller_id ? String(body.caller_id) : undefined,
+        caller: body.caller ? String(body.caller) : undefined,
+        assignedToId: body.assignedToId ? String(body.assignedToId) : body.assigned_to_id ? String(body.assigned_to_id) : undefined,
+        assignedTo: body.assignedTo ? String(body.assignedTo) : body.assigned_to ? String(body.assigned_to) : undefined,
+        watchList: Array.isArray(body.watchList) ? body.watchList.map(String) : Array.isArray(body.watch_list) ? body.watch_list.map(String) : undefined,
+        groupId: body.groupId ? String(body.groupId) : body.group_id ? String(body.group_id) : undefined,
+        actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
+        actor: body.actor ? String(body.actor) : undefined,
+        actorHandle: body.actorHandle ? String(body.actorHandle) : body.actor_handle ? String(body.actor_handle) : undefined,
       });
       return c.json({ note }, 201);
     } catch (err) {
@@ -401,6 +426,27 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
               ? { claimedBy: String(body.claimedBy ?? "web-ui") }
               : {}),
         ...(body.pinned !== undefined ? { pinned: Boolean(body.pinned) } : {}),
+        ...(body.callerId !== undefined || body.caller_id !== undefined
+          ? { callerId: String(body.callerId ?? body.caller_id ?? "") }
+          : body.caller !== undefined
+            ? { caller: String(body.caller ?? "") }
+            : {}),
+        ...(body.assignedToId !== undefined || body.assigned_to_id !== undefined
+          ? { assignedToId: String(body.assignedToId ?? body.assigned_to_id ?? "") }
+          : body.assignedTo !== undefined || body.assigned_to !== undefined
+            ? { assignedTo: String(body.assignedTo ?? body.assigned_to ?? "") }
+            : {}),
+        ...(body.watchList !== undefined || body.watch_list !== undefined
+          ? { watchList: Array.isArray(body.watchList) ? body.watchList.map(String) : Array.isArray(body.watch_list) ? body.watch_list.map(String) : [] }
+          : {}),
+        ...(body.groupId !== undefined || body.group_id !== undefined
+          ? { groupId: String(body.groupId ?? body.group_id ?? "") }
+          : {}),
+        ...(body.comment !== undefined ? { comment: String(body.comment ?? "") } : {}),
+        ...(body.status === "blocked" ? { status: "blocked" as const } : {}),
+        actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
+        actor: body.actor ? String(body.actor) : undefined,
+        actorHandle: body.actorHandle ? String(body.actorHandle) : body.actor_handle ? String(body.actor_handle) : undefined,
       });
       return c.json({ note });
     } catch (err) {
@@ -449,10 +495,119 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
 
   app.post("/api/board/:id/reopen", async (c) => {
     try {
-      const note = await notesStore.updateNote(c.req.param("id"), { status: "open", claimedBy: "" });
+      const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+      const note = await notesStore.updateNote(c.req.param("id"), {
+        status: "open",
+        claimedBy: "",
+        actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
+        actor: body.actor ? String(body.actor) : undefined,
+      });
       return c.json({ note });
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : "Not found" }, 404);
+    }
+  });
+
+  app.post("/api/board/:id/comment", async (c) => {
+    try {
+      const body = (await c.req.json()) as Record<string, unknown>;
+      const note = await notesStore.appendToNote(c.req.param("id"), String(body.comment ?? body.text ?? ""), {
+        actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
+        actor: body.actor ? String(body.actor) : undefined,
+      });
+      return c.json({ note });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Failed to add comment" }, 400);
+    }
+  });
+
+  // ---- Directory API ----
+  app.get("/api/directory", async (c) => c.json({ members: await notesStore.listMembers() }));
+
+  app.post("/api/directory", async (c) => {
+    try {
+      const body = (await c.req.json()) as Record<string, unknown>;
+      const member = await notesStore.createMember({
+        name: String(body.name ?? ""),
+        handle: body.handle ? String(body.handle) : undefined,
+        kind: body.kind ? String(body.kind) : "user",
+        role: body.role ? String(body.role) : undefined,
+        webhookUrl: body.webhookUrl ? String(body.webhookUrl) : body.webhook_url ? String(body.webhook_url) : undefined,
+        webhookSecret: body.webhookSecret ? String(body.webhookSecret) : body.webhook_secret ? String(body.webhook_secret) : undefined,
+        webhookEvents: Array.isArray(body.webhookEvents)
+          ? body.webhookEvents.map(String)
+          : Array.isArray(body.webhook_events)
+            ? body.webhook_events.map(String)
+            : undefined,
+        upsert: body.upsert !== false,
+      });
+      return c.json({ member }, 201);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Failed to save directory member" }, 400);
+    }
+  });
+
+  app.patch("/api/directory/:id", async (c) => {
+    try {
+      const body = (await c.req.json()) as Record<string, unknown>;
+      const member = await notesStore.updateMember(c.req.param("id"), {
+        ...(body.name !== undefined ? { name: String(body.name) } : {}),
+        ...(body.handle !== undefined ? { handle: String(body.handle) } : {}),
+        ...(body.kind !== undefined ? { kind: String(body.kind) } : {}),
+        ...(body.role !== undefined ? { role: String(body.role) } : {}),
+        ...(body.webhookUrl !== undefined || body.webhook_url !== undefined
+          ? { webhookUrl: String(body.webhookUrl ?? body.webhook_url ?? "") }
+          : {}),
+        ...(body.webhookSecret !== undefined || body.webhook_secret !== undefined
+          ? { webhookSecret: String(body.webhookSecret ?? body.webhook_secret ?? "") }
+          : {}),
+        ...(body.webhookEvents !== undefined || body.webhook_events !== undefined
+          ? { webhookEvents: Array.isArray(body.webhookEvents) ? body.webhookEvents.map(String) : Array.isArray(body.webhook_events) ? body.webhook_events.map(String) : [] }
+          : {}),
+      });
+      return c.json({ member });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Failed to update directory member" }, 400);
+    }
+  });
+
+  app.delete("/api/directory/:id", async (c) => {
+    const deleted = await notesStore.deleteMember(c.req.param("id"));
+    if (!deleted) return c.json({ error: "Directory member not found" }, 404);
+    return c.json({ deleted });
+  });
+
+  app.post("/api/directory/:id/test-webhook", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const actor = await notesStore.resolveActor({
+      actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
+      actor: body.actor ? String(body.actor) : undefined,
+    });
+    const result = await notesStore.testMemberWebhook(c.req.param("id"), actor);
+    return c.json(result, result.ok ? 200 : 400);
+  });
+
+  app.post("/api/directory/:id/ping", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const actor = await notesStore.resolveActor({
+      actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
+      actor: body.actor ? String(body.actor) : undefined,
+    });
+    const result = await notesStore.testMemberWebhook(c.req.param("id"), actor);
+    return c.json(result, result.ok ? 200 : 400);
+  });
+
+  app.post("/api/directory/owner", async (c) => {
+    try {
+      const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+      const member = await notesStore.ensureOwnerMember({
+        name: body.name ? String(body.name) : undefined,
+        handle: body.handle ? String(body.handle) : undefined,
+        role: body.role ? String(body.role) : undefined,
+      });
+      return c.json({ member });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Failed to seed owner" }, 400);
     }
   });
 

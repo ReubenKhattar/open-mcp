@@ -38,9 +38,9 @@ describe("@open-mcp/tools-notes", () => {
     await db.close();
   });
 
-  it("registers all 31 expected MCP tools", () => {
+  it("registers all 36 expected MCP tools", () => {
     const names = registry.listDescriptors().map((t) => t.name).sort();
-    expect(names).toHaveLength(31);
+    expect(names).toHaveLength(36);
     const expected = [
       "add_to_named_note",
       "append_to_note",
@@ -49,15 +49,18 @@ describe("@open-mcp/tools-notes", () => {
       "capture",
       "claim",
       "complete",
+      "create_directory_member",
       "create_group",
       "create_note",
       "create_project",
+      "delete_directory_member",
       "delete_group",
       "delete_note",
       "export_board",
       "get_note",
       "import_board",
       "leave_handoff",
+      "list_directory",
       "list_groups",
       "list_notes",
       "list_projects",
@@ -71,6 +74,8 @@ describe("@open-mcp/tools-notes", () => {
       "search_notes",
       "set_project",
       "set_tags",
+      "test_directory_webhook",
+      "update_directory_member",
       "update_group",
       "update_note",
     ].sort();
