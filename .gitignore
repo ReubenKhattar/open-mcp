@@ -5,3 +5,7 @@ dist/
 .env.local
 .DS_Store
 *.tsbuildinfo
+*.log
+server.log
+server.err.log
+setup-credentials.txt
