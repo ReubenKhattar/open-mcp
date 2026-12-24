@@ -11,6 +11,10 @@ export interface AppConfig {
   modules: { name: string; version: string; description: string; toolCount: number }[];
 }
 
+export type NoteKind = "note" | "handoff" | "task";
+export type NoteStatus = "" | "open" | "claimed" | "done";
+export type NotePriority = "low" | "normal" | "high" | "critical";
+
 export interface BoardNote {
   id: string;
   title: string;
@@ -19,9 +23,10 @@ export interface BoardNote {
   folder: string;
   source: string;
   tags: string[];
-  kind: "note" | "handoff" | "task";
+  kind: NoteKind;
   audience: string;
-  status: "" | "open" | "claimed" | "done";
+  status: NoteStatus;
+  priority: NotePriority;
   claimedBy: string;
   pinned: boolean;
   dailyOn: string;
@@ -83,6 +88,12 @@ export interface NoteHookRecord {
   url: string;
   hasBearer: boolean;
   updatedAt: string;
+}
+
+export interface BoardPayload {
+  notes: BoardNote[];
+  projects: ProjectRecord[];
+  groups: AssignmentGroup[];
 }
 
 export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {

@@ -69,6 +69,7 @@ function formatFullNote(note: BoardNote): string {
   ];
   if (note.audience) lines.push(`for: ${note.audience}`);
   if (note.status) lines.push(`status: ${note.status}`);
+  if (note.priority) lines.push(`priority: ${note.priority}`);
   if (note.claimedBy) lines.push(`claimed_by: ${note.claimedBy}`);
   if (note.tags.length) lines.push(`tags: ${note.tags.join(", ")}`);
   if (note.trashedAt) lines.push(`trashed_at: ${note.trashedAt}`);
@@ -551,6 +552,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           folder: str,
           tags: { type: "array", items: str },
           for: { ...str, description: "Assignment group or assignee. Required for handoffs." },
+          priority: { ...str, description: "Optional priority: low, normal, high, or critical." },
         },
         ["title"],
       ),
@@ -561,6 +563,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
         const folder = optional(args, "folder", 80) || "Notes";
         const tags = normalizeTags(args.tags ?? []);
         const audience = optional(args, "for", 80);
+        const priority = optional(args, "priority", 20);
 
         const note = await store.createNote({
           title,
@@ -570,6 +573,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           tags,
           audience,
           source: callerLabel(ctx),
+          ...(priority ? { priority } : {}),
         });
         return {
           text: `Created note "${note.title}"\nid: ${note.id}\nproject: ${note.project}${note.audience ? `\nfor: ${note.audience}` : ""}`,
@@ -591,6 +595,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           folder: str,
           for: str,
           tags: { type: "array", items: str },
+          priority: { ...str, description: "Optional priority: low, normal, high, or critical." },
         },
         ["id"],
       ),
@@ -603,6 +608,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           ...(args.folder !== undefined ? { folder: cut(args.folder, 80) } : {}),
           ...(args.for !== undefined ? { audience: cut(args.for, 80) } : {}),
           ...(args.tags !== undefined ? { tags: normalizeTags(args.tags) } : {}),
+          ...(args.priority !== undefined ? { priority: cut(args.priority, 20) } : {}),
         });
         return {
           text: `Updated "${updated.title}" (id: ${updated.id}).`,

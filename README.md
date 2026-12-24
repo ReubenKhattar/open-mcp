@@ -39,7 +39,7 @@ pnpm run setup -- --non-interactive --label my-agent --group Engineering --base-
 - **First-class Notes & Handoffs module (`@open-mcp/tools-notes`):** 31 MCP tools covering notes, agent handoffs, assignment groups, projects, search, daily notes, trash/restore, and JSON export/import.
 - **Dual authentication:** Labeled, individually revocable `omcp_` Bearer API keys (with per-key call audit logs) plus OAuth 2.1 + PKCE discovery and dynamic client registration.
 - **Encrypted webhooks:** AES-256-GCM encrypted bearer secrets at rest, supporting both global webhooks and per-assignment-group webhook routing.
-- **Responsive Web UI:** Mobile-friendly interface with **Setup**, **Board**, **Groups & Projects**, **API Keys & Connect** (copy-paste snippets for Grok Bot, Cursor, and Claude Desktop), and **Webhooks** tabs.
+- **Responsive Web UI:** Full-width workspace with a collapsible sidebar, dense Board list and Kanban views, record detail drawer, **Queue / Handoffs**, **Groups & Projects**, **API Keys & Connect** (copy-paste snippets for HTTP MCP, Cursor, and Claude Desktop), **Webhooks**, and **Setup**.
 
 ## Development
 
