@@ -105,8 +105,59 @@ export interface AssignmentGroup {
   description: string;
   webhookUrl: string;
   hasWebhookBearer: boolean;
+  members: MemberSummary[];
   createdAt: string;
   updatedAt: string;
+}
+
+export const ACTIVITY_KINDS = [
+  "created",
+  "status_changed",
+  "priority_changed",
+  "assigned",
+  "reassigned",
+  "watcher_changed",
+  "comment",
+  "work_note",
+  "updated",
+  "reopened",
+  "archived",
+  "restored",
+] as const;
+
+export type ActivityKind = (typeof ACTIVITY_KINDS)[number];
+
+export interface RecordActivity {
+  id: string;
+  recordId: string;
+  kind: ActivityKind;
+  actorId: string;
+  actorName: string;
+  actorHandle: string;
+  summary: string;
+  body: string;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+}
+
+export type WebhookTargetType = "member" | "group" | "global";
+
+export interface WebhookDelivery {
+  id: string;
+  targetType: WebhookTargetType;
+  targetId: string;
+  targetName: string;
+  targetUrl: string;
+  event: string;
+  recordId: string;
+  httpStatus: number | null;
+  latencyMs: number;
+  ok: boolean;
+  errorMessage: string;
+  attemptCount: number;
+  payloadJson: string;
+  createdAt: string;
+  lastAttemptAt: string;
 }
 
 export interface NoteHookRecord {

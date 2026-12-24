@@ -26,6 +26,8 @@ export default defineConfig({
       OPEN_MCP_HOOK_KEY: "e2e-hook-encryption-key-2026",
       OPEN_MCP_OWNER_NAME: "Roob",
       OPEN_MCP_OWNER_HANDLE: "roob",
+      OPEN_MCP_WEBHOOK_RETRY_MS: "1",
+      OPEN_MCP_WEBHOOK_MAX_ATTEMPTS: "3",
     },
   },
 });

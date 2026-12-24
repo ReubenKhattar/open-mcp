@@ -69,4 +69,11 @@ export const CORE_MIGRATIONS: DbMigration[] = [
       create index if not exists mcp_oauth_tokens_user_id_idx on mcp_oauth_tokens (user_id);
     `,
   },
+  {
+    id: "core_0003_mcp_keys_member_id",
+    sql: `
+      alter table mcp_keys add column if not exists member_id text;
+      create index if not exists mcp_keys_member_id_idx on mcp_keys (member_id);
+    `,
+  },
 ];

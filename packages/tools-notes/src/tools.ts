@@ -141,11 +141,16 @@ function callerLabel(ctx: McpCallContext): string {
 }
 
 function actorFrom(args: Args, ctx: McpCallContext): MutationActorInput {
-  return {
-    actorId: optional(args, "actor_id", 120) || undefined,
-    actorHandle: optional(args, "actor_handle", 80) || undefined,
-    actor: optional(args, "actor", 80) || callerLabel(ctx),
-  };
+  const actorId = optional(args, "actor_id", 120) || undefined;
+  const actorHandle = optional(args, "actor_handle", 80) || undefined;
+  const actor = optional(args, "actor", 80) || undefined;
+  if (actorId || actorHandle || actor) {
+    return { actorId, actorHandle, actor: actor || callerLabel(ctx) };
+  }
+  if (ctx.identity.memberId) {
+    return { actorId: ctx.identity.memberId, actor: callerLabel(ctx) };
+  }
+  return { actor: callerLabel(ctx) };
 }
 
 function ownershipFrom(args: Args): {
@@ -817,10 +822,10 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     {
       name: "delete_note",
       description: "Move a note to trash (soft delete).",
-      inputSchema: schema({ id: str }, ["id"]),
-      async handler(args): Promise<McpToolResult> {
+      inputSchema: schema({ id: str, actor: str, actor_id: str }, ["id"]),
+      async handler(args, ctx): Promise<McpToolResult> {
         const id = need(args, "id", 120);
-        const trashed = await store.trashNote(id);
+        const trashed = await store.trashNote(id, actorFrom(args, ctx));
         return {
           text: `Moved "${trashed.title}" (id: ${trashed.id}) to trash.`,
           target: trashed.id,
@@ -832,10 +837,10 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     {
       name: "restore_note",
       description: "Restore a trashed note.",
-      inputSchema: schema({ id: str }, ["id"]),
-      async handler(args): Promise<McpToolResult> {
+      inputSchema: schema({ id: str, actor: str, actor_id: str }, ["id"]),
+      async handler(args, ctx): Promise<McpToolResult> {
         const id = need(args, "id", 120);
-        const restored = await store.restoreNote(id);
+        const restored = await store.restoreNote(id, actorFrom(args, ctx));
         return {
           text: `Restored "${restored.title}" (id: ${restored.id}).`,
           target: restored.id,
@@ -906,8 +911,9 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
         }
         const lines = groups.map((g) => {
           const hook = g.webhookUrl ? ` | webhook: ${g.webhookUrl}` : "";
+          const roster = g.members.length ? ` | members: ${g.members.map((m) => `@${m.handle}`).join(", ")}` : "";
           const desc = g.description ? ` — ${g.description}` : "";
-          return `- ${g.name} (id: ${g.id}, slug: ${g.slug}${hook})${desc}`;
+          return `- ${g.name} (id: ${g.id}, slug: ${g.slug}${hook}${roster})${desc}`;
         });
         return { text: lines.join("\n") };
       },
@@ -1150,13 +1156,300 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
         return { text: `${result.text} status=${result.status ?? "n/a"} latency_ms=${result.latencyMs}` };
       },
     },
+
+    {
+      name: "list_webhook_deliveries",
+      description:
+        "List recent webhook delivery attempts with status, HTTP code, latency, and error details. Filter by ok, target_type, target_id, event, or record_id. Secrets and Authorization headers are never stored or returned.",
+      inputSchema: schema({
+        ok: { type: "boolean", description: "Filter by success (true) or failure (false)." },
+        target_type: { ...str, description: "member, group, or global." },
+        target_id: str,
+        event: str,
+        record_id: str,
+        limit: { type: "number" },
+      }),
+      async handler(args): Promise<McpToolResult> {
+        const ok = args.ok === true ? true : args.ok === false ? false : undefined;
+        const deliveries = await store.listDeliveries({
+          ok,
+          targetType: optional(args, "target_type", 20) || undefined,
+          targetId: optional(args, "target_id", 120) || undefined,
+          event: optional(args, "event", 40) || undefined,
+          recordId: optional(args, "record_id", 120) || undefined,
+          limit: typeof args.limit === "number" ? args.limit : 50,
+        });
+        if (deliveries.length === 0) return { text: "No webhook deliveries recorded yet." };
+        return {
+          text: deliveries
+            .map((d) => {
+              const status = d.ok ? "ok" : "failed";
+              const http = d.httpStatus ?? "n/a";
+              const err = d.errorMessage ? ` | ${d.errorMessage}` : "";
+              return `- ${d.id} [${status}] ${d.targetType}:${d.targetName || d.targetId} ${d.event} HTTP ${http} ${d.latencyMs}ms attempts=${d.attemptCount}${err}`;
+            })
+            .join("\n"),
+        };
+      },
+    },
+
+    {
+      name: "retry_webhook_delivery",
+      description: "Manually retry a failed webhook delivery by id. Does not retry successful deliveries unless forced.",
+      inputSchema: schema({ id: str }, ["id"]),
+      async handler(args): Promise<McpToolResult> {
+        const updated = await store.retryDelivery(need(args, "id", 120));
+        return {
+          text: `Retried delivery ${updated.id}: ${updated.ok ? "ok" : "failed"} HTTP ${updated.httpStatus ?? "n/a"} attempts=${updated.attemptCount}${updated.errorMessage ? ` (${updated.errorMessage})` : ""}`,
+          target: updated.id,
+        };
+      },
+    },
+
+    {
+      name: "add_comment",
+      description: "Add a comment or work note to a record. Caller and Watch List are notified unless the actor is the recipient.",
+      inputSchema: schema(
+        {
+          id: { ...str, description: "Record id or title." },
+          comment: str,
+          body: str,
+          actor: str,
+          actor_id: str,
+        },
+        ["id"],
+      ),
+      async handler(args, ctx): Promise<McpToolResult> {
+        const found = await resolveNoteByNameOrId(store, need(args, "id", 200));
+        const text = optional(args, "comment", 10_000) || optional(args, "body", 10_000);
+        if (!text) throw new Error("comment is required");
+        const updated = await store.appendToNote(found.id, text, actorFrom(args, ctx));
+        return { text: `Comment added to "${updated.title}" (id: ${updated.id}).`, target: updated.id };
+      },
+    },
+
+    {
+      name: "list_activity",
+      description: "List the structured activity timeline for a record, including comments, work notes, and field-change events.",
+      inputSchema: schema({ id: { ...str, description: "Record id or title." } }, ["id"]),
+      async handler(args): Promise<McpToolResult> {
+        const found = await resolveNoteByNameOrId(store, need(args, "id", 200));
+        const activity = await store.listActivity(found.id);
+        return {
+          text: activity
+            .map((item) => {
+              const who = item.actorHandle ? `@${item.actorHandle}` : item.actorName || "system";
+              const body = item.body ? `\n  ${item.body}` : "";
+              return `- ${item.createdAt} ${item.kind} by ${who}: ${item.summary}${body}`;
+            })
+            .join("\n"),
+          target: found.id,
+        };
+      },
+    },
+
+    {
+      name: "list_group_members",
+      description: "List Directory members on an assignment group roster.",
+      inputSchema: schema({ id: { ...str, description: "Group id, name, or slug." } }, ["id"]),
+      async handler(args): Promise<McpToolResult> {
+        const members = await store.listGroupMembers(need(args, "id", 120));
+        if (members.length === 0) return { text: "This assignment group has no members yet." };
+        return { text: members.map((m) => `- ${m.name} (@${m.handle}) [${m.kind}] id: ${m.id}`).join("\n") };
+      },
+    },
+
+    {
+      name: "add_group_member",
+      description: "Add a Directory member to an assignment group roster.",
+      inputSchema: schema(
+        {
+          id: { ...str, description: "Group id, name, or slug." },
+          member: { ...str, description: "Directory member id, handle, or name." },
+        },
+        ["id", "member"],
+      ),
+      async handler(args): Promise<McpToolResult> {
+        const members = await store.addGroupMember(need(args, "id", 120), need(args, "member", 120));
+        return { text: `Group roster now has ${members.length} member(s):\n${members.map((m) => `- ${m.name} (@${m.handle})`).join("\n")}` };
+      },
+    },
+
+    {
+      name: "remove_group_member",
+      description: "Remove a Directory member from an assignment group roster.",
+      inputSchema: schema(
+        {
+          id: { ...str, description: "Group id, name, or slug." },
+          member: { ...str, description: "Directory member id, handle, or name." },
+        },
+        ["id", "member"],
+      ),
+      async handler(args): Promise<McpToolResult> {
+        const members = await store.removeGroupMember(need(args, "id", 120), need(args, "member", 120));
+        return { text: `Group roster now has ${members.length} member(s).` };
+      },
+    },
+
+    {
+      name: "update_project",
+      description: "Rename a project and/or edit its description by id, name, or slug.",
+      inputSchema: schema(
+        {
+          id: { ...str, description: "Project id, name, or slug." },
+          name: str,
+          description: str,
+        },
+        ["id"],
+      ),
+      async handler(args): Promise<McpToolResult> {
+        const updated = await store.updateProject(need(args, "id", 120), {
+          ...(args.name !== undefined ? { name: cut(args.name, 80) } : {}),
+          ...(args.description !== undefined ? { description: cut(args.description, 400) } : {}),
+        });
+        return {
+          text: `Updated project "${updated.name}" (id: ${updated.id}, slug: ${updated.slug}).`,
+          target: updated.id,
+        };
+      },
+    },
+
+    {
+      name: "add_watcher",
+      description: "Add a Directory member to a record Watch List without replacing the existing watchers.",
+      inputSchema: schema(
+        {
+          id: { ...str, description: "Record id or title." },
+          member: { ...str, description: "Directory member id, handle, or name." },
+          actor: str,
+          actor_id: str,
+        },
+        ["id", "member"],
+      ),
+      async handler(args, ctx): Promise<McpToolResult> {
+        const found = await resolveNoteByNameOrId(store, need(args, "id", 200));
+        const updated = await store.addWatcher(found.id, need(args, "member", 120), actorFrom(args, ctx));
+        return {
+          text: `Watch List for "${updated.title}": ${updated.watchers.map((m) => `@${m.handle}`).join(", ") || "(empty)"}`,
+          target: updated.id,
+        };
+      },
+    },
+
+    {
+      name: "remove_watcher",
+      description: "Remove a Directory member from a record Watch List without replacing the remaining watchers.",
+      inputSchema: schema(
+        {
+          id: { ...str, description: "Record id or title." },
+          member: { ...str, description: "Directory member id, handle, or name." },
+          actor: str,
+          actor_id: str,
+        },
+        ["id", "member"],
+      ),
+      async handler(args, ctx): Promise<McpToolResult> {
+        const found = await resolveNoteByNameOrId(store, need(args, "id", 200));
+        const updated = await store.removeWatcher(found.id, need(args, "member", 120), actorFrom(args, ctx));
+        return {
+          text: `Watch List for "${updated.title}": ${updated.watchers.map((m) => `@${m.handle}`).join(", ") || "(empty)"}`,
+          target: updated.id,
+        };
+      },
+    },
+
+    {
+      name: "test_group_webhook",
+      description: "Send a test ping to an assignment group webhook. Never logs or returns the Bearer secret.",
+      inputSchema: schema(
+        {
+          id: { ...str, description: "Group id, name, or slug." },
+          actor: str,
+          actor_id: str,
+        },
+        ["id"],
+      ),
+      async handler(args, ctx): Promise<McpToolResult> {
+        const actor = await store.resolveActor(actorFrom(args, ctx));
+        const result = await store.testGroupWebhook(need(args, "id", 120), actor);
+        if (!result.ok) throw new Error(result.text);
+        return { text: `${result.text} status=${result.status ?? "n/a"} latency_ms=${result.latencyMs}` };
+      },
+    },
+
+    {
+      name: "list_global_webhooks",
+      description: "List optional global firehose webhooks. Bearer secrets are never returned; has_bearer indicates whether a secret is stored.",
+      inputSchema: schema({}),
+      async handler(): Promise<McpToolResult> {
+        const hooks = await store.listHooks();
+        if (hooks.length === 0) return { text: "No global firehose webhooks configured." };
+        return {
+          text: hooks
+            .map((h) => `- ${h.name} (${h.environment}) ${h.url} | has_bearer: ${h.hasBearer} | id: ${h.id}`)
+            .join("\n"),
+        };
+      },
+    },
+
+    {
+      name: "create_global_webhook",
+      description: "Create or update a global firehose webhook. Secrets are encrypted at rest and never returned.",
+      inputSchema: schema(
+        {
+          name: str,
+          url: str,
+          bearer: str,
+          environment: { ...str, description: "all, preview, or production." },
+          id: str,
+        },
+        ["name", "url"],
+      ),
+      async handler(args): Promise<McpToolResult> {
+        const envRaw = optional(args, "environment", 20);
+        const environment = envRaw === "preview" || envRaw === "production" ? envRaw : "all";
+        const hook = await store.saveHook({
+          id: optional(args, "id", 120) || undefined,
+          name: need(args, "name", 80),
+          url: need(args, "url", 500),
+          bearer: optional(args, "bearer", 500) || undefined,
+          environment,
+        });
+        return {
+          text: `Global webhook "${hook.name}" saved (id: ${hook.id}, has_bearer: ${hook.hasBearer}).`,
+          target: hook.id,
+        };
+      },
+    },
+
+    {
+      name: "delete_global_webhook",
+      description: "Delete a global firehose webhook by id.",
+      inputSchema: schema({ id: str }, ["id"]),
+      async handler(args): Promise<McpToolResult> {
+        const ok = await store.deleteHook(need(args, "id", 120));
+        if (!ok) throw new Error("Webhook not found");
+        return { text: `Deleted global webhook ${cut(args.id, 120)}.` };
+      },
+    },
+
+    {
+      name: "test_global_webhook",
+      description: "Send a test ping to a global firehose webhook. Never logs or returns the Bearer secret.",
+      inputSchema: schema({ id: str }, ["id"]),
+      async handler(args): Promise<McpToolResult> {
+        const result = await store.testGlobalWebhook(need(args, "id", 120));
+        if (!result.ok) throw new Error(result.text);
+        return { text: `${result.text} status=${result.status ?? "n/a"} latency_ms=${result.latencyMs}` };
+      },
+    },
   ];
 
   return defineToolModule({
     name: "notes",
     version: "0.2.0",
     description:
-      "Collaborative board with Directory users/bots, caller/assigned_to/watch_list ownership, optional assignment groups, and webhook-first routing.",
+      "Collaborative Board with Directory users/bots, caller/assigned_to/watch_list ownership, optional assignment groups and rosters, activity timeline, webhook delivery log, and webhook-first routing.",
     tools,
   });
 }

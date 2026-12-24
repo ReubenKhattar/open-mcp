@@ -12,7 +12,7 @@ If a user handed you this repository URL and asked you to set up and host `open-
 
 ## What `open-mcp` Is
 A standalone, self-hostable Model Context Protocol (MCP) platform:
-- Exposes Board MCP tools (currently **36**) over Streamable HTTP JSON-RPC at `/mcp` (protocol `2025-03-26` and `2024-11-05`, optional SSE, CORS).
+- Exposes Board MCP tools (currently **51**) over Streamable HTTP JSON-RPC at `/mcp` (protocol `2025-03-26` and `2024-11-05`, optional SSE, CORS).
 - Supports **labeled `omcp_` Bearer API keys** (recommended for agent-to-agent & automated setups) and **OAuth 2.1 + PKCE** discovery.
 - Runs with **zero external database** locally via embedded PGlite, or switches to PostgreSQL automatically when `DATABASE_URL` is set.
 - Works cross-platform on **Linux, macOS, and Windows**, or anywhere via **Docker**.
@@ -119,7 +119,7 @@ curl -sf -X POST http://localhost:3000/mcp \
   -H "authorization: Bearer <YOUR_OMCP_KEY>" \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}'
 
-# 3. Authenticated tools/list (should return 36 tools)
+# 3. Authenticated tools/list (should return 51 tools)
 curl -sf -X POST http://localhost:3000/mcp \
   -H "content-type: application/json" \
   -H "authorization: Bearer <YOUR_OMCP_KEY>" \
@@ -136,7 +136,7 @@ Invoke-RestMethod -Method Post -Uri "http://localhost:3000/mcp" `
   -Headers @{ "Content-Type" = "application/json"; "Authorization" = "Bearer <YOUR_OMCP_KEY>" } `
   -Body '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}'
 
-# 3. Authenticated tools/list (should return 36 tools)
+# 3. Authenticated tools/list (should return 51 tools)
 $res = Invoke-RestMethod -Method Post -Uri "http://localhost:3000/mcp" `
   -Headers @{ "Content-Type" = "application/json"; "Authorization" = "Bearer <YOUR_OMCP_KEY>" } `
   -Body '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'

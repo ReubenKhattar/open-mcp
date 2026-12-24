@@ -105,4 +105,59 @@ export const NOTES_MIGRATIONS: DbMigration[] = [
         and (lower(n.audience) = lower(g.name) or n.audience = g.slug);
     `,
   },
+  {
+    id: "notes_0004_deliveries_activity_rosters",
+    sql: `
+      create table if not exists webhook_deliveries (
+        id text primary key,
+        target_type text not null,
+        target_id text not null default '',
+        target_name text not null default '',
+        target_url text not null default '',
+        event text not null default '',
+        record_id text not null default '',
+        http_status integer,
+        latency_ms integer not null default 0,
+        ok boolean not null default false,
+        error_message text not null default '',
+        attempt_count integer not null default 1,
+        payload_json text not null default '{}',
+        created_at timestamptz not null default now(),
+        last_attempt_at timestamptz not null default now()
+      );
+
+      create index if not exists webhook_deliveries_created_idx on webhook_deliveries (created_at desc);
+      create index if not exists webhook_deliveries_ok_idx on webhook_deliveries (ok, created_at desc);
+      create index if not exists webhook_deliveries_target_idx on webhook_deliveries (target_type, target_id);
+      create index if not exists webhook_deliveries_event_idx on webhook_deliveries (event, created_at desc);
+      create index if not exists webhook_deliveries_record_idx on webhook_deliveries (record_id);
+
+      create table if not exists record_activities (
+        id text primary key,
+        record_id text not null,
+        kind text not null,
+        actor_id text not null default '',
+        actor_name text not null default '',
+        actor_handle text not null default '',
+        summary text not null default '',
+        body text not null default '',
+        metadata_json text not null default '{}',
+        created_at timestamptz not null default now()
+      );
+
+      create index if not exists record_activities_record_idx on record_activities (record_id, created_at asc);
+      create index if not exists record_activities_kind_idx on record_activities (kind, created_at desc);
+
+      create table if not exists group_members (
+        id text primary key,
+        group_id text not null,
+        member_id text not null,
+        created_at timestamptz not null default now(),
+        unique (group_id, member_id)
+      );
+
+      create index if not exists group_members_group_idx on group_members (group_id);
+      create index if not exists group_members_member_idx on group_members (member_id);
+    `,
+  },
 ];

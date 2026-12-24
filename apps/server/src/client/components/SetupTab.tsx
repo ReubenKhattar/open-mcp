@@ -102,7 +102,11 @@ export function SetupTab({
     try {
       const res = await apiFetch<{ key: ApiKeyRecord; token: string }>("/api/keys", {
         method: "POST",
-        body: JSON.stringify({ label: keyLabel, note: "Created during setup" }),
+        body: JSON.stringify({
+          label: keyLabel,
+          note: "Created during setup",
+          memberId: members.find((m) => m.handle === keyLabel.trim().toLowerCase() || m.name.toLowerCase() === keyLabel.trim().toLowerCase())?.id,
+        }),
       });
       setCreatedToken(res.token);
       setKeyLabel("");
@@ -284,7 +288,7 @@ export function SetupTab({
               {hasKeys && <span className="pill ok">{keys.length} active</span>}
             </div>
             <p className="muted" style={{ marginTop: 0 }}>
-              Create one labeled <code>omcp_</code> key per bot or editor. Match the key label to a Directory handle so actor resolution and webhook loop guards work cleanly.
+              Create one labeled <code>omcp_</code> key per bot or editor. Bind the key to a Directory member (or match the label to a handle) so MCP mutations attribute <code>actor_id</code> and webhook loop guards work automatically.
             </p>
             <form onSubmit={handleQuickKey}>
               <div className="field">

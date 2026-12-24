@@ -8,6 +8,7 @@ const LABELS: Record<ViewId, string> = {
   assigned: "Assigned to Me",
   opened: "Opened by Me",
   unassigned: "Unassigned",
+  mygroups: "My Groups' Work",
   directory: "Directory",
   groups: "Groups & Projects",
   keys: "API Keys & Connect",

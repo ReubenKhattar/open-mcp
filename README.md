@@ -44,19 +44,20 @@ pnpm run setup -- --non-interactive --owner "Roob" --bot "Alfred" --bot-role "Ch
 
 - **Zero-config local run:** Works immediately on embedded PGlite with no database install. Set `DATABASE_URL` to switch to PostgreSQL automatically.
 - **Modular MCP architecture:** `@open-mcp/core` handles the HTTP JSON-RPC transport (protocol `2025-03-26` and `2024-11-05`, batching, CORS, optional SSE), pluggable tool modules, API keys, OAuth 2.1 + PKCE, rate limiting, and audit logs.
-- **Board module (`@open-mcp/tools-notes`):** 36 MCP tools covering Directory users/bots, notes, handoffs, optional assignment groups, projects, search, daily notes, trash/restore, and JSON export/import.
-- **Directory + webhook-first routing:** Onboard a user or bot in one step (name, handle, role, webhook URL, Bearer secret, event preferences). Records default to **Caller**, **Assigned To**, and optional **Watch List**. Create/assign/reassign/reopen notify the assignee; resolve/close/block/status/comments notify Caller and Watch List. The acting member never receives their own webhook.
-- **Optional Assignment Groups:** Shared queues remain available, but 1-to-1 bot/human handoffs do not require a fake one-person group.
-- **Dual authentication:** Labeled, individually revocable `omcp_` Bearer API keys (with per-key call audit logs) plus OAuth 2.1 + PKCE discovery and dynamic client registration.
-- **Encrypted webhooks:** AES-256-GCM encrypted bearer secrets at rest. Directory member webhooks are the default delivery path. The global webhook remains an optional firehose/audit hook.
-- **Responsive Web UI:** Full-width workspace with Acting as, Assigned to Me / Opened by Me / Unassigned, Directory, Board list and Kanban, record detail drawer, Groups & Projects, API Keys & Connect, and Setup.
+- **Board module (`@open-mcp/tools-notes`):** 51 MCP tools covering Directory users/bots, notes, handoffs, optional assignment groups and rosters, projects, activity timeline, webhook delivery log, search, daily notes, trash/restore, and JSON export/import.
+- **Directory + webhook-first routing:** Onboard a user or bot in one step (name, handle, role, webhook URL, Bearer secret, event preferences). Records default to **Caller**, **Assigned To**, and optional **Watch List**. Create/assign/reassign/reopen notify the assignee and any Assignment Group roster; resolve/close/block/status/comments notify Caller and Watch List. The acting member never receives their own webhook.
+- **Webhook Delivery Log:** Every delivery attempt is persisted with status, HTTP code, latency, and error details. Failed 5xx/network deliveries retry with bounded exponential backoff; 4xx client errors are not retried. The Directory view includes a Delivery Log with inline Retry.
+- **Optional Assignment Groups:** Shared queues remain available, with Directory member rosters and **My Groups' Work**. 1-to-1 bot/human handoffs do not require a fake one-person group.
+- **Dual authentication:** Labeled, individually revocable `omcp_` Bearer API keys (with per-key call audit logs) plus OAuth 2.1 + PKCE discovery and dynamic client registration. Keys can optionally bind to a Directory member so MCP mutations attribute `actor_id` automatically.
+- **Encrypted webhooks:** AES-256-GCM encrypted bearer secrets at rest. Directory member webhooks are the default delivery path. The global webhook remains an optional firehose/audit hook. Delivery logs never store Bearer secrets or Authorization headers.
+- **Responsive Web UI:** Full-width workspace with Acting as, Assigned to Me / Opened by Me / My Groups' Work / Unassigned, Directory + Delivery Log, Board list and Kanban, record detail drawer with Activity Timeline, Groups & Projects with rosters, API Keys & Connect with member binding, and Setup.
 
 ## Default Board workflow
 
 1. Seed or confirm the Directory owner.
 2. Onboard each bot with its webhook URL and Bearer secret in Directory (one form).
 3. Create records with Caller and Assigned To. Assignment Group is optional.
-4. Rely on member webhooks instead of polling. Pass `actor` / `actor_id` so self-actions do not loop.
+4. Rely on member webhooks instead of polling. Bind the bot's `omcp_` key to its Directory member, or pass `actor` / `actor_id`, so self-actions do not loop.
 
 ## Development
 

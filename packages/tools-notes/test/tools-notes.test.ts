@@ -38,11 +38,14 @@ describe("@open-mcp/tools-notes", () => {
     await db.close();
   });
 
-  it("registers all 36 expected MCP tools", () => {
+  it("registers all 51 expected MCP tools", () => {
     const names = registry.listDescriptors().map((t) => t.name).sort();
-    expect(names).toHaveLength(36);
+    expect(names).toHaveLength(51);
     const expected = [
+      "add_comment",
+      "add_group_member",
       "add_to_named_note",
+      "add_watcher",
       "append_to_note",
       "archive_project",
       "briefing",
@@ -50,34 +53,46 @@ describe("@open-mcp/tools-notes", () => {
       "claim",
       "complete",
       "create_directory_member",
+      "create_global_webhook",
       "create_group",
       "create_note",
       "create_project",
       "delete_directory_member",
+      "delete_global_webhook",
       "delete_group",
       "delete_note",
       "export_board",
       "get_note",
       "import_board",
       "leave_handoff",
+      "list_activity",
       "list_directory",
+      "list_global_webhooks",
+      "list_group_members",
       "list_groups",
       "list_notes",
       "list_projects",
+      "list_webhook_deliveries",
       "open_daily_note",
       "open_tasks",
       "pickup",
       "read_note",
       "recall",
+      "remove_group_member",
+      "remove_watcher",
       "reopen_note",
       "restore_note",
+      "retry_webhook_delivery",
       "search_notes",
       "set_project",
       "set_tags",
       "test_directory_webhook",
+      "test_global_webhook",
+      "test_group_webhook",
       "update_directory_member",
       "update_group",
       "update_note",
+      "update_project",
     ].sort();
     expect(names).toEqual(expected);
   });

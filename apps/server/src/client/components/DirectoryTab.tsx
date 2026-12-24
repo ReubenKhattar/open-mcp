@@ -8,6 +8,7 @@ import {
   type MemberKind,
   type NoteHookRecord,
   type RoutingEvent,
+  type WebhookDelivery,
   type WebhookPingResult,
 } from "../api";
 
@@ -41,6 +42,10 @@ export function DirectoryTab({
   const [hookUrl, setHookUrl] = useState("");
   const [hookBearer, setHookBearer] = useState("");
   const [showFirehose, setShowFirehose] = useState(false);
+  const [deliveries, setDeliveries] = useState<WebhookDelivery[]>([]);
+  const [deliveryStatus, setDeliveryStatus] = useState("");
+  const [deliveryTarget, setDeliveryTarget] = useState("");
+  const [deliveryEvent, setDeliveryEvent] = useState("");
 
   const users = useMemo(() => members.filter((m) => m.kind === "user"), [members]);
   const bots = useMemo(() => members.filter((m) => m.kind === "bot"), [members]);
@@ -54,9 +59,26 @@ export function DirectoryTab({
     }
   }
 
+  async function loadDeliveries() {
+    try {
+      const params = new URLSearchParams();
+      if (deliveryStatus) params.set("status", deliveryStatus);
+      if (deliveryTarget) params.set("target_type", deliveryTarget);
+      if (deliveryEvent) params.set("event", deliveryEvent);
+      const data = await apiFetch<{ deliveries: WebhookDelivery[] }>(`/api/webhooks/deliveries?${params.toString()}`);
+      setDeliveries(data.deliveries);
+    } catch {
+      // Delivery log should not block Directory.
+    }
+  }
+
   useEffect(() => {
     void loadHooks();
   }, []);
+
+  useEffect(() => {
+    void loadDeliveries();
+  }, [deliveryStatus, deliveryTarget, deliveryEvent]);
 
   function startEdit(member: DirectoryMember) {
     setEditingId(member.id);
@@ -124,6 +146,7 @@ export function DirectoryTab({
         method: "POST",
         body: JSON.stringify({ actor_id: actorId || undefined }),
       });
+      await loadDeliveries();
       setPing((prev) => ({
         ...prev,
         [member.id]: `${result.ok ? "OK" : "Failed"} · HTTP ${result.status ?? "n/a"} · ${result.latencyMs}ms`,
@@ -328,6 +351,84 @@ export function DirectoryTab({
           ))}
         </ul>
       </details>
+
+      <div className="table-panel" style={{ marginTop: 16 }}>
+        <div className="page-head" style={{ padding: "0.85rem 1rem 0" }}>
+          <div>
+            <h2>Webhook Delivery Log</h2>
+            <p>Every member, group, and firehose delivery is recorded. Failures stay visible and can be retried.</p>
+          </div>
+        </div>
+        <div className="row" style={{ padding: "0 1rem 0.75rem" }}>
+          <select aria-label="Filter deliveries by status" value={deliveryStatus} onChange={(e) => setDeliveryStatus(e.target.value)}>
+            <option value="">All statuses</option>
+            <option value="ok">Succeeded</option>
+            <option value="failed">Failed</option>
+          </select>
+          <select aria-label="Filter deliveries by target" value={deliveryTarget} onChange={(e) => setDeliveryTarget(e.target.value)}>
+            <option value="">All targets</option>
+            <option value="member">Member</option>
+            <option value="group">Group</option>
+            <option value="global">Global</option>
+          </select>
+          <select aria-label="Filter deliveries by event" value={deliveryEvent} onChange={(e) => setDeliveryEvent(e.target.value)}>
+            <option value="">All events</option>
+            {["created", "assigned", "reassigned", "reopened", "closed", "blocked", "status_changed", "comment", "work_note", "test"].map((event) => (
+              <option key={event} value={event}>{event.replaceAll("_", " ")}</option>
+            ))}
+          </select>
+          <button type="button" className="secondary sm" onClick={() => void loadDeliveries()}>Refresh</button>
+        </div>
+        <div className="table-wrap">
+          <table className="data-table delivery-table">
+            <thead>
+              <tr>
+                <th>Status</th>
+                <th>Target</th>
+                <th>Event</th>
+                <th>HTTP</th>
+                <th>Latency</th>
+                <th>Attempts</th>
+                <th>Error</th>
+                <th />
+              </tr>
+            </thead>
+            <tbody>
+              {deliveries.length === 0 ? (
+                <tr><td colSpan={8} className="muted">No webhook deliveries recorded yet.</td></tr>
+              ) : deliveries.map((d) => (
+                <tr key={d.id}>
+                  <td><span className={`pill ${d.ok ? "ok" : "danger"}`}>{d.ok ? "ok" : "failed"}</span></td>
+                  <td>
+                    <strong>{d.targetName || d.targetId || d.targetType}</strong>
+                    <div className="muted">{d.targetType} · {d.targetUrl}</div>
+                  </td>
+                  <td>{d.event}</td>
+                  <td>{d.httpStatus ?? "—"}</td>
+                  <td>{d.latencyMs}ms</td>
+                  <td>{d.attemptCount}</td>
+                  <td className="muted">{d.errorMessage || "—"}</td>
+                  <td>
+                    {!d.ok && (
+                      <button
+                        type="button"
+                        className="secondary sm"
+                        onClick={() => {
+                          void apiFetch(`/api/webhooks/deliveries/${d.id}/retry`, { method: "POST" })
+                            .then(() => loadDeliveries())
+                            .catch((err) => setError(err instanceof Error ? err.message : "Retry failed"));
+                        }}
+                      >
+                        Retry
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
     </div>
   );
 }

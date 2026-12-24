@@ -1,14 +1,15 @@
 import { useEffect, useState } from "react";
 import { Copy, KeyRound, ShieldOff } from "lucide-react";
-import { apiFetch, type ApiKeyRecord, type KeyAuditEvent } from "../api";
+import { apiFetch, type ApiKeyRecord, type DirectoryMember, type KeyAuditEvent } from "../api";
 
 type ClientKind = "generic" | "cursor" | "claude";
 
-export function KeysConnectTab({ mcpUrl, serverName }: { mcpUrl: string; serverName: string }) {
+export function KeysConnectTab({ mcpUrl, serverName, members }: { mcpUrl: string; serverName: string; members: DirectoryMember[] }) {
   const [keys, setKeys] = useState<ApiKeyRecord[]>([]);
   const [events, setEvents] = useState<KeyAuditEvent[]>([]);
   const [label, setLabel] = useState("");
   const [note, setNote] = useState("");
+  const [memberId, setMemberId] = useState("");
   const [newToken, setNewToken] = useState("");
   const [clientKind, setClientKind] = useState<ClientKind>("generic");
   const [copied, setCopied] = useState("");
@@ -35,11 +36,12 @@ export function KeysConnectTab({ mcpUrl, serverName }: { mcpUrl: string; serverN
     try {
       const res = await apiFetch<{ key: ApiKeyRecord; token: string }>("/api/keys", {
         method: "POST",
-        body: JSON.stringify({ label, note }),
+        body: JSON.stringify({ label, note, memberId: memberId || undefined }),
       });
       setNewToken(res.token);
       setLabel("");
       setNote("");
+      setMemberId("");
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to create key");
@@ -91,12 +93,21 @@ export function KeysConnectTab({ mcpUrl, serverName }: { mcpUrl: string; serverN
           <h2><KeyRound size={16} /> Create API Key</h2>
           <form onSubmit={handleCreate}>
             <div className="field">
-              <label>Key Label</label>
-              <input value={label} onChange={(e) => setLabel(e.target.value)} placeholder="e.g. build-agent" required />
+              <label htmlFor="key-label">Key Label</label>
+              <input id="key-label" value={label} onChange={(e) => setLabel(e.target.value)} placeholder="e.g. build-agent" required />
             </div>
             <div className="field">
               <label>Note</label>
               <input value={note} onChange={(e) => setNote(e.target.value)} placeholder="Where this key is used" />
+            </div>
+            <div className="field">
+              <label htmlFor="key-member">Directory member (optional)</label>
+              <select id="key-member" value={memberId} onChange={(e) => setMemberId(e.target.value)}>
+                <option value="">Unbound — actor falls back to key label</option>
+                {members.map((m) => (
+                  <option key={m.id} value={m.id}>{m.name} (@{m.handle})</option>
+                ))}
+              </select>
             </div>
             <button type="submit">Generate Key</button>
           </form>
@@ -134,6 +145,7 @@ export function KeysConnectTab({ mcpUrl, serverName }: { mcpUrl: string; serverN
               <tr>
                 <th>Label</th>
                 <th>Prefix</th>
+                <th>Member</th>
                 <th>Status</th>
                 <th>Last Used</th>
                 <th />
@@ -141,14 +153,40 @@ export function KeysConnectTab({ mcpUrl, serverName }: { mcpUrl: string; serverN
             </thead>
             <tbody>
               {keys.length === 0 ? (
-                <tr><td colSpan={5} className="muted">No API keys created yet.</td></tr>
-              ) : keys.map((k) => (
+                <tr><td colSpan={6} className="muted">No API keys created yet.</td></tr>
+              ) : keys.map((k) => {
+                const bound = members.find((m) => m.id === k.memberId);
+                return (
                 <tr key={k.id}>
                   <td>
                     <strong>{k.label}</strong>
                     {k.note && <div className="muted">{k.note}</div>}
                   </td>
                   <td><code>{k.tokenPrefix}…</code></td>
+                  <td>
+                    {k.status === "active" ? (
+                      <select
+                        aria-label={`Bind ${k.label} to Directory member`}
+                        value={k.memberId ?? ""}
+                        onChange={(e) => {
+                          void apiFetch(`/api/keys/${k.id}`, {
+                            method: "PATCH",
+                            body: JSON.stringify({ memberId: e.target.value || null }),
+                          }).then(() => load()).catch((err) => setError(err instanceof Error ? err.message : "Failed to bind key"));
+                        }}
+                      >
+                        <option value="">Unbound</option>
+                        {members.map((m) => (
+                          <option key={m.id} value={m.id}>{m.name} (@{m.handle})</option>
+                        ))}
+                      </select>
+                    ) : bound ? (
+                      <span className="pill accent">{bound.name} (@{bound.handle})</span>
+                    ) : (
+                      <span className="muted">Unbound</span>
+                    )}
+                    {bound && k.status === "active" && <div className="muted" style={{ marginTop: 4 }}><span className="pill accent">{bound.name}</span></div>}
+                  </td>
                   <td><span className={`pill ${k.status === "active" ? "ok" : "danger"}`}>{k.status}</span></td>
                   <td className="muted">{k.lastUsedAt ? new Date(k.lastUsedAt).toLocaleString() : "Never"}</td>
                   <td>
@@ -159,7 +197,8 @@ export function KeysConnectTab({ mcpUrl, serverName }: { mcpUrl: string; serverN
                     )}
                   </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         </div>

@@ -11,7 +11,7 @@ import { SetupTab } from "./components/SetupTab";
 import { Sidebar, type ViewId } from "./components/Sidebar";
 import { isQueueItem } from "./lib/display";
 
-const VALID_VIEWS: ViewId[] = ["setup", "board", "queue", "assigned", "opened", "unassigned", "directory", "groups", "keys", "webhooks"];
+const VALID_VIEWS: ViewId[] = ["setup", "board", "queue", "assigned", "opened", "unassigned", "mygroups", "directory", "groups", "keys", "webhooks"];
 
 function viewFromHash(): ViewId | null {
   const hash = window.location.hash.replace(/^#/, "").toLowerCase();
@@ -20,7 +20,7 @@ function viewFromHash(): ViewId | null {
 }
 
 function sliceForView(view: ViewId): BoardFilters["slice"] {
-  if (view === "assigned" || view === "opened" || view === "unassigned") return view;
+  if (view === "assigned" || view === "opened" || view === "unassigned" || view === "mygroups") return view;
   return "";
 }
 
@@ -80,7 +80,7 @@ export function App() {
       ]);
       setNotes(board.notes);
       setProjects(board.projects);
-      setGroups(board.groups);
+      setGroups(board.groups.map((g) => ({ ...g, members: g.members ?? [] })));
       setMembers(board.members ?? []);
       setKeyCount(keys.keys.filter((k) => k.status === "active").length);
       setHealthy(Boolean(health.ok));
@@ -150,42 +150,49 @@ export function App() {
   }
 
   async function trashNote(note: BoardNote) {
-    await apiFetch(`/api/board/${note.id}/trash`, { method: "POST" });
+    await apiFetch(`/api/board/${note.id}/trash`, { method: "POST", body: JSON.stringify({ actor_id: actingAsId || undefined }) });
     setSelectedId(null);
     await loadWorkspace();
   }
 
   async function restoreNote(note: BoardNote) {
-    await apiFetch(`/api/board/${note.id}/restore`, { method: "POST" });
+    await apiFetch(`/api/board/${note.id}/restore`, { method: "POST", body: JSON.stringify({ actor_id: actingAsId || undefined }) });
     await loadWorkspace();
   }
 
   const selected = notes.find((n) => n.id === selectedId) ?? null;
   const activeNotes = notes.filter((n) => !n.trashedAt);
+  const myGroupIds = useMemo(
+    () => (actingAsId ? groups.filter((g) => (g.members ?? []).some((m) => m.id === actingAsId)).map((g) => g.id) : []),
+    [groups, actingAsId],
+  );
   const counts = useMemo(() => ({
     board: activeNotes.length,
     queue: notes.filter(isQueueItem).length,
     assigned: actingAsId ? activeNotes.filter((n) => n.assignedToId === actingAsId).length : 0,
     opened: actingAsId ? activeNotes.filter((n) => n.callerId === actingAsId).length : 0,
     unassigned: activeNotes.filter((n) => !n.assignedToId && !n.claimedBy).length,
+    mygroups: myGroupIds.length ? activeNotes.filter((n) => n.groupId && myGroupIds.includes(n.groupId)).length : 0,
     directory: members.length,
     groups: groups.length,
     keys: keyCount,
-  }), [notes, members.length, groups.length, keyCount, actingAsId, activeNotes.length]);
+  }), [notes, members.length, groups.length, keyCount, actingAsId, activeNotes.length, myGroupIds]);
 
-  const boardView = view === "board" || view === "queue" || view === "assigned" || view === "opened" || view === "unassigned";
+  const boardView = view === "board" || view === "queue" || view === "assigned" || view === "opened" || view === "unassigned" || view === "mygroups";
   const boardTitle =
     view === "queue" ? "Queue / Handoffs"
       : view === "assigned" ? "Assigned to Me"
         : view === "opened" ? "Opened by Me"
-          : view === "unassigned" ? "Unassigned"
-            : "Board";
+          : view === "mygroups" ? "My Groups' Work"
+            : view === "unassigned" ? "Unassigned"
+              : "Board";
   const boardSubtitle =
     view === "queue" ? "Open and in-progress handoffs waiting for a Directory member or optional group."
       : view === "assigned" ? "Records whose Assigned To matches the current Acting as member."
         : view === "opened" ? "Records whose Caller matches the current Acting as member."
-          : view === "unassigned" ? "Records with no Assigned To member."
-            : "Dense list of notes, tasks, and handoffs with Caller and Assigned To.";
+          : view === "mygroups" ? "Records assigned to any Assignment Group the current Acting as member belongs to."
+            : view === "unassigned" ? "Records with no Assigned To member."
+              : "Dense list of notes, tasks, and handoffs with Caller and Assigned To.";
 
   if (!config) {
     return <div className="login-shell"><p className="muted">Loading workspace…</p></div>;
@@ -258,6 +265,7 @@ export function App() {
               selectedId={selectedId}
               queueOnly={view === "queue"}
               actingAsId={actingAsId}
+              myGroupIds={myGroupIds}
               loading={loading}
               onFilters={setFilters}
               onViewMode={setViewMode}
@@ -272,6 +280,8 @@ export function App() {
               groups={groups}
               projects={projects}
               notes={notes}
+              members={members}
+              actorId={actingAsId}
               onReload={() => loadWorkspace().then(() => undefined)}
               onOpenBoard={(slice) => {
                 setFilters({ ...EMPTY_FILTERS, project: slice.project ?? "", group: slice.group ?? "" });
@@ -279,7 +289,7 @@ export function App() {
               }}
             />
           )}
-          {view === "keys" && <KeysConnectTab mcpUrl={config.mcpUrl} serverName={config.serverName} />}
+          {view === "keys" && <KeysConnectTab mcpUrl={config.mcpUrl} serverName={config.serverName} members={members} />}
           {view === "setup" && (
             <SetupTab
               config={config}
