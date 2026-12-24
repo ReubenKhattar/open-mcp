@@ -4,7 +4,7 @@ import { apiFetch, type ApiKeyRecord, type DirectoryMember, type KeyAuditEvent }
 
 type ClientKind = "generic" | "cursor" | "claude";
 
-export function KeysConnectTab({ mcpUrl, serverName, members }: { mcpUrl: string; serverName: string; members: DirectoryMember[] }) {
+export function KeysConnectTab({ mcpUrl, serverName, members, refreshToken = 0 }: { mcpUrl: string; serverName: string; members: DirectoryMember[]; refreshToken?: number }) {
   const [keys, setKeys] = useState<ApiKeyRecord[]>([]);
   const [events, setEvents] = useState<KeyAuditEvent[]>([]);
   const [label, setLabel] = useState("");
@@ -28,7 +28,7 @@ export function KeysConnectTab({ mcpUrl, serverName, members }: { mcpUrl: string
 
   useEffect(() => {
     void load();
-  }, []);
+  }, [refreshToken]);
 
   async function handleCreate(e: React.FormEvent) {
     e.preventDefault();

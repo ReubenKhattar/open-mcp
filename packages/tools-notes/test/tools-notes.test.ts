@@ -38,9 +38,9 @@ describe("@open-mcp/tools-notes", () => {
     await db.close();
   });
 
-  it("registers all 51 expected MCP tools", () => {
+  it("registers all 56 expected MCP tools", () => {
     const names = registry.listDescriptors().map((t) => t.name).sort();
-    expect(names).toHaveLength(51);
+    expect(names).toHaveLength(56);
     const expected = [
       "add_comment",
       "add_group_member",
@@ -65,6 +65,7 @@ describe("@open-mcp/tools-notes", () => {
       "get_note",
       "import_board",
       "leave_handoff",
+      "link_records",
       "list_activity",
       "list_directory",
       "list_global_webhooks",
@@ -72,6 +73,8 @@ describe("@open-mcp/tools-notes", () => {
       "list_groups",
       "list_notes",
       "list_projects",
+      "list_record_links",
+      "list_subtasks",
       "list_webhook_deliveries",
       "open_daily_note",
       "open_tasks",
@@ -86,9 +89,11 @@ describe("@open-mcp/tools-notes", () => {
       "search_notes",
       "set_project",
       "set_tags",
+      "sweep_overdue",
       "test_directory_webhook",
       "test_global_webhook",
       "test_group_webhook",
+      "unlink_records",
       "update_directory_member",
       "update_group",
       "update_note",

@@ -25,6 +25,7 @@ import {
   NotesStore,
 } from "@open-mcp/tools-notes";
 import { loadConfig, type ServerConfig } from "./config.js";
+import { ChangeBus } from "./events.js";
 
 export interface OpenMcpAppInstance {
   app: Hono;
@@ -33,6 +34,7 @@ export interface OpenMcpAppInstance {
   oauthStore: OAuthStore;
   notesStore: NotesStore;
   registry: McpToolRegistry;
+  bus: ChangeBus;
   close(): Promise<void>;
 }
 
@@ -71,10 +73,12 @@ export async function createOpenMcpApp(
   const keyStore = new ApiKeyStore(db);
   const oauthStore = new OAuthStore(db);
   const rateLimiter = new AuthRateLimiter();
+  const bus = new ChangeBus();
   const notesStore = new NotesStore(db, {
     defaultProject: config.defaultProject,
     hookSecret: config.hookSecret,
     globalWebhookUrl: config.globalWebhookUrl,
+    onChange: (event) => bus.emit(event.type, event.recordId),
   });
   if ((await notesStore.listMembers()).length === 0) {
     await notesStore.ensureOwnerMember({
@@ -354,6 +358,53 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
     if (!isAdminAuthorized(c)) return c.json({ error: "Unauthorized" }, 401);
     await next();
   });
+  app.use("/api/events", async (c, next) => {
+    if (!isAdminAuthorized(c)) return c.json({ error: "Unauthorized" }, 401);
+    await next();
+  });
+
+  app.get("/api/events", (c) => {
+    const encoder = new TextEncoder();
+    let unsubscribe = () => undefined as void;
+    let heartbeat: ReturnType<typeof setInterval> | undefined;
+    const stream = new ReadableStream({
+      start(controller) {
+        const send = (payload: unknown, event = "message") => {
+          controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`));
+        };
+        send({ type: "hello", at: new Date().toISOString() }, "hello");
+        unsubscribe = bus.subscribe((change) => send(change, change.type));
+        heartbeat = setInterval(() => {
+          try {
+            controller.enqueue(encoder.encode(`: ping\n\n`));
+          } catch {
+            // Stream already closed.
+          }
+        }, 15000);
+        const abort = () => {
+          if (heartbeat) clearInterval(heartbeat);
+          unsubscribe();
+          try {
+            controller.close();
+          } catch {
+            // Already closed.
+          }
+        };
+        c.req.raw.signal.addEventListener("abort", abort);
+      },
+      cancel() {
+        if (heartbeat) clearInterval(heartbeat);
+        unsubscribe();
+      },
+    });
+    return new Response(stream, {
+      headers: {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        Connection: "keep-alive",
+      },
+    });
+  });
 
   // ---- Board API ----
   app.get("/api/board", async (c) => {
@@ -398,6 +449,11 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
         actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
         actor: body.actor ? String(body.actor) : undefined,
         actorHandle: body.actorHandle ? String(body.actorHandle) : body.actor_handle ? String(body.actor_handle) : undefined,
+        parentId: body.parentId !== undefined ? String(body.parentId ?? "") : body.parent_id !== undefined ? String(body.parent_id ?? "") : undefined,
+        dueAt: body.dueAt !== undefined ? String(body.dueAt ?? "") : body.due_at !== undefined ? String(body.due_at ?? "") : undefined,
+        slaAt: body.slaAt !== undefined ? String(body.slaAt ?? "") : body.sla_at !== undefined ? String(body.sla_at ?? "") : undefined,
+        blockedBy: Array.isArray(body.blockedBy) ? body.blockedBy.map(String) : Array.isArray(body.blocked_by) ? body.blocked_by.map(String) : undefined,
+        relatedTo: Array.isArray(body.relatedTo) ? body.relatedTo.map(String) : Array.isArray(body.related_to) ? body.related_to.map(String) : undefined,
       });
       return c.json({ note }, 201);
     } catch (err) {
@@ -451,6 +507,21 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
           : {}),
         ...(body.comment !== undefined ? { comment: String(body.comment ?? "") } : {}),
         ...(body.status === "blocked" ? { status: "blocked" as const } : {}),
+        ...(body.parentId !== undefined || body.parent_id !== undefined
+          ? { parentId: String(body.parentId ?? body.parent_id ?? "") }
+          : {}),
+        ...(body.dueAt !== undefined || body.due_at !== undefined
+          ? { dueAt: String(body.dueAt ?? body.due_at ?? "") }
+          : {}),
+        ...(body.slaAt !== undefined || body.sla_at !== undefined
+          ? { slaAt: String(body.slaAt ?? body.sla_at ?? "") }
+          : {}),
+        ...(body.blockedBy !== undefined || body.blocked_by !== undefined
+          ? { blockedBy: Array.isArray(body.blockedBy) ? body.blockedBy.map(String) : Array.isArray(body.blocked_by) ? body.blocked_by.map(String) : [] }
+          : {}),
+        ...(body.relatedTo !== undefined || body.related_to !== undefined
+          ? { relatedTo: Array.isArray(body.relatedTo) ? body.relatedTo.map(String) : Array.isArray(body.related_to) ? body.related_to.map(String) : [] }
+          : {}),
         actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
         actor: body.actor ? String(body.actor) : undefined,
         actorHandle: body.actorHandle ? String(body.actorHandle) : body.actor_handle ? String(body.actor_handle) : undefined,
@@ -502,12 +573,90 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
     }
   });
 
+  app.post("/api/board/bulk", async (c) => {
+    try {
+      const body = (await c.req.json()) as Record<string, unknown>;
+      const ids = Array.isArray(body.ids) ? body.ids.map(String) : [];
+      const notes = await notesStore.bulkUpdate(ids, {
+        assignedToId: body.assignedToId !== undefined ? String(body.assignedToId ?? "") : body.assigned_to_id !== undefined ? String(body.assigned_to_id ?? "") : undefined,
+        status: body.status ? String(body.status) : undefined,
+        archive: Boolean(body.archive),
+        actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
+        actor: body.actor ? String(body.actor) : undefined,
+      });
+      return c.json({ notes });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Bulk update failed" }, 400);
+    }
+  });
+
+  app.post("/api/board/sweep-overdue", async (c) => {
+    try {
+      const result = await notesStore.sweepOverdue();
+      return c.json(result);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Sweep failed" }, 400);
+    }
+  });
+
   app.get("/api/board/:id/activity", async (c) => {
     try {
       const activity = await notesStore.listActivity(c.req.param("id"));
       return c.json({ activity });
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : "Not found" }, 404);
+    }
+  });
+
+  app.get("/api/board/:id/links", async (c) => {
+    try {
+      return c.json(await notesStore.listRecordLinks(c.req.param("id")));
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Not found" }, 404);
+    }
+  });
+
+  app.get("/api/board/:id/subtasks", async (c) => {
+    try {
+      return c.json({ notes: await notesStore.listSubtasks(c.req.param("id")) });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Not found" }, 404);
+    }
+  });
+
+  app.post("/api/board/:id/links", async (c) => {
+    try {
+      const body = (await c.req.json()) as Record<string, unknown>;
+      const link = await notesStore.linkRecords(
+        c.req.param("id"),
+        String(body.toId ?? body.to_id ?? body.target ?? ""),
+        String(body.kind ?? "blocked_by"),
+        {
+          actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
+          actor: body.actor ? String(body.actor) : undefined,
+        },
+      );
+      return c.json({ link }, 201);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Failed to link records" }, 400);
+    }
+  });
+
+  app.post("/api/board/:id/unlink", async (c) => {
+    try {
+      const body = (await c.req.json()) as Record<string, unknown>;
+      const result = await notesStore.unlinkRecords(
+        c.req.param("id"),
+        String(body.toId ?? body.to_id ?? body.target ?? ""),
+        String(body.kind ?? "blocked_by"),
+        {
+          actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
+          actor: body.actor ? String(body.actor) : undefined,
+        },
+      );
+      return c.json(result);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Failed to unlink records" }, 400);
     }
   });
 
@@ -783,6 +932,7 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
         createdBy: "web-ui",
         memberId,
       });
+      bus.emit("keys", created.key.id);
       return c.json(created, 201);
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : "Failed to create key" }, 400);
@@ -807,6 +957,7 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
         ...(memberId !== undefined ? { memberId } : {}),
       });
       if (!key) return c.json({ error: "API key not found" }, 404);
+      bus.emit("keys", key.id);
       return c.json({ key });
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : "Failed to update key" }, 400);
@@ -816,6 +967,7 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
   app.post("/api/keys/:id/revoke", async (c) => {
     const revoked = await keyStore.revokeKey(c.req.param("id"), "web-ui");
     if (!revoked) return c.json({ error: "Active key not found" }, 404);
+    bus.emit("keys", revoked.id);
     return c.json({ key: revoked });
   });
 
@@ -906,6 +1058,17 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
     );
   }
 
+  const sweepMs = Number(process.env.OPEN_MCP_SLA_SWEEP_MS ?? 60_000);
+  const sweepTimer =
+    Number.isFinite(sweepMs) && sweepMs > 0
+      ? setInterval(() => {
+          void notesStore.sweepOverdue().catch(() => undefined);
+        }, sweepMs)
+      : undefined;
+  if (sweepTimer && typeof sweepTimer === "object" && "unref" in sweepTimer) {
+    sweepTimer.unref();
+  }
+
   return {
     app,
     db,
@@ -913,7 +1076,9 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
     oauthStore,
     notesStore,
     registry,
+    bus,
     async close() {
+      if (sweepTimer) clearInterval(sweepTimer);
       await db.close();
     },
   };

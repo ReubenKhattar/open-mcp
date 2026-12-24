@@ -214,7 +214,7 @@ describe("PR5 delivery log, activity, rosters, and ergonomic tools", () => {
     const project = await store.createProject({ name: "Ops", description: "old" });
     const module = createNotesToolModule(store);
     const byName = Object.fromEntries(module.tools.map((tool) => [tool.name, tool]));
-    expect(module.tools.length).toBe(51);
+    expect(module.tools.length).toBe(56);
 
     const renamed = await byName.update_project.handler({ id: project.id, name: "Ops Desk", description: "new" }, { identity: { kind: "api_key", id: "k", label: "tester" } });
     expect(renamed.text).toContain("Ops Desk");

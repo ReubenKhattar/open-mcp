@@ -26,10 +26,12 @@ const EMPTY_FORM = {
 export function DirectoryTab({
   members,
   actorId,
+  refreshToken = 0,
   onReload,
 }: {
   members: DirectoryMember[];
   actorId: string;
+  refreshToken?: number;
   onReload: () => Promise<void>;
 }) {
   const [form, setForm] = useState(EMPTY_FORM);
@@ -78,7 +80,7 @@ export function DirectoryTab({
 
   useEffect(() => {
     void loadDeliveries();
-  }, [deliveryStatus, deliveryTarget, deliveryEvent]);
+  }, [deliveryStatus, deliveryTarget, deliveryEvent, refreshToken]);
 
   function startEdit(member: DirectoryMember) {
     setEditingId(member.id);

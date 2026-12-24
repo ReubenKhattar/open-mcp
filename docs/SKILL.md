@@ -57,6 +57,9 @@ Groups remain available for shared queues:
 - `list_webhook_deliveries` / `retry_webhook_delivery` — inspect recent deliveries and retry a failure. Secrets are never returned.
 - `update_project` — rename a project or edit its description.
 - `list_global_webhooks` / `create_global_webhook` / `delete_global_webhook` / `test_global_webhook` — manage the optional firehose. Secrets are never returned.
+- `link_records` / `unlink_records` / `list_record_links` / `list_subtasks` — parent/subtask hierarchy plus `blocked_by` and `related_to` links. Self-links and `blocked_by` cycles are rejected. Completing a blocker writes activity on dependents.
+- `create_note` / `update_note` accept optional `parent_id`, `due_at`, `sla_at`, `blocked_by`, and `related_to`.
+- `sweep_overdue` — escalate overdue records once (`escalated` webhook). Already-escalated records are skipped.
 
 ## Knowledge Capture, Search, and Backups
 

@@ -99,3 +99,23 @@ export function toggleChecklistLine(body: string, index: number): string {
 export function emptyStatusForKind(kind: NoteKind): NoteStatus {
   return kind === "note" ? "" : "open";
 }
+
+export function isOverdue(note: Pick<BoardNote, "dueAt" | "status" | "trashedAt">, now = Date.now()): boolean {
+  if (note.trashedAt || note.status === "done" || !note.dueAt) return false;
+  const due = Date.parse(note.dueAt);
+  return !Number.isNaN(due) && due < now;
+}
+
+export function toDatetimeLocal(iso: string): string {
+  if (!iso) return "";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+export function fromDatetimeLocal(value: string): string {
+  if (!value.trim()) return "";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? "" : date.toISOString();
+}

@@ -339,6 +339,7 @@ async function main() {
         console.log(`Assignment group: ${createdGroup.name} (${createdGroup.status})`);
       }
       console.log("Next            : onboard bots in Directory, then assign records with caller / assigned_to.");
+      console.log("Board UI        : Light/Dark/System theme, live SSE refresh, due dates, and parent/subtask links.");
       console.log(`Server port     : ${fileEnv.PORT || port}`);
       console.log(`Health check    : ${effectiveBaseUrl}/api/health`);
       console.log(`MCP endpoint    : ${mcpUrl}`);

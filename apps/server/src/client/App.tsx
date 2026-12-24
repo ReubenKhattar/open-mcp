@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ACTING_AS_KEY, apiFetch, type AppConfig, type BoardNote, type BoardPayload, type DirectoryMember } from "./api";
 import { BoardWorkspace, EMPTY_FILTERS, type BoardFilters } from "./components/BoardWorkspace";
 import { DirectoryTab } from "./components/DirectoryTab";
@@ -10,6 +10,7 @@ import { RecordDrawer } from "./components/RecordDrawer";
 import { SetupTab } from "./components/SetupTab";
 import { Sidebar, type ViewId } from "./components/Sidebar";
 import { isQueueItem } from "./lib/display";
+import { applyTheme, readThemePreference, type ThemePreference } from "./lib/theme";
 
 const VALID_VIEWS: ViewId[] = ["setup", "board", "queue", "assigned", "opened", "unassigned", "mygroups", "directory", "groups", "keys", "webhooks"];
 
@@ -24,6 +25,12 @@ function sliceForView(view: ViewId): BoardFilters["slice"] {
   return "";
 }
 
+function isTypingTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
+}
+
 export function App() {
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [view, setView] = useState<ViewId>(viewFromHash() ?? "setup");
@@ -31,6 +38,8 @@ export function App() {
   const [password, setPassword] = useState("");
   const [authError, setAuthError] = useState("");
   const [healthy, setHealthy] = useState(true);
+  const [live, setLive] = useState(false);
+  const [theme, setTheme] = useState<ThemePreference>(() => readThemePreference());
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [notes, setNotes] = useState<BoardNote[]>([]);
@@ -44,7 +53,10 @@ export function App() {
   const [filters, setFilters] = useState<BoardFilters>({ ...EMPTY_FILTERS, slice: sliceForView(viewFromHash() ?? "board") });
   const [viewMode, setViewMode] = useState<"table" | "kanban">("table");
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [showNew, setShowNew] = useState(false);
+  const [refreshToken, setRefreshToken] = useState(0);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   const appTitle = config ? `${config.serverName} · ${config.appName}` : "open-mcp · Board";
 
@@ -63,15 +75,22 @@ export function App() {
     else localStorage.removeItem(ACTING_AS_KEY);
   }
 
+  function changeTheme(next: ThemePreference) {
+    setTheme(next);
+    applyTheme(next);
+  }
+
   async function loadConfig() {
     const data = await apiFetch<AppConfig>("/api/config");
     setConfig(data);
     document.title = `${data.serverName} · ${data.appName}`;
   }
 
-  async function loadWorkspace(includeTrashed = filters.includeTrashed) {
-    setLoading(true);
-    setError("");
+  async function loadWorkspace(includeTrashed = filters.includeTrashed, silent = false) {
+    if (!silent) {
+      setLoading(true);
+      setError("");
+    }
     try {
       const [board, keys, health] = await Promise.all([
         apiFetch<BoardPayload>(`/api/board?includeTrashed=${includeTrashed}`),
@@ -84,6 +103,7 @@ export function App() {
       setMembers(board.members ?? []);
       setKeyCount(keys.keys.filter((k) => k.status === "active").length);
       setHealthy(Boolean(health.ok));
+      setRefreshToken((n) => n + 1);
       if (!actingAsId && board.members?.[0]) {
         const stored = localStorage.getItem(ACTING_AS_KEY);
         const next = stored && board.members.some((m) => m.id === stored)
@@ -96,12 +116,22 @@ export function App() {
       return { board, keys };
     } catch (err) {
       setHealthy(false);
-      setError(err instanceof Error ? err.message : "Failed to load workspace");
+      if (!silent) setError(err instanceof Error ? err.message : "Failed to load workspace");
       return null;
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }
+
+  useEffect(() => {
+    applyTheme(theme);
+    const media = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = () => {
+      if (readThemePreference() === "system") applyTheme("system");
+    };
+    media.addEventListener("change", onChange);
+    return () => media.removeEventListener("change", onChange);
+  }, [theme]);
 
   useEffect(() => {
     void loadConfig();
@@ -123,6 +153,69 @@ export function App() {
       setLanded(true);
     })();
   }, [config?.authenticated, filters.includeTrashed]);
+
+  useEffect(() => {
+    if (!config || (config.authRequired && !config.authenticated)) return;
+    let source: EventSource | null = null;
+    let retry = 1000;
+    let timer: number | undefined;
+    let closed = false;
+
+    const connect = () => {
+      if (closed) return;
+      source = new EventSource("/api/events");
+      source.onopen = () => {
+        retry = 1000;
+        setLive(true);
+      };
+      source.onerror = () => {
+        setLive(false);
+        source?.close();
+        timer = window.setTimeout(connect, retry);
+        retry = Math.min(retry * 2, 15000);
+      };
+      const refresh = () => {
+        void loadWorkspace(filters.includeTrashed, true);
+      };
+      for (const type of ["board", "directory", "groups", "projects", "deliveries", "keys", "record_updated"]) {
+        source.addEventListener(type, refresh);
+      }
+    };
+    connect();
+    return () => {
+      closed = true;
+      if (timer) window.clearTimeout(timer);
+      source?.close();
+    };
+  }, [config?.authenticated, filters.includeTrashed]);
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        if (showNew) {
+          setShowNew(false);
+          return;
+        }
+        if (selectedId) {
+          setSelectedId(null);
+          return;
+        }
+        if (selectedIds.length) setSelectedIds([]);
+        return;
+      }
+      if (isTypingTarget(event.target)) return;
+      if (event.key === "n" || event.key === "N") {
+        event.preventDefault();
+        setShowNew(true);
+      }
+      if (event.key === "/") {
+        event.preventDefault();
+        searchInputRef.current?.focus();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [showNew, selectedId, selectedIds.length]);
 
   async function handleLogin(e: React.FormEvent) {
     e.preventDefault();
@@ -235,6 +328,8 @@ export function App() {
           view={view}
           search={filters.search}
           healthy={healthy}
+          live={live}
+          theme={theme}
           authRequired={config.authRequired}
           members={members}
           actingAsId={actingAsId}
@@ -249,6 +344,8 @@ export function App() {
           }}
           onOpenMobileNav={() => setMobileOpen(true)}
           onLogout={() => void handleLogout()}
+          onTheme={changeTheme}
+          searchInputRef={searchInputRef}
         />
         <main className="workspace-body">
           {error && <div className="error-banner">{error}</div>}
@@ -263,6 +360,7 @@ export function App() {
               filters={{ ...filters, slice: sliceForView(view) }}
               viewMode={viewMode}
               selectedId={selectedId}
+              selectedIds={selectedIds}
               queueOnly={view === "queue"}
               actingAsId={actingAsId}
               myGroupIds={myGroupIds}
@@ -270,10 +368,19 @@ export function App() {
               onFilters={setFilters}
               onViewMode={setViewMode}
               onOpen={setSelectedId}
+              onSelectedIds={setSelectedIds}
+              onBulk={async (action) => {
+                await apiFetch("/api/board/bulk", {
+                  method: "POST",
+                  body: JSON.stringify({ ids: selectedIds, ...action, actor_id: actingAsId || undefined }),
+                });
+                setSelectedIds([]);
+                await loadWorkspace();
+              }}
             />
           )}
           {view === "directory" && (
-            <DirectoryTab members={members} actorId={actingAsId} onReload={() => loadWorkspace().then(() => undefined)} />
+            <DirectoryTab members={members} actorId={actingAsId} refreshToken={refreshToken} onReload={() => loadWorkspace().then(() => undefined)} />
           )}
           {view === "groups" && (
             <GroupsProjectsTab
@@ -289,7 +396,7 @@ export function App() {
               }}
             />
           )}
-          {view === "keys" && <KeysConnectTab mcpUrl={config.mcpUrl} serverName={config.serverName} members={members} />}
+          {view === "keys" && <KeysConnectTab mcpUrl={config.mcpUrl} serverName={config.serverName} members={members} refreshToken={refreshToken} />}
           {view === "setup" && (
             <SetupTab
               config={config}
@@ -306,6 +413,7 @@ export function App() {
       {selected && (
         <RecordDrawer
           note={selected}
+          notes={notes}
           projects={projects}
           groups={groups}
           members={members}
@@ -314,6 +422,7 @@ export function App() {
           onPatch={patchNote}
           onTrash={trashNote}
           onRestore={restoreNote}
+          onOpen={setSelectedId}
           onFilter={(patch) => {
             setFilters((prev) => ({ ...prev, ...patch, slice: "" }));
             selectView("board");
@@ -328,6 +437,7 @@ export function App() {
           groups={groups}
           members={members}
           actingAsId={actingAsId}
+          notes={activeNotes.map((note) => ({ id: note.id, title: note.title }))}
           onClose={() => setShowNew(false)}
           onCreate={async (payload) => {
             await apiFetch("/api/board", {

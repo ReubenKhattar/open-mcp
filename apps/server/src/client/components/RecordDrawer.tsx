@@ -1,13 +1,14 @@
 import { useEffect, useState } from "react";
 import { Archive, RotateCcw, Save, Trash2, X } from "lucide-react";
 import { apiFetch, type AssignmentGroup, type BoardNote, type DirectoryMember, type NoteKind, type NotePriority, type ProjectRecord, type RecordActivity } from "../api";
-import { displayStatus, formatStamp, memberName, shortId, toggleChecklistLine } from "../lib/display";
+import { displayStatus, formatStamp, fromDatetimeLocal, isOverdue, memberName, shortId, toDatetimeLocal, toggleChecklistLine } from "../lib/display";
 import { MarkdownView } from "../lib/markdown";
 import { MemberSelect, WatchListPicker } from "./MemberSelect";
 import { GroupPill, KindPill, MemberPill, PriorityPill, ProjectPill, StatusPill } from "./Pills";
 
 export function RecordDrawer({
   note,
+  notes,
   projects,
   groups,
   members,
@@ -17,8 +18,10 @@ export function RecordDrawer({
   onTrash,
   onRestore,
   onFilter,
+  onOpen,
 }: {
   note: BoardNote;
+  notes: BoardNote[];
   projects: ProjectRecord[];
   groups: AssignmentGroup[];
   members: DirectoryMember[];
@@ -28,6 +31,7 @@ export function RecordDrawer({
   onTrash: (note: BoardNote) => Promise<void>;
   onRestore: (note: BoardNote) => Promise<void>;
   onFilter: (patch: Partial<{ project: string; group: string; kind: string; status: string; priority: string; tag: string; callerId: string; assignedToId: string }>) => void;
+  onOpen: (id: string) => void;
 }) {
   const [editing, setEditing] = useState(false);
   const [title, setTitle] = useState(note.title);
@@ -38,6 +42,9 @@ export function RecordDrawer({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [activity, setActivity] = useState<RecordActivity[]>([]);
+  const [subtasks, setSubtasks] = useState<BoardNote[]>([]);
+  const [linkTarget, setLinkTarget] = useState("");
+  const [linkKind, setLinkKind] = useState<"blocked_by" | "related_to">("blocked_by");
 
   useEffect(() => {
     setTitle(note.title);
@@ -57,6 +64,13 @@ export function RecordDrawer({
       })
       .catch(() => {
         if (!cancelled) setActivity([]);
+      });
+    void apiFetch<{ notes: BoardNote[] }>(`/api/board/${note.id}/subtasks`)
+      .then((data) => {
+        if (!cancelled) setSubtasks(data.notes);
+      })
+      .catch(() => {
+        if (!cancelled) setSubtasks([]);
       });
     return () => {
       cancelled = true;
@@ -107,6 +121,9 @@ export function RecordDrawer({
               <KindPill kind={note.kind} onClick={() => onFilter({ kind: note.kind })} />
               <StatusPill status={status} onClick={() => onFilter({ status })} />
               <PriorityPill priority={note.priority || "normal"} onClick={() => onFilter({ priority: note.priority || "normal" })} />
+              {isOverdue(note) && <span className="pill overdue-pill">Overdue</span>}
+              {note.openBlockerCount > 0 && <span className="pill danger">Blocked</span>}
+              {note.parentId && <span className="pill">Subtask</span>}
               <ProjectPill name={note.project} onClick={() => onFilter({ project: note.project })} />
               <MemberPill name={memberName(note.caller, note.source)} kind={note.caller?.kind} onClick={() => note.callerId && onFilter({ callerId: note.callerId })} />
               <MemberPill name={memberName(note.assignedTo, note.claimedBy) || "Unassigned"} kind={note.assignedTo?.kind} onClick={() => note.assignedToId && onFilter({ assignedToId: note.assignedToId })} />
@@ -195,6 +212,113 @@ export function RecordDrawer({
               <label>Watch List</label>
               <WatchListPicker members={members} value={note.watchList} onChange={(ids) => void patch({ watchList: ids })} />
             </div>
+            <div className="meta-block">
+              <label htmlFor="drawer-due">Due Date</label>
+              <input
+                id="drawer-due"
+                type="datetime-local"
+                value={toDatetimeLocal(note.dueAt)}
+                onChange={(e) => void patch({ dueAt: fromDatetimeLocal(e.target.value) })}
+              />
+            </div>
+            <div className="meta-block">
+              <label htmlFor="drawer-sla">SLA</label>
+              <input
+                id="drawer-sla"
+                type="datetime-local"
+                value={toDatetimeLocal(note.slaAt)}
+                onChange={(e) => void patch({ slaAt: fromDatetimeLocal(e.target.value) })}
+              />
+            </div>
+          </div>
+
+          <div className="dep-panel">
+            <strong>Parent / Subtasks / Dependencies</strong>
+            <div className="field" style={{ marginTop: 8 }}>
+              <label htmlFor="drawer-parent">Parent</label>
+              <select
+                id="drawer-parent"
+                value={note.parentId}
+                onChange={(e) => void patch({ parentId: e.target.value })}
+              >
+                <option value="">No parent</option>
+                {notes.filter((item) => item.id !== note.id && !item.trashedAt).map((item) => (
+                  <option key={item.id} value={item.id}>{item.title}</option>
+                ))}
+              </select>
+            </div>
+            {note.parentId && (
+              <button type="button" className="linkish" onClick={() => onOpen(note.parentId)}>
+                Open parent: {notes.find((item) => item.id === note.parentId)?.title || note.parentId}
+              </button>
+            )}
+            <div className="dep-list">
+              <div className="muted">Subtasks</div>
+              {subtasks.length === 0 ? <div className="muted">No subtasks.</div> : subtasks.map((item) => (
+                <div key={item.id} className="dep-row">
+                  <button type="button" className="linkish" onClick={() => onOpen(item.id)}>{item.title}</button>
+                  <span className="muted">{item.status || "open"}</span>
+                </div>
+              ))}
+            </div>
+            <div className="dep-list">
+              <div className="muted">Blocked by</div>
+              {(note.blockedBy ?? []).length === 0 ? <div className="muted">No blockers.</div> : note.blockedBy.map((item) => (
+                <div key={item.id} className="dep-row">
+                  <button type="button" className="linkish" onClick={() => onOpen(item.id)}>{item.title}</button>
+                  <button
+                    type="button"
+                    className="secondary sm"
+                    onClick={() => void apiFetch(`/api/board/${note.id}/unlink`, { method: "POST", body: JSON.stringify({ toId: item.id, kind: "blocked_by", actor_id: actorId || undefined }) }).then(() => patch({}))}
+                  >
+                    Remove
+                  </button>
+                </div>
+              ))}
+            </div>
+            <div className="dep-list">
+              <div className="muted">Related</div>
+              {(note.relatedTo ?? []).length === 0 ? <div className="muted">No related records.</div> : note.relatedTo.map((item) => (
+                <div key={item.id} className="dep-row">
+                  <button type="button" className="linkish" onClick={() => onOpen(item.id)}>{item.title}</button>
+                  <button
+                    type="button"
+                    className="secondary sm"
+                    onClick={() => void apiFetch(`/api/board/${note.id}/unlink`, { method: "POST", body: JSON.stringify({ toId: item.id, kind: "related_to", actor_id: actorId || undefined }) }).then(() => patch({}))}
+                  >
+                    Remove
+                  </button>
+                </div>
+              ))}
+            </div>
+            <div className="row">
+              <select value={linkKind} onChange={(e) => setLinkKind(e.target.value as "blocked_by" | "related_to")} aria-label="Link kind">
+                <option value="blocked_by">Blocked by</option>
+                <option value="related_to">Related to</option>
+              </select>
+              <select value={linkTarget} onChange={(e) => setLinkTarget(e.target.value)} aria-label="Link target record">
+                <option value="">Select record…</option>
+                {notes.filter((item) => item.id !== note.id && !item.trashedAt).map((item) => (
+                  <option key={item.id} value={item.id}>{item.title}</option>
+                ))}
+              </select>
+              <button
+                type="button"
+                className="secondary sm"
+                disabled={!linkTarget}
+                onClick={() => {
+                  void apiFetch(`/api/board/${note.id}/links`, {
+                    method: "POST",
+                    body: JSON.stringify({ toId: linkTarget, kind: linkKind, actor_id: actorId || undefined }),
+                  }).then(() => {
+                    setLinkTarget("");
+                    return patch({});
+                  }).catch((err) => setError(err instanceof Error ? err.message : "Failed to link"));
+                }}
+              >
+                Add link
+              </button>
+            </div>
           </div>
 
           <div className="row space-between" style={{ marginBottom: 8 }}>
@@ -282,6 +406,8 @@ export function RecordDrawer({
             <div className="muted">Folder: {note.folder || "—"}</div>
             <div className="muted">Created: {formatStamp(note.createdAt)}</div>
             <div className="muted">Updated: {formatStamp(note.updatedAt)}</div>
+            <div className="muted">Due: {note.dueAt ? formatStamp(note.dueAt) : "—"}</div>
+            <div className="muted">SLA: {note.slaAt ? formatStamp(note.slaAt) : "—"}</div>
             {note.trashedAt && <div className="muted">Trashed: {formatStamp(note.trashedAt)}</div>}
           </div>
         </div>

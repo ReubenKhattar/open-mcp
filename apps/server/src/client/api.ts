@@ -27,6 +27,7 @@ export const ROUTING_EVENTS = [
   "status_changed",
   "work_note",
   "comment",
+  "escalated",
 ] as const;
 
 export type RoutingEvent = (typeof ROUTING_EVENTS)[number];
@@ -72,6 +73,23 @@ export interface BoardNote {
   trashedAt: string;
   createdAt: string;
   updatedAt: string;
+  parentId: string;
+  dueAt: string;
+  slaAt: string;
+  dueEscalatedAt: string;
+  slaEscalatedAt: string;
+  blockedBy: LinkedRecordRef[];
+  blocking: LinkedRecordRef[];
+  relatedTo: LinkedRecordRef[];
+  subtaskCount: number;
+  openBlockerCount: number;
+}
+
+export interface LinkedRecordRef {
+  id: string;
+  title: string;
+  status: NoteStatus;
+  kind: NoteKind;
 }
 
 export interface ProjectRecord {
