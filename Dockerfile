@@ -16,6 +16,7 @@ FROM node:22-alpine AS runner
 WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=3000
+ENV HOST=0.0.0.0
 
 COPY --from=base /app/package.json /app/pnpm-workspace.yaml ./
 COPY --from=base /app/node_modules ./node_modules

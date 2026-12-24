@@ -141,6 +141,7 @@ async function main() {
       };
 
       content = setVar(content, "PORT", port);
+      content = setVar(content, "HOST", "127.0.0.1");
       content = setVar(content, "OPEN_MCP_BASE_URL", baseUrl);
       content = setVar(content, "PGLITE_DATA_DIR", dataDir);
       content = setVar(content, "OPEN_MCP_HOOK_KEY", hookKey);
@@ -228,6 +229,7 @@ async function main() {
         console.log(`Assignment group: ${createdGroup.name} (${createdGroup.status})`);
       }
       console.log(`MCP endpoint    : ${mcpUrl}`);
+      console.log("Bind default    : HOST=127.0.0.1 (set HOST=0.0.0.0 and ADMIN_PASSWORD for LAN/Docker)");
       console.log(`API key label   : ${key.label}`);
       console.log(`API key (once)  : ${token}`);
       console.log("\nCopy-paste MCP client config:");

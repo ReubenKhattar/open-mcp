@@ -40,6 +40,8 @@ pnpm install
 pnpm run setup -- --non-interactive --label <your-agent-name> --group <starter-group> --port 3000
 pnpm start
 ```
+The Node server binds `127.0.0.1` by default and prints the actual bound host and port. Set `HOST=0.0.0.0` only when LAN or container access is required, and set `ADMIN_PASSWORD` whenever `HOST` is not loopback.
+
 Useful `pnpm run setup` flags: `--label <name>`, `--group <name>`, `--port <port>`, `--base-url <url>`, `--data-dir <path>`, `--env-file <path>`, `--non-interactive`.
 
 What `pnpm run setup` does automatically:
@@ -68,9 +70,11 @@ cd open-mcp
 cp .env.example .env
 # Generate a 64-hex-char hook encryption key and append it to .env:
 node -e "console.log('OPEN_MCP_HOOK_KEY=' + require('crypto').randomBytes(32).toString('hex'))" >> .env
+# Required: Docker binds 0.0.0.0 inside the container.
+node -e "console.log('ADMIN_PASSWORD=' + require('crypto').randomBytes(18).toString('base64url'))" >> .env
 docker compose up -d --build
 ```
-(On Windows PowerShell, use `Copy-Item .env.example .env` and `Add-Content .env ("OPEN_MCP_HOOK_KEY=" + (node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"))`.)
+(On Windows PowerShell, use `Copy-Item .env.example .env` and `Add-Content` for the generated `OPEN_MCP_HOOK_KEY` and `ADMIN_PASSWORD` values.)
 
 Then mint an API key via HTTP (or in the Web UI's **Setup** tab at `http://localhost:3000`):
 ```bash
@@ -85,7 +89,8 @@ curl -s -X POST http://localhost:3000/api/keys \
 If other machines or cloud agents need to reach this server:
 1. Determine the reachable URL (e.g. `http://192.168.1.50:3000`, `https://open-mcp.tailnet.ts.net`, or your reverse proxy URL).
 2. Set `OPEN_MCP_BASE_URL=<reachable-url>` in `.env` (or pass `--base-url <reachable-url>` to `pnpm run setup`) and restart the server. This ensures OAuth 2.1 metadata and the Web UI's copy-paste MCP snippets use the real reachable URL.
-3. If exposing beyond localhost, set `ADMIN_PASSWORD=<strong-secret>` in `.env` to protect the Web UI and `/api/*` management endpoints (MCP `/mcp` remains authenticated by `omcp_` keys or OAuth 2.1).
+3. Set `HOST=0.0.0.0` in `.env` so the process listens beyond loopback, then restart.
+4. Set `ADMIN_PASSWORD=<strong-secret>` in `.env`. Non-loopback binds refuse to start without `ADMIN_PASSWORD` or `ADMIN_TOKEN`. This protects the Web UI and `/api/*` management endpoints. MCP `/mcp` always requires an `omcp_` key or OAuth 2.1 access token.
 
 ---
 
@@ -96,9 +101,10 @@ If other machines or cloud agents need to reach this server:
 # 1. Health check
 curl -sf http://localhost:3000/api/health
 
-# 2. MCP initialize
+# 2. MCP initialize (Authorization required)
 curl -sf -X POST http://localhost:3000/mcp \
   -H "content-type: application/json" \
+  -H "authorization: Bearer <YOUR_OMCP_KEY>" \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}'
 
 # 3. Authenticated tools/list (should return 31 tools)
@@ -113,9 +119,9 @@ curl -sf -X POST http://localhost:3000/mcp \
 # 1. Health check
 Invoke-RestMethod -Uri "http://localhost:3000/api/health"
 
-# 2. MCP initialize
+# 2. MCP initialize (Authorization required)
 Invoke-RestMethod -Method Post -Uri "http://localhost:3000/mcp" `
-  -ContentType "application/json" `
+  -Headers @{ "Content-Type" = "application/json"; "Authorization" = "Bearer <YOUR_OMCP_KEY>" } `
   -Body '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}'
 
 # 3. Authenticated tools/list (should return 31 tools)
