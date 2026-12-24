@@ -129,10 +129,16 @@ export function SetupTab({
 
   return (
     <div>
+      <div className="page-head">
+        <div>
+          <h2>Setup</h2>
+          <p>Create a queue, mint a key, and connect an MCP client.</p>
+        </div>
+      </div>
       {error && <div className="error-banner">{error}</div>}
       {notice && <div className="success-banner">{notice}</div>}
 
-      <div className="card hero-card">
+      <div className="card">
         <div className="row space-between">
           <div>
             <h2>Welcome to {config.serverName} · {config.appName}</h2>
@@ -273,7 +279,7 @@ export function SetupTab({
                 className={`sub-tab ${clientKind === "generic" ? "active" : ""}`}
                 onClick={() => setClientKind("generic")}
               >
-                Grok Bot / HTTP MCP
+                HTTP MCP
               </button>
               <button
                 type="button"

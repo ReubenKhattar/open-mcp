@@ -356,6 +356,16 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
         tags: Array.isArray(body.tags) ? body.tags.map(String) : undefined,
         kind: body.kind === "handoff" || body.kind === "task" ? body.kind : "note",
         audience: body.audience ? String(body.audience) : body.for ? String(body.for) : undefined,
+        priority: body.priority ? String(body.priority) : undefined,
+        status:
+          body.status === "claimed" || body.status === "in_progress"
+            ? "claimed"
+            : body.status === "done"
+              ? "done"
+              : body.status === "open"
+                ? "open"
+                : undefined,
+        claimedBy: body.claimedBy ? String(body.claimedBy) : undefined,
       });
       return c.json({ note }, 201);
     } catch (err) {
@@ -375,10 +385,21 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
         ...(body.tags !== undefined ? { tags: Array.isArray(body.tags) ? body.tags.map(String) : [] } : {}),
         ...(body.audience !== undefined ? { audience: String(body.audience) } : {}),
         ...(body.kind === "note" || body.kind === "handoff" || body.kind === "task" ? { kind: body.kind } : {}),
-        ...(body.status === "" || body.status === "open" || body.status === "claimed" || body.status === "done"
-          ? { status: body.status }
-          : {}),
-        ...(body.claimedBy !== undefined ? { claimedBy: String(body.claimedBy) } : {}),
+        ...(body.priority !== undefined ? { priority: String(body.priority) } : {}),
+        ...(body.status === "reopen"
+          ? { status: "open" as const, claimedBy: "" }
+          : body.status === "in_progress" || body.status === "claimed"
+            ? { status: "claimed" as const }
+            : body.status === "" || body.status === "open" || body.status === "done"
+              ? { status: body.status }
+              : {}),
+        ...(body.status === "reopen"
+          ? {}
+          : body.claimedBy !== undefined
+            ? { claimedBy: String(body.claimedBy) }
+            : body.status === "in_progress" || body.status === "claimed"
+              ? { claimedBy: String(body.claimedBy ?? "web-ui") }
+              : {}),
         ...(body.pinned !== undefined ? { pinned: Boolean(body.pinned) } : {}),
       });
       return c.json({ note });
@@ -417,6 +438,21 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
       return c.json(result);
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : "Import failed" }, 400);
+    }
+  });
+
+  app.get("/api/board/:id", async (c) => {
+    const note = await notesStore.getNoteById(c.req.param("id"));
+    if (!note) return c.json({ error: "Note not found" }, 404);
+    return c.json({ note });
+  });
+
+  app.post("/api/board/:id/reopen", async (c) => {
+    try {
+      const note = await notesStore.updateNote(c.req.param("id"), { status: "open", claimedBy: "" });
+      return c.json({ note });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Not found" }, 404);
     }
   });
 

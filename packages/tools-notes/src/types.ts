@@ -1,5 +1,6 @@
 export type NoteKind = "note" | "handoff" | "task";
 export type NoteStatus = "" | "open" | "claimed" | "done";
+export type NotePriority = "low" | "normal" | "high" | "critical";
 
 export interface BoardNote {
   id: string;
@@ -12,6 +13,7 @@ export interface BoardNote {
   kind: NoteKind;
   audience: string;
   status: NoteStatus;
+  priority: NotePriority;
   claimedBy: string;
   pinned: boolean;
   dailyOn: string;
@@ -70,6 +72,7 @@ export interface ExportedBoardNote {
   kind: string;
   for: string;
   status: string;
+  priority?: string;
   claimedBy: string;
   pinned?: boolean;
   dailyOn?: string;

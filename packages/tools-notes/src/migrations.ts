@@ -62,4 +62,11 @@ export const NOTES_MIGRATIONS: DbMigration[] = [
       );
     `,
   },
+  {
+    id: "notes_0002_priority",
+    sql: `
+      alter table board_notes add column if not exists priority text not null default 'normal';
+      create index if not exists board_notes_priority_idx on board_notes (priority);
+    `,
+  },
 ];

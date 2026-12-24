@@ -9,6 +9,7 @@ import type {
   NoteHookRecord,
   NoteKind,
   NoteNotice,
+  NotePriority,
   NoteStatus,
   ProjectRecord,
 } from "./types.js";
@@ -31,6 +32,7 @@ type NoteRow = {
   kind: string;
   audience: string;
   status: string;
+  priority: string;
   claimed_by: string;
   pinned: boolean;
   daily_on: string | Date | null;
@@ -81,6 +83,16 @@ function dateOnly(value: string | Date | null | undefined): string {
   return /^\d{4}-\d{2}-\d{2}/.test(s) ? s.slice(0, 10) : "";
 }
 
+export function normalizePriority(value: unknown): NotePriority {
+  const raw = String(value ?? "").trim().toLowerCase();
+  if (raw === "low" || raw === "high" || raw === "critical") return raw;
+  if (raw === "medium" || raw === "moderate" || raw === "3") return "normal";
+  if (raw === "1" || raw === "urgent") return "critical";
+  if (raw === "2") return "high";
+  if (raw === "4" || raw === "5") return "low";
+  return "normal";
+}
+
 function toNote(row: NoteRow): BoardNote {
   const kind: NoteKind =
     row.kind === "handoff" || row.kind === "task" ? row.kind : "note";
@@ -97,6 +109,7 @@ function toNote(row: NoteRow): BoardNote {
     kind,
     audience: row.audience ?? "",
     status,
+    priority: normalizePriority(row.priority),
     claimedBy: row.claimed_by ?? "",
     pinned: Boolean(row.pinned),
     dailyOn: dateOnly(row.daily_on),
@@ -501,6 +514,7 @@ export class NotesStore {
     kind?: NoteKind;
     audience?: string;
     status?: NoteStatus;
+    priority?: NotePriority | string;
     claimedBy?: string;
     pinned?: boolean;
     dailyOn?: string | null;
@@ -525,12 +539,13 @@ export class NotesStore {
     const kind: NoteKind = isHandoff ? "handoff" : input.kind === "task" ? "task" : "note";
     const status: NoteStatus =
       input.status ?? (kind === "note" ? "" : "open");
+    const priority = normalizePriority(input.priority);
 
     const id = input.id?.trim() || randomUUID();
     const res = await this.db.query<NoteRow>(
       `insert into board_notes
-         (id, title, body, project, folder, source, tags, kind, audience, status, claimed_by, pinned, daily_on)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+         (id, title, body, project, folder, source, tags, kind, audience, status, priority, claimed_by, pinned, daily_on)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
        returning *`,
       [
         id,
@@ -543,6 +558,7 @@ export class NotesStore {
         kind,
         audience,
         status,
+        priority,
         (input.claimedBy ?? "").trim().slice(0, 80),
         Boolean(input.pinned),
         input.dailyOn || null,
@@ -571,6 +587,7 @@ export class NotesStore {
       audience?: string;
       kind?: NoteKind;
       status?: NoteStatus;
+      priority?: NotePriority | string;
       claimedBy?: string;
       pinned?: boolean;
     },
@@ -587,16 +604,17 @@ export class NotesStore {
     const audience = patch.audience !== undefined ? await this.resolveGroupName(patch.audience) : existing.audience;
     const kind = patch.kind ?? existing.kind;
     const status = patch.status !== undefined ? patch.status : existing.status;
+    const priority = patch.priority !== undefined ? normalizePriority(patch.priority) : existing.priority;
     const claimedBy = patch.claimedBy !== undefined ? patch.claimedBy.trim().slice(0, 80) : existing.claimedBy;
     const pinned = patch.pinned !== undefined ? Boolean(patch.pinned) : existing.pinned;
 
     const res = await this.db.query<NoteRow>(
       `update board_notes
        set title = $2, body = $3, project = $4, folder = $5, tags = $6,
-           audience = $7, kind = $8, status = $9, claimed_by = $10, pinned = $11, updated_at = now()
+           audience = $7, kind = $8, status = $9, priority = $10, claimed_by = $11, pinned = $12, updated_at = now()
        where id = $1
        returning *`,
-      [id, title, body, project, folder, tags.join(","), audience, kind, status, claimedBy, pinned],
+      [id, title, body, project, folder, tags.join(","), audience, kind, status, priority, claimedBy, pinned],
     );
     const note = toNote(res.rows[0]);
     this.fireNotice({
@@ -675,6 +693,7 @@ export class NotesStore {
         kind: n.kind,
         for: n.audience,
         status: n.status,
+        priority: n.priority,
         claimedBy: n.claimedBy,
         pinned: n.pinned,
         dailyOn: n.dailyOn || undefined,
@@ -710,6 +729,7 @@ export class NotesStore {
       const statusRaw = String(raw.status ?? "").trim();
       const status: NoteStatus =
         statusRaw === "open" || statusRaw === "claimed" || statusRaw === "done" ? statusRaw : "";
+      const priority = normalizePriority(raw.priority);
       const claimedBy = String(raw.claimedBy ?? raw.claimed_by ?? "").trim().slice(0, 80);
       const pinned = Boolean(raw.pinned);
       const dailyOnRaw = String(raw.dailyOn ?? raw.daily_on ?? "").trim();
@@ -730,18 +750,18 @@ export class NotesStore {
         await this.db.query(
           `update board_notes
            set title = $2, body = $3, project = $4, folder = $5, source = $6, tags = $7,
-               kind = $8, audience = $9, status = $10, claimed_by = $11, pinned = $12,
-               daily_on = $13, trashed_at = $14, updated_at = $15
+               kind = $8, audience = $9, status = $10, priority = $11, claimed_by = $12, pinned = $13,
+               daily_on = $14, trashed_at = $15, updated_at = $16
            where id = $1`,
-          [id, title, body, project, folder, source, tags.join(","), kind, audience, status, claimedBy, pinned, dailyOn, trashedAt, updatedAt],
+          [id, title, body, project, folder, source, tags.join(","), kind, audience, status, priority, claimedBy, pinned, dailyOn, trashedAt, updatedAt],
         );
         updated++;
       } else {
         await this.db.query(
           `insert into board_notes
-             (id, title, body, project, folder, source, tags, kind, audience, status, claimed_by, pinned, daily_on, trashed_at, created_at, updated_at)
-           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
-          [id, title, body, project, folder, source, tags.join(","), kind, audience, status, claimedBy, pinned, dailyOn, trashedAt, createdAt, updatedAt],
+             (id, title, body, project, folder, source, tags, kind, audience, status, priority, claimed_by, pinned, daily_on, trashed_at, created_at, updated_at)
+           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
+          [id, title, body, project, folder, source, tags.join(","), kind, audience, status, priority, claimedBy, pinned, dailyOn, trashedAt, createdAt, updatedAt],
         );
         imported++;
       }

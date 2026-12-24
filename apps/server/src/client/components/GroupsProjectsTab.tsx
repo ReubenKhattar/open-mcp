@@ -1,37 +1,37 @@
-import { useEffect, useState } from "react";
-import { apiFetch, type AssignmentGroup, type ProjectRecord } from "../api";
+import { useMemo, useState } from "react";
+import { FolderKanban, Plus, Trash2, Users } from "lucide-react";
+import { apiFetch, type AssignmentGroup, type BoardNote, type ProjectRecord } from "../api";
 
-export function GroupsProjectsTab() {
-  const [groups, setGroups] = useState<AssignmentGroup[]>([]);
-  const [projects, setProjects] = useState<ProjectRecord[]>([]);
+export function GroupsProjectsTab({
+  groups,
+  projects,
+  notes,
+  onReload,
+  onOpenBoard,
+}: {
+  groups: AssignmentGroup[];
+  projects: ProjectRecord[];
+  notes: BoardNote[];
+  onReload: () => Promise<void>;
+  onOpenBoard: (slice: { group?: string; project?: string }) => void;
+}) {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-
   const [gName, setGName] = useState("");
   const [gDesc, setGDesc] = useState("");
   const [gUrl, setGUrl] = useState("");
   const [gBearer, setGBearer] = useState("");
-
   const [pName, setPName] = useState("");
   const [pDesc, setPDesc] = useState("");
 
-  async function load() {
-    setError("");
-    try {
-      const [gRes, pRes] = await Promise.all([
-        apiFetch<{ groups: AssignmentGroup[] }>("/api/groups"),
-        apiFetch<{ projects: ProjectRecord[] }>("/api/projects?includeArchived=true"),
-      ]);
-      setGroups(gRes.groups);
-      setProjects(pRes.projects);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load");
-    }
-  }
+  const activeNotes = useMemo(() => notes.filter((n) => !n.trashedAt), [notes]);
 
-  useEffect(() => {
-    void load();
-  }, []);
+  function countForGroup(name: string) {
+    return activeNotes.filter((n) => n.audience.toLowerCase() === name.toLowerCase()).length;
+  }
+  function countForProject(name: string) {
+    return activeNotes.filter((n) => n.project.toLowerCase() === name.toLowerCase()).length;
+  }
 
   async function handleCreateGroup(e: React.FormEvent) {
     e.preventDefault();
@@ -52,7 +52,7 @@ export function GroupsProjectsTab() {
       setGUrl("");
       setGBearer("");
       setNotice("Assignment group created.");
-      await load();
+      await onReload();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to create group");
     }
@@ -62,7 +62,7 @@ export function GroupsProjectsTab() {
     setError("");
     try {
       await apiFetch(`/api/groups/${id}`, { method: "DELETE" });
-      await load();
+      await onReload();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to delete group");
     }
@@ -80,7 +80,7 @@ export function GroupsProjectsTab() {
       setPName("");
       setPDesc("");
       setNotice("Project saved.");
-      await load();
+      await onReload();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to save project");
     }
@@ -90,7 +90,7 @@ export function GroupsProjectsTab() {
     setError("");
     try {
       await apiFetch(`/api/projects/${id}/archive`, { method: "POST" });
-      await load();
+      await onReload();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to archive project");
     }
@@ -98,127 +98,121 @@ export function GroupsProjectsTab() {
 
   return (
     <div>
+      <div className="page-head">
+        <div>
+          <h2>Groups & Projects</h2>
+          <p>Click a group or project to open the Board already filtered to that slice.</p>
+        </div>
+      </div>
       {error && <div className="error-banner">{error}</div>}
       {notice && <div className="success-banner">{notice}</div>}
 
       <div className="grid-2">
         <div className="card">
-          <h2>Assignment Groups</h2>
-          <p className="muted">
-            First-class queues for agents, teams, or people. Optional per-group webhooks only fire when a note is assigned to that group.
-          </p>
-          <form onSubmit={handleCreateGroup} style={{ marginBottom: "1rem" }}>
+          <h2><Users size={16} /> Assignment Groups</h2>
+          <form onSubmit={handleCreateGroup}>
             <div className="field">
               <label>Group Name</label>
-              <input value={gName} onChange={(e) => setGName(e.target.value)} placeholder="e.g. Engineering, QA, Design" required />
+              <input value={gName} onChange={(e) => setGName(e.target.value)} placeholder="e.g. Engineering" required />
             </div>
             <div className="field">
               <label>Description</label>
               <input value={gDesc} onChange={(e) => setGDesc(e.target.value)} placeholder="What this queue handles" />
             </div>
             <div className="field">
-              <label>Per-Group Webhook URL (optional)</label>
+              <label>Webhook URL (optional)</label>
               <input value={gUrl} onChange={(e) => setGUrl(e.target.value)} placeholder="https://example.com/hook" />
             </div>
             <div className="field">
-              <label>Webhook Bearer Secret (optional, encrypted at rest)</label>
-              <input type="password" value={gBearer} onChange={(e) => setGBearer(e.target.value)} placeholder="Bearer token" />
+              <label>Webhook Bearer (optional)</label>
+              <input type="password" value={gBearer} onChange={(e) => setGBearer(e.target.value)} />
             </div>
-            <button type="submit">Add Assignment Group</button>
+            <button type="submit"><Plus size={14} /> Add Group</button>
           </form>
-
-          {groups.length === 0 ? (
-            <p className="muted">No assignment groups yet.</p>
-          ) : (
-            <div className="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Name</th>
-                    <th>Webhook</th>
-                    <th />
-                  </tr>
-                </thead>
-                <tbody>
-                  {groups.map((g) => (
-                    <tr key={g.id}>
-                      <td>
-                        <strong>{g.name}</strong>
-                        <div className="muted">{g.description || g.slug}</div>
-                      </td>
-                      <td className="muted">
-                        {g.webhookUrl ? (
-                          <>
-                            <div style={{ wordBreak: "break-all" }}>{g.webhookUrl}</div>
-                            {g.hasWebhookBearer && <span className="pill ok">Encrypted</span>}
-                          </>
-                        ) : (
-                          "—"
-                        )}
-                      </td>
-                      <td>
-                        <button type="button" className="danger sm" onClick={() => handleDeleteGroup(g.id)}>
-                          Delete
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
         </div>
-
         <div className="card">
-          <h2>Projects</h2>
-          <p className="muted">Organize notes and handoffs by workspace or initiative. Archived projects keep all existing notes intact.</p>
-          <form onSubmit={handleCreateProject} style={{ marginBottom: "1rem" }}>
+          <h2><FolderKanban size={16} /> Projects</h2>
+          <form onSubmit={handleCreateProject}>
             <div className="field">
               <label>Project Name</label>
-              <input value={pName} onChange={(e) => setPName(e.target.value)} placeholder="e.g. Core API, Mobile App" required />
+              <input value={pName} onChange={(e) => setPName(e.target.value)} placeholder="e.g. Core API" required />
             </div>
             <div className="field">
               <label>Description</label>
-              <input value={pDesc} onChange={(e) => setPDesc(e.target.value)} placeholder="Optional project summary" />
+              <input value={pDesc} onChange={(e) => setPDesc(e.target.value)} />
             </div>
-            <button type="submit">Create Project</button>
+            <button type="submit"><Plus size={14} /> Create Project</button>
           </form>
+        </div>
+      </div>
 
-          {projects.length === 0 ? (
-            <p className="muted">No projects registered yet.</p>
-          ) : (
-            <div className="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Project</th>
-                    <th>Status</th>
-                    <th />
-                  </tr>
-                </thead>
-                <tbody>
-                  {projects.map((p) => (
-                    <tr key={p.id}>
-                      <td>
-                        <strong>{p.name}</strong>
-                        <div className="muted">{p.description || p.slug}</div>
-                      </td>
-                      <td>
-                        {p.archivedAt ? <span className="pill warn">Archived</span> : <span className="pill ok">Active</span>}
-                      </td>
-                      <td>
-                        {!p.archivedAt && (
-                          <button type="button" className="secondary sm" onClick={() => handleArchiveProject(p.id)}>
-                            Archive
-                          </button>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
+      <div className="table-panel" style={{ marginBottom: 12 }}>
+        <div className="table-wrap">
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>Group</th>
+                <th>Records</th>
+                <th>Webhook</th>
+                <th />
+              </tr>
+            </thead>
+            <tbody>
+              {groups.length === 0 ? (
+                <tr><td colSpan={4} className="muted">No assignment groups yet.</td></tr>
+              ) : groups.map((g) => (
+                <tr key={g.id} className="clickable-row" onClick={() => onOpenBoard({ group: g.name })}>
+                  <td>
+                    <strong>{g.name}</strong>
+                    <div className="muted">{g.description || g.slug}</div>
+                  </td>
+                  <td><span className="pill accent">{countForGroup(g.name)}</span></td>
+                  <td className="muted">{g.webhookUrl || "—"}</td>
+                  <td>
+                    <button type="button" className="danger sm" onClick={(e) => { e.stopPropagation(); void handleDeleteGroup(g.id); }}>
+                      <Trash2 size={12} /> Delete
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div className="table-panel">
+        <div className="table-wrap">
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>Project</th>
+                <th>Records</th>
+                <th>Status</th>
+                <th />
+              </tr>
+            </thead>
+            <tbody>
+              {projects.length === 0 ? (
+                <tr><td colSpan={4} className="muted">No projects registered yet.</td></tr>
+              ) : projects.map((p) => (
+                <tr key={p.id} className="clickable-row" onClick={() => onOpenBoard({ project: p.name })}>
+                  <td>
+                    <strong>{p.name}</strong>
+                    <div className="muted">{p.description || p.slug}</div>
+                  </td>
+                  <td><span className="pill accent">{countForProject(p.name)}</span></td>
+                  <td>{p.archivedAt ? <span className="pill warn">Archived</span> : <span className="pill ok">Active</span>}</td>
+                  <td>
+                    {!p.archivedAt && (
+                      <button type="button" className="secondary sm" onClick={(e) => { e.stopPropagation(); void handleArchiveProject(p.id); }}>
+                        Archive
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </div>
       </div>
     </div>

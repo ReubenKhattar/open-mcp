@@ -120,6 +120,7 @@ describe("@open-mcp/tools-notes", () => {
     expect(note?.project).toBe("Platform Core");
     expect(note?.audience).toBe("Backend Team");
     expect(note?.source).toBe("Agent Alpha");
+    expect(note?.priority).toBe("normal");
 
     // Pickup -> Claim -> Complete -> Reopen lifecycle
     const picked = await registry.callTool("pickup", { project: "Platform Core" }, ctxBotB);
@@ -172,10 +173,11 @@ describe("@open-mcp/tools-notes", () => {
   it("supports note CRUD, search, daily notes, trash/restore, and export/import", async () => {
     const created = await registry.callTool(
       "create_note",
-      { title: "Architecture Plan", body: "Initial draft\n- [ ] Review schema", project: "Docs", tags: ["rfc"] },
+      { title: "Architecture Plan", body: "Initial draft\n- [ ] Review schema", project: "Docs", tags: ["rfc"], priority: "high" },
       ctxBotA,
     );
     const id = created.target!;
+    expect((await store.getNoteById(id))?.priority).toBe("high");
 
     await registry.callTool("append_to_note", { id, text: "Added section 2." }, ctxBotA);
     await registry.callTool("add_to_named_note", { name: "Architecture Plan", text: "Added section 3." }, ctxBotA);
