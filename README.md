@@ -2,6 +2,16 @@
 
 A modular, self-hostable Model Context Protocol (MCP) server and collaborative notes/handoffs board. Runs locally with zero database setup (embedded PGlite) and scales to PostgreSQL in production.
 
+## Prerequisites
+
+Install these on a fresh Windows, macOS, or Linux machine before `pnpm install`:
+
+- **Git**
+- **Node.js 20 or newer** (`node -v`)
+- **pnpm** (`corepack enable`, or `npm install -g pnpm`)
+
+Docker and Docker Compose are a cross-platform alternative if you prefer containers; see the Docker section below.
+
 ## Quickest Setup (or hand this repo to your AI agent)
 
 Want an AI agent to install, host, and connect `open-mcp` for you automatically? Hand it this repository URL and point it to **[AGENTS.md](./AGENTS.md)** — it contains the full autonomous setup guide, plus **[docs/SKILL.md](./docs/SKILL.md)** so any bot immediately knows how to use the board.
@@ -14,7 +24,7 @@ pnpm run setup
 pnpm start
 ```
 
-`pnpm run setup` creates `.env` with a generated 64-char `OPEN_MCP_HOOK_KEY`, builds the workspace, runs migrations on embedded PGlite, mints your first `omcp_` API key, and prints ready-to-paste MCP config snippets. The Node server binds `127.0.0.1` by default. Open `http://127.0.0.1:3000` for the Web UI (starts on the guided **Setup** tab) or connect directly to `http://127.0.0.1:3000/mcp`. `/mcp` requires a valid `omcp_` Bearer token or OAuth access token.
+`pnpm run setup` creates `.env` with a generated 64-char `OPEN_MCP_HOOK_KEY`, builds the workspace, runs migrations on embedded PGlite, mints your first `omcp_` API key, and prints ready-to-paste MCP config snippets. The Node server binds `127.0.0.1` by default. If you do not pass `--port` or `PORT` and `3000` is already in use, setup selects a free port and writes it to `.env`. An explicit `--port` or `PORT` that is already taken fails immediately with a collision message. Open `http://127.0.0.1:3000` for the Web UI (starts on the guided **Setup** tab) or connect directly to `http://127.0.0.1:3000/mcp`, using the port printed by setup if it changed. `/mcp` requires a valid `omcp_` Bearer token or OAuth access token.
 
 Non-interactive bootstrap (great for scripts & bots):
 

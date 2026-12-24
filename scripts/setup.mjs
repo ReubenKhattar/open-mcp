@@ -5,6 +5,12 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import {
+  DEFAULT_SETUP_HOST,
+  DEFAULT_SETUP_PORT,
+  resolveSetupPort,
+  rewriteBaseUrlPort,
+} from "./port.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, "..");
@@ -51,7 +57,7 @@ Usage:
 Options:
   --label <name>       Label for the initial omcp_ API key (default: default-agent)
   --group <name>       Optional starter assignment group to create (e.g. Engineering)
-  --port <port>        Server port written to .env (default: 3000)
+  --port <port>        Server port written to .env (default: 3000). If omitted and 3000 is busy, setup picks a free port.
   --base-url <url>     Public/LAN base URL written to .env (default: http://localhost:<port>)
   --data-dir <path>    PGlite storage directory (default: .open-mcp-data)
   --env-file <path>    Path to .env file to create if missing (default: ./.env)
@@ -118,17 +124,55 @@ async function main() {
       return ans || fallback;
     };
 
-    const port = opts.port || (await ask("Server port", "3000"));
+    const envPath = opts.envFile ? resolve(ROOT, opts.envFile) : resolve(ROOT, ".env");
+    const envExists = existsSync(envPath);
+    const existingEnv = envExists ? readEnvFile(envPath) : {};
+    const envPortOverride = typeof process.env.PORT === "string" ? process.env.PORT.trim() : "";
+    const askedPort = opts.port
+      ? opts.port
+      : interactive
+        ? await ask("Server port", envPortOverride || existingEnv.PORT || String(DEFAULT_SETUP_PORT))
+        : "";
+    const requestedPort =
+      askedPort || envPortOverride || existingEnv.PORT || String(DEFAULT_SETUP_PORT);
+    const explicitPort =
+      Boolean(opts.port) ||
+      Boolean(envPortOverride) ||
+      envExists ||
+      (interactive && Boolean(askedPort) && askedPort !== String(DEFAULT_SETUP_PORT));
+    const bindHost =
+      (typeof process.env.HOST === "string" && process.env.HOST.trim()) ||
+      existingEnv.HOST ||
+      DEFAULT_SETUP_HOST;
+
+    const resolvedPort = await resolveSetupPort({
+      requestedPort,
+      explicit: explicitPort,
+      host: bindHost,
+    });
+    const port = String(resolvedPort.port);
+    if (resolvedPort.fallback) {
+      console.log(
+        `[open-mcp setup] Default port ${resolvedPort.requestedPort} is already in use on ${resolvedPort.host}; using free port ${resolvedPort.port} instead.`,
+      );
+    } else {
+      console.log(`[open-mcp setup] Using port ${resolvedPort.port} on ${resolvedPort.host}.`);
+    }
+
     const defaultBaseUrl = `http://localhost:${port}`;
-    const baseUrl = (opts.baseUrl || (await ask("Reachable base URL (LAN/Tailscale/localhost)", defaultBaseUrl))).replace(/\/+$/, "");
+    const askedBaseUrl = opts.baseUrl || (await ask("Reachable base URL (LAN/Tailscale/localhost)", defaultBaseUrl));
+    const baseUrl = (
+      resolvedPort.fallback && !opts.baseUrl
+        ? rewriteBaseUrlPort(askedBaseUrl, resolvedPort.requestedPort, resolvedPort.port) || defaultBaseUrl
+        : askedBaseUrl
+    ).replace(/\/+$/, "");
     const label = opts.label || (await ask("Initial API key label (agent/client name)", "default-agent"));
     const group = opts.group || (interactive ? await ask("Starter assignment group (optional, Enter to skip)", "") : "");
     const dataDir = opts.dataDir || ".open-mcp-data";
-    const envPath = opts.envFile ? resolve(ROOT, opts.envFile) : resolve(ROOT, ".env");
 
     // 1. Create .env if missing (never overwrite an existing .env)
     let createdEnv = false;
-    if (!existsSync(envPath)) {
+    if (!envExists) {
       mkdirSync(dirname(envPath), { recursive: true });
       const examplePath = resolve(ROOT, ".env.example");
       let content = existsSync(examplePath) ? readFileSync(examplePath, "utf8").replace(/\r\n/g, "\n") : "";
@@ -154,7 +198,12 @@ async function main() {
     }
 
     const fileEnv = readEnvFile(envPath);
-    const effectiveBaseUrl = (opts.baseUrl || fileEnv.OPEN_MCP_BASE_URL || fileEnv.OPEN_MCP_PUBLIC_URL || baseUrl).replace(/\/+$/, "");
+    const fileBaseUrl = fileEnv.OPEN_MCP_BASE_URL || fileEnv.OPEN_MCP_PUBLIC_URL || "";
+    const effectiveBaseUrl = (
+      opts.baseUrl ||
+      (createdEnv ? baseUrl : fileBaseUrl) ||
+      baseUrl
+    ).replace(/\/+$/, "");
     const effectiveServerName = process.env.OPEN_MCP_SERVER_NAME || fileEnv.OPEN_MCP_SERVER_NAME || "open-mcp";
     const effectiveDbUrl = process.env.DATABASE_URL || fileEnv.DATABASE_URL || "";
     const effectiveDataDir = opts.dataDir || process.env.PGLITE_DATA_DIR || fileEnv.PGLITE_DATA_DIR || ".open-mcp-data";
@@ -228,6 +277,8 @@ async function main() {
       if (createdGroup) {
         console.log(`Assignment group: ${createdGroup.name} (${createdGroup.status})`);
       }
+      console.log(`Server port     : ${fileEnv.PORT || port}`);
+      console.log(`Health check    : ${effectiveBaseUrl}/api/health`);
       console.log(`MCP endpoint    : ${mcpUrl}`);
       console.log("Bind default    : HOST=127.0.0.1 (set HOST=0.0.0.0 and ADMIN_PASSWORD for LAN/Docker)");
       console.log(`API key label   : ${key.label}`);
