@@ -1,3 +1,4 @@
+import { useMemo, useState } from "react";
 import {
   CheckCircle2,
   CircleDot,
@@ -14,6 +15,7 @@ import {
 import type { AssignmentGroup, BoardNote, DirectoryMember, ProjectRecord } from "../api";
 import {
   displayStatus,
+  isOverdue,
   matchesStatusFilter,
   memberName,
   previewLine,
@@ -33,7 +35,9 @@ export interface BoardFilters {
   callerId: string;
   assignedToId: string;
   includeTrashed: boolean;
-  kpi: "" | "active" | "queue" | "progress" | "done";
+  overdueOnly: boolean;
+  sort: "updated" | "due" | "priority";
+  kpi: "" | "active" | "queue" | "progress" | "done" | "overdue";
   slice: "" | "assigned" | "opened" | "unassigned" | "mygroups";
 }
 
@@ -48,9 +52,13 @@ export const EMPTY_FILTERS: BoardFilters = {
   callerId: "",
   assignedToId: "",
   includeTrashed: false,
+  overdueOnly: false,
+  sort: "updated",
   kpi: "",
   slice: "",
 };
+
+const PRIORITY_RANK: Record<string, number> = { critical: 0, high: 1, normal: 2, low: 3 };
 
 export function applyBoardFilters(
   notes: BoardNote[],
@@ -59,7 +67,7 @@ export function applyBoardFilters(
   actingAsId = "",
   myGroupIds: string[] = [],
 ): BoardNote[] {
-  return notes.filter((note) => {
+  const filtered = notes.filter((note) => {
     if (!filters.includeTrashed && note.trashedAt) return false;
     if (queueOnly && note.kind === "note") return false;
     if (queueOnly && filters.kpi !== "done" && filters.status !== "done" && note.status === "done") return false;
@@ -79,12 +87,24 @@ export function applyBoardFilters(
     if (filters.kpi === "queue" && !(note.kind !== "note" && displayStatus(note) === "open")) return false;
     if (filters.kpi === "progress" && displayStatus(note) !== "in_progress") return false;
     if (filters.kpi === "done" && displayStatus(note) !== "done") return false;
+    if ((filters.kpi === "overdue" || filters.overdueOnly) && !isOverdue(note)) return false;
     if (filters.search.trim()) {
       const q = filters.search.trim().toLowerCase();
       const hay = `${note.id} ${note.title} ${note.body} ${note.project} ${note.audience} ${note.claimedBy} ${note.caller?.name ?? ""} ${note.assignedTo?.name ?? ""} ${note.tags.join(" ")}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
+  });
+  return filtered.sort((a, b) => {
+    if (filters.sort === "due") {
+      const aDue = a.dueAt ? Date.parse(a.dueAt) : Number.POSITIVE_INFINITY;
+      const bDue = b.dueAt ? Date.parse(b.dueAt) : Number.POSITIVE_INFINITY;
+      return aDue - bDue;
+    }
+    if (filters.sort === "priority") {
+      return (PRIORITY_RANK[a.priority] ?? 2) - (PRIORITY_RANK[b.priority] ?? 2);
+    }
+    return Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
   });
 }
 
@@ -98,6 +118,7 @@ export function BoardWorkspace({
   filters,
   viewMode,
   selectedId,
+  selectedIds,
   queueOnly,
   actingAsId,
   myGroupIds,
@@ -105,6 +126,8 @@ export function BoardWorkspace({
   onFilters,
   onViewMode,
   onOpen,
+  onSelectedIds,
+  onBulk,
 }: {
   title: string;
   subtitle: string;
@@ -115,6 +138,7 @@ export function BoardWorkspace({
   filters: BoardFilters;
   viewMode: "table" | "kanban";
   selectedId: string | null;
+  selectedIds: string[];
   queueOnly?: boolean;
   actingAsId: string;
   myGroupIds?: string[];
@@ -122,15 +146,22 @@ export function BoardWorkspace({
   onFilters: (next: BoardFilters) => void;
   onViewMode: (mode: "table" | "kanban") => void;
   onOpen: (id: string) => void;
+  onSelectedIds: (ids: string[]) => void;
+  onBulk: (action: { assignedToId?: string; status?: string; archive?: boolean }) => Promise<void>;
 }) {
+  const [bulkAssign, setBulkAssign] = useState("");
+  const [bulkStatus, setBulkStatus] = useState("");
   const activeNotes = notes.filter((n) => !n.trashedAt);
   const kpis = {
     active: activeNotes.length,
     queue: activeNotes.filter((n) => n.kind !== "note" && displayStatus(n) === "open").length,
     progress: activeNotes.filter((n) => displayStatus(n) === "in_progress").length,
     done: activeNotes.filter((n) => displayStatus(n) === "done").length,
+    overdue: activeNotes.filter((n) => isOverdue(n)).length,
   };
   const filtered = applyBoardFilters(notes, filters, queueOnly, actingAsId, myGroupIds ?? []);
+  const visibleIds = useMemo(() => filtered.map((note) => note.id), [filtered]);
+  const allVisibleSelected = visibleIds.length > 0 && visibleIds.every((id) => selectedIds.includes(id));
   const chips = [
     filters.project && { key: "project", label: `Project: ${filters.project}` },
     filters.group && { key: "group", label: `Group: ${filters.group}` },
@@ -141,6 +172,7 @@ export function BoardWorkspace({
     filters.callerId && { key: "callerId", label: `Caller: ${members.find((m) => m.id === filters.callerId)?.name ?? filters.callerId}` },
     filters.assignedToId && { key: "assignedToId", label: `Assigned: ${members.find((m) => m.id === filters.assignedToId)?.name ?? filters.assignedToId}` },
     filters.kpi && { key: "kpi", label: `KPI: ${filters.kpi}` },
+    filters.overdueOnly && { key: "overdueOnly", label: "Overdue" },
     filters.search && { key: "search", label: `Search: ${filters.search}` },
   ].filter(Boolean) as { key: keyof BoardFilters; label: string }[];
 
@@ -149,7 +181,11 @@ export function BoardWorkspace({
   }
 
   function clearAll() {
-    onFilters({ ...EMPTY_FILTERS, includeTrashed: filters.includeTrashed, slice: filters.slice });
+    onFilters({ ...EMPTY_FILTERS, includeTrashed: filters.includeTrashed, slice: filters.slice, sort: filters.sort });
+  }
+
+  function toggleOne(id: string, checked: boolean) {
+    onSelectedIds(checked ? [...new Set([...selectedIds, id])] : selectedIds.filter((item) => item !== id));
   }
 
   const columns: { id: "open" | "in_progress" | "blocked" | "done"; label: string }[] = [
@@ -193,6 +229,10 @@ export function BoardWorkspace({
           <span className="kpi-icon ok"><CheckCircle2 size={16} /></span>
           <span><div className="kpi-label">Completed</div><div className="kpi-value">{kpis.done}</div></span>
         </button>
+        <button type="button" className={`kpi-tile ${filters.kpi === "overdue" ? "active" : ""}`} onClick={() => setFilter("kpi", filters.kpi === "overdue" ? "" : "overdue")}>
+          <span className="kpi-icon"><Clock3 size={16} /></span>
+          <span><div className="kpi-label">Overdue</div><div className="kpi-value">{kpis.overdue}</div></span>
+        </button>
       </div>
 
       <div className="toolbar">
@@ -233,6 +273,15 @@ export function BoardWorkspace({
           <option value="">All groups</option>
           {groups.map((g) => <option key={g.id} value={g.name}>{g.name}</option>)}
         </select>
+        <select value={filters.sort} onChange={(e) => setFilter("sort", e.target.value as BoardFilters["sort"])} aria-label="Sort records">
+          <option value="updated">Sort: Updated</option>
+          <option value="due">Sort: Due Date</option>
+          <option value="priority">Sort: Priority</option>
+        </select>
+        <label className="row muted" style={{ gap: 6 }}>
+          <input type="checkbox" checked={filters.overdueOnly} onChange={(e) => setFilter("overdueOnly", e.target.checked)} style={{ minHeight: "auto" }} />
+          Overdue
+        </label>
         <label className="row muted" style={{ gap: 6 }}>
           <input type="checkbox" checked={filters.includeTrashed} onChange={(e) => setFilter("includeTrashed", e.target.checked)} style={{ minHeight: "auto" }} />
           Archived
@@ -242,11 +291,36 @@ export function BoardWorkspace({
       {chips.length > 0 && (
         <div className="filter-chips">
           {chips.map((chip) => (
-            <button key={chip.key} type="button" className="chip" onClick={() => setFilter(chip.key, "" as never)}>
+            <button key={chip.key} type="button" className="chip" onClick={() => setFilter(chip.key, (chip.key === "overdueOnly" ? false : "") as never)}>
               {chip.label} ×
             </button>
           ))}
           <button type="button" className="chip" onClick={clearAll}>Clear all</button>
+        </div>
+      )}
+
+      {selectedIds.length > 0 && (
+        <div className="bulk-bar" role="region" aria-label="Bulk actions">
+          <strong>{selectedIds.length} selected</strong>
+          <select value={bulkAssign} onChange={(e) => setBulkAssign(e.target.value)} aria-label="Bulk assign to">
+            <option value="">Assign To…</option>
+            {members.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
+          </select>
+          <button type="button" className="secondary sm" disabled={!bulkAssign} onClick={() => void onBulk({ assignedToId: bulkAssign })}>
+            Assign
+          </button>
+          <select value={bulkStatus} onChange={(e) => setBulkStatus(e.target.value)} aria-label="Bulk set status">
+            <option value="">Set Status…</option>
+            <option value="open">Open</option>
+            <option value="claimed">Claimed</option>
+            <option value="done">Done</option>
+            <option value="blocked">Blocked</option>
+          </select>
+          <button type="button" className="secondary sm" disabled={!bulkStatus} onClick={() => void onBulk({ status: bulkStatus })}>
+            Apply Status
+          </button>
+          <button type="button" className="danger sm" onClick={() => void onBulk({ archive: true })}>Archive</button>
+          <button type="button" className="secondary sm" onClick={() => onSelectedIds([])}>Clear selection</button>
         </div>
       )}
 
@@ -269,21 +343,18 @@ export function BoardWorkspace({
                       <div className="record-title" style={{ marginTop: 6 }}>{note.title}</div>
                       <div className="record-preview">{previewLine(note.body)}</div>
                       <div className="row" style={{ marginTop: 8 }}>
+                        {isOverdue(note) && <span className="pill overdue-pill">Overdue</span>}
+                        {note.openBlockerCount > 0 && <span className="pill danger">Blocked by {note.openBlockerCount}</span>}
+                        {note.parentId && <span className="pill">Subtask</span>}
+                        {note.subtaskCount > 0 && <span className="pill">{note.subtaskCount} subtask{note.subtaskCount === 1 ? "" : "s"}</span>}
+                      </div>
+                      <div className="row" style={{ marginTop: 8 }}>
                         <ProjectPill name={note.project} onClick={() => setFilter("project", note.project)} />
                         <MemberPill
                           name={memberName(note.assignedTo, note.claimedBy)}
                           kind={note.assignedTo?.kind}
                           onClick={() => note.assignedToId && setFilter("assignedToId", note.assignedToId)}
                         />
-                      </div>
-                      <div className="row" style={{ marginTop: 6 }}>
-                        <span className="muted">Caller</span>
-                        <MemberPill
-                          name={memberName(note.caller, note.source)}
-                          kind={note.caller?.kind}
-                          onClick={() => note.callerId && setFilter("callerId", note.callerId)}
-                        />
-                        <GroupPill name={note.audience} onClick={() => setFilter("group", note.audience)} />
                       </div>
                     </button>
                   ))}
@@ -298,6 +369,14 @@ export function BoardWorkspace({
             <table className="data-table">
               <thead>
                 <tr>
+                  <th className="check-cell">
+                    <input
+                      type="checkbox"
+                      aria-label="Select all visible records"
+                      checked={allVisibleSelected}
+                      onChange={(e) => onSelectedIds(e.target.checked ? visibleIds : [])}
+                    />
+                  </th>
                   <th><span className="th-label"><Hash size={12} /> ID / Kind</span></th>
                   <th><span className="th-label"><LayoutList size={12} /> Title</span></th>
                   <th><span className="th-label"><CircleDot size={12} /> Status</span></th>
@@ -306,20 +385,34 @@ export function BoardWorkspace({
                   <th><span className="th-label"><UserRound size={12} /> Caller</span></th>
                   <th><span className="th-label"><UserRound size={12} /> Assigned To</span></th>
                   <th><span className="th-label"><Users size={12} /> Group</span></th>
+                  <th><span className="th-label"><Clock3 size={12} /> Due</span></th>
                   <th><span className="th-label"><Clock3 size={12} /> Updated</span></th>
                 </tr>
               </thead>
               <tbody>
                 {filtered.length === 0 ? (
-                  <tr><td colSpan={9} className="muted">No records match the current filters.</td></tr>
+                  <tr><td colSpan={11} className="muted">No records match the current filters.</td></tr>
                 ) : filtered.map((note) => (
                   <tr key={note.id} className={selectedId === note.id ? "selected" : ""} onClick={() => onOpen(note.id)}>
+                    <td className="check-cell" onClick={(e) => e.stopPropagation()}>
+                      <input
+                        type="checkbox"
+                        aria-label={`Select ${note.title}`}
+                        checked={selectedIds.includes(note.id)}
+                        onChange={(e) => toggleOne(note.id, e.target.checked)}
+                      />
+                    </td>
                     <td>
                       <span className="id-cell"><KindIcon kind={note.kind} /> {shortId(note.id)}</span>
                     </td>
                     <td className="title-cell">
                       <div className="record-title">{note.title}</div>
                       <div className="record-preview">{previewLine(note.body)}</div>
+                      <div className="row" style={{ marginTop: 4 }}>
+                        {isOverdue(note) && <span className="pill overdue-pill">Overdue</span>}
+                        {note.openBlockerCount > 0 && <span className="pill danger">Blocked</span>}
+                        {note.parentId && <span className="pill">Subtask</span>}
+                      </div>
                       <div className="mobile-meta">
                         <StatusPill status={displayStatus(note)} onClick={() => setFilter("status", displayStatus(note))} />
                         <PriorityPill priority={note.priority || "normal"} onClick={() => setFilter("priority", note.priority || "normal")} />
@@ -344,6 +437,7 @@ export function BoardWorkspace({
                       />
                     </td>
                     <td><GroupPill name={note.audience} onClick={() => setFilter("group", note.audience)} /></td>
+                    <td className="muted">{note.dueAt ? new Date(note.dueAt).toLocaleString() : "—"}</td>
                     <td className="muted">{relativeTime(note.updatedAt)}</td>
                   </tr>
                 ))}
@@ -352,6 +446,7 @@ export function BoardWorkspace({
           </div>
         </div>
       )}
+      <p className="footer-hint">Shortcuts: <kbd>n</kbd> new record · <kbd>/</kbd> search · <kbd>Esc</kbd> close</p>
     </div>
   );
 }

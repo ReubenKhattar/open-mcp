@@ -1,5 +1,7 @@
+import type { RefObject } from "react";
 import { Menu, Plus, Search } from "lucide-react";
 import type { DirectoryMember } from "../api";
+import type { ThemePreference } from "../lib/theme";
 import type { ViewId } from "./Sidebar";
 
 const LABELS: Record<ViewId, string> = {
@@ -21,6 +23,8 @@ export function HeaderBar({
   view,
   search,
   healthy,
+  live,
+  theme,
   authRequired,
   members,
   actingAsId,
@@ -29,11 +33,15 @@ export function HeaderBar({
   onNewRecord,
   onOpenMobileNav,
   onLogout,
+  onTheme,
+  searchInputRef,
 }: {
   appTitle: string;
   view: ViewId;
   search: string;
   healthy: boolean;
+  live: boolean;
+  theme: ThemePreference;
   authRequired: boolean;
   members: DirectoryMember[];
   actingAsId: string;
@@ -42,6 +50,8 @@ export function HeaderBar({
   onNewRecord: () => void;
   onOpenMobileNav: () => void;
   onLogout: () => void;
+  onTheme: (theme: ThemePreference) => void;
+  searchInputRef?: RefObject<HTMLInputElement | null>;
 }) {
   return (
     <header className="topbar">
@@ -56,11 +66,13 @@ export function HeaderBar({
       <div className="global-search">
         <Search size={14} />
         <input
+          ref={searchInputRef}
           value={search}
           onChange={(e) => onSearch(e.target.value)}
           placeholder="Search records, projects, groups, tags…"
           aria-label="Global search"
         />
+        <span className="search-hint" aria-hidden="true">/</span>
       </div>
       <div className="topbar-actions">
         <label className="acting-as">
@@ -72,9 +84,25 @@ export function HeaderBar({
             ))}
           </select>
         </label>
+        <label className="theme-select">
+          <span>Theme</span>
+          <select
+            value={theme}
+            onChange={(e) => onTheme(e.target.value as ThemePreference)}
+            aria-label="Theme"
+          >
+            <option value="light">Light</option>
+            <option value="dark">Dark</option>
+            <option value="system">System</option>
+          </select>
+        </label>
         <span className={`health-chip ${healthy ? "" : "down"}`}>
           <span className="status-dot" />
           {healthy ? "Healthy" : "Offline"}
+        </span>
+        <span className={`live-chip ${live ? "" : "offline"}`} title={live ? "Live updates connected" : "Live updates reconnecting"}>
+          <span className="status-dot" />
+          Live
         </span>
         <button type="button" onClick={onNewRecord}>
           <Plus size={14} />

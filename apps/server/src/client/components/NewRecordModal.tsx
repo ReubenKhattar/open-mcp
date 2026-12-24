@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { X } from "lucide-react";
 import type { AssignmentGroup, DirectoryMember, NoteKind, NotePriority, ProjectRecord } from "../api";
+import { fromDatetimeLocal } from "../lib/display";
 import { MemberSelect, WatchListPicker } from "./MemberSelect";
 
 export function NewRecordModal({
@@ -9,6 +10,7 @@ export function NewRecordModal({
   groups,
   members,
   actingAsId,
+  notes = [],
   onClose,
   onCreate,
 }: {
@@ -17,6 +19,7 @@ export function NewRecordModal({
   groups: AssignmentGroup[];
   members: DirectoryMember[];
   actingAsId: string;
+  notes?: { id: string; title: string }[];
   onClose: () => void;
   onCreate: (payload: {
     title: string;
@@ -30,6 +33,9 @@ export function NewRecordModal({
     assignedToId: string;
     watchList: string[];
     actor_id?: string;
+    dueAt?: string;
+    slaAt?: string;
+    parentId?: string;
   }) => Promise<void>;
 }) {
   const [title, setTitle] = useState("");
@@ -42,6 +48,9 @@ export function NewRecordModal({
   const [callerId, setCallerId] = useState(actingAsId);
   const [assignedToId, setAssignedToId] = useState("");
   const [watchList, setWatchList] = useState<string[]>([]);
+  const [dueLocal, setDueLocal] = useState("");
+  const [slaLocal, setSlaLocal] = useState("");
+  const [parentId, setParentId] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
 
@@ -62,6 +71,9 @@ export function NewRecordModal({
         assignedToId,
         watchList,
         actor_id: actingAsId || undefined,
+        dueAt: fromDatetimeLocal(dueLocal) || undefined,
+        slaAt: fromDatetimeLocal(slaLocal) || undefined,
+        parentId: parentId || undefined,
       });
       onClose();
     } catch (err) {
@@ -144,6 +156,25 @@ export function NewRecordModal({
                 ))}
               </select>
             </div>
+          </div>
+          <div className="row">
+            <div className="field">
+              <label htmlFor="new-record-due">Due Date</label>
+              <input id="new-record-due" type="datetime-local" value={dueLocal} onChange={(e) => setDueLocal(e.target.value)} />
+            </div>
+            <div className="field">
+              <label htmlFor="new-record-sla">SLA</label>
+              <input id="new-record-sla" type="datetime-local" value={slaLocal} onChange={(e) => setSlaLocal(e.target.value)} />
+            </div>
+          </div>
+          <div className="field">
+            <label htmlFor="new-record-parent">Parent record (optional)</label>
+            <select id="new-record-parent" value={parentId} onChange={(e) => setParentId(e.target.value)}>
+              <option value="">No parent</option>
+              {notes.map((item) => (
+                <option key={item.id} value={item.id}>{item.title}</option>
+              ))}
+            </select>
           </div>
           <div className="field">
             <label>Watch List</label>

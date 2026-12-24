@@ -160,4 +160,30 @@ export const NOTES_MIGRATIONS: DbMigration[] = [
       create index if not exists group_members_member_idx on group_members (member_id);
     `,
   },
+  {
+    id: "notes_0005_dependencies_due_sla",
+    sql: `
+      alter table board_notes add column if not exists parent_id text;
+      alter table board_notes add column if not exists due_at timestamptz;
+      alter table board_notes add column if not exists sla_at timestamptz;
+      alter table board_notes add column if not exists due_escalated_at timestamptz;
+      alter table board_notes add column if not exists sla_escalated_at timestamptz;
+
+      create index if not exists board_notes_parent_idx on board_notes (parent_id);
+      create index if not exists board_notes_due_idx on board_notes (due_at);
+      create index if not exists board_notes_sla_idx on board_notes (sla_at);
+
+      create table if not exists record_links (
+        id text primary key,
+        from_id text not null,
+        to_id text not null,
+        kind text not null,
+        created_at timestamptz not null default now(),
+        unique (from_id, to_id, kind)
+      );
+
+      create index if not exists record_links_from_idx on record_links (from_id, kind);
+      create index if not exists record_links_to_idx on record_links (to_id, kind);
+    `,
+  },
 ];

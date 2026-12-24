@@ -14,6 +14,7 @@ export const ROUTING_EVENTS = [
   "status_changed",
   "work_note",
   "comment",
+  "escalated",
 ] as const;
 
 export type RoutingEvent = (typeof ROUTING_EVENTS)[number];
@@ -23,6 +24,7 @@ export const ASSIGNEE_ROUTING_EVENTS: RoutingEvent[] = [
   "assigned",
   "reassigned",
   "reopened",
+  "escalated",
 ];
 
 export const WATCH_ROUTING_EVENTS: RoutingEvent[] = [
@@ -32,6 +34,7 @@ export const WATCH_ROUTING_EVENTS: RoutingEvent[] = [
   "status_changed",
   "work_note",
   "comment",
+  "escalated",
 ];
 
 export interface DirectoryMember {
@@ -86,6 +89,51 @@ export interface BoardNote {
   trashedAt: string;
   createdAt: string;
   updatedAt: string;
+  parentId: string;
+  dueAt: string;
+  slaAt: string;
+  dueEscalatedAt: string;
+  slaEscalatedAt: string;
+  blockedBy: LinkedRecordRef[];
+  blocking: LinkedRecordRef[];
+  relatedTo: LinkedRecordRef[];
+  subtaskCount: number;
+  openBlockerCount: number;
+}
+
+export type RecordLinkKind = "blocked_by" | "related_to";
+
+export interface RecordLink {
+  id: string;
+  fromId: string;
+  toId: string;
+  kind: RecordLinkKind;
+  createdAt: string;
+}
+
+export interface LinkedRecordRef {
+  id: string;
+  title: string;
+  status: NoteStatus;
+  kind: NoteKind;
+}
+
+export const CHANGE_TOPICS = [
+  "board",
+  "directory",
+  "groups",
+  "projects",
+  "deliveries",
+  "keys",
+  "record_updated",
+] as const;
+
+export type ChangeTopic = (typeof CHANGE_TOPICS)[number];
+
+export interface ChangeEvent {
+  type: ChangeTopic;
+  recordId?: string;
+  at: string;
 }
 
 export interface ProjectRecord {
@@ -123,6 +171,13 @@ export const ACTIVITY_KINDS = [
   "reopened",
   "archived",
   "restored",
+  "linked",
+  "unlinked",
+  "parent_changed",
+  "due_changed",
+  "blocker_resolved",
+  "unblocked",
+  "escalated",
 ] as const;
 
 export type ActivityKind = (typeof ACTIVITY_KINDS)[number];
@@ -212,6 +267,9 @@ export interface ExportedBoardNote {
   trashedAt?: string;
   createdAt: string;
   updatedAt: string;
+  parentId?: string;
+  dueAt?: string;
+  slaAt?: string;
 }
 
 export interface BoardExportPayload {

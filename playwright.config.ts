@@ -6,6 +6,7 @@ export default defineConfig({
   testDir: "./apps/server/e2e",
   timeout: 60000,
   retries: 0,
+  workers: 1,
   use: {
     baseURL: `http://127.0.0.1:${port}`,
     viewport: { width: 1440, height: 900 },
@@ -28,6 +29,7 @@ export default defineConfig({
       OPEN_MCP_OWNER_HANDLE: "roob",
       OPEN_MCP_WEBHOOK_RETRY_MS: "1",
       OPEN_MCP_WEBHOOK_MAX_ATTEMPTS: "3",
+      OPEN_MCP_SLA_SWEEP_MS: "0",
     },
   },
 });

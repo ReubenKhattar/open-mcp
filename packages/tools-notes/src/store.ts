@@ -15,14 +15,18 @@ import {
 } from "./directory.js";
 import { parseActivityKind, parseJsonObject } from "./activity.js";
 import { normalizeTags, slugify, todayKey } from "./match.js";
+import { isOverdue, isSlaBreached, parseIsoTimestamp } from "./schedule.js";
 import type {
   ActivityKind,
   ActorRef,
   AssignmentGroup,
   BoardExportPayload,
   BoardNote,
+  ChangeEvent,
+  ChangeTopic,
   DirectoryMember,
   ExportedBoardNote,
+  LinkedRecordRef,
   MemberKind,
   MemberSummary,
   MutationActorInput,
@@ -33,6 +37,8 @@ import type {
   NoteStatus,
   ProjectRecord,
   RecordActivity,
+  RecordLink,
+  RecordLinkKind,
   RoutingEvent,
   WebhookDelivery,
   WebhookTargetType,
@@ -75,6 +81,19 @@ type NoteRow = {
   trashed_at: string | Date | null;
   created_at: string | Date;
   updated_at: string | Date;
+  parent_id?: string | null;
+  due_at?: string | Date | null;
+  sla_at?: string | Date | null;
+  due_escalated_at?: string | Date | null;
+  sla_escalated_at?: string | Date | null;
+};
+
+type LinkRow = {
+  id: string;
+  from_id: string;
+  to_id: string;
+  kind: string;
+  created_at: string | Date;
 };
 
 type ProjectRow = {
@@ -240,7 +259,32 @@ function toNote(row: NoteRow, members: Map<string, DirectoryMember> = new Map())
     trashedAt: row.trashed_at ? iso(row.trashed_at) : "",
     createdAt: iso(row.created_at),
     updatedAt: iso(row.updated_at),
+    parentId: row.parent_id ?? "",
+    dueAt: row.due_at ? iso(row.due_at) : "",
+    slaAt: row.sla_at ? iso(row.sla_at) : "",
+    dueEscalatedAt: row.due_escalated_at ? iso(row.due_escalated_at) : "",
+    slaEscalatedAt: row.sla_escalated_at ? iso(row.sla_escalated_at) : "",
+    blockedBy: [],
+    blocking: [],
+    relatedTo: [],
+    subtaskCount: 0,
+    openBlockerCount: 0,
   };
+}
+
+function toLink(row: LinkRow): RecordLink {
+  const kind: RecordLinkKind = row.kind === "related_to" ? "related_to" : "blocked_by";
+  return {
+    id: row.id,
+    fromId: row.from_id,
+    toId: row.to_id,
+    kind,
+    createdAt: iso(row.created_at),
+  };
+}
+
+function toLinkedRef(note: Pick<BoardNote, "id" | "title" | "status" | "kind">): LinkedRecordRef {
+  return { id: note.id, title: note.title, status: note.status, kind: note.kind };
 }
 
 function toProject(row: ProjectRow): ProjectRecord {
@@ -333,6 +377,9 @@ function recordSnapshot(note: BoardNote): Record<string, unknown> {
     group_id: note.groupId,
     for: note.audience,
     claimed_by: note.claimedBy,
+    parent_id: note.parentId,
+    due_at: note.dueAt,
+    sla_at: note.slaAt,
   };
 }
 
@@ -342,6 +389,7 @@ export interface NotesStoreOptions {
   globalWebhookUrl?: string;
   environment?: "preview" | "production";
   webhookRetry?: WebhookRetryOptions;
+  onChange?: (event: ChangeEvent) => void;
 }
 
 export interface NoteWriteInput extends MutationActorInput {
@@ -365,6 +413,11 @@ export interface NoteWriteInput extends MutationActorInput {
   watchList?: string[] | string;
   pinned?: boolean;
   dailyOn?: string | null;
+  parentId?: string | null;
+  dueAt?: string | null;
+  slaAt?: string | null;
+  blockedBy?: string[];
+  relatedTo?: string[];
 }
 
 export interface NotePatchInput extends MutationActorInput {
@@ -386,6 +439,11 @@ export interface NotePatchInput extends MutationActorInput {
   watchList?: string[] | string;
   pinned?: boolean;
   comment?: string;
+  parentId?: string | null;
+  dueAt?: string | null;
+  slaAt?: string | null;
+  blockedBy?: string[];
+  relatedTo?: string[];
 }
 
 export class NotesStore {
@@ -394,6 +452,7 @@ export class NotesStore {
   private readonly globalWebhookUrl: string;
   private readonly environment: "preview" | "production";
   private readonly webhookRetry?: WebhookRetryOptions;
+  private readonly onChange?: (event: ChangeEvent) => void;
   private pendingNotify: Promise<void> = Promise.resolve();
 
   constructor(
@@ -409,6 +468,15 @@ export class NotesStore {
         ? "production"
         : "preview");
     this.webhookRetry = options.webhookRetry;
+    this.onChange = options.onChange;
+  }
+
+  emitChange(type: ChangeTopic, recordId?: string): void {
+    this.onChange?.({
+      type,
+      ...(recordId ? { recordId } : {}),
+      at: new Date().toISOString(),
+    });
   }
 
   private deliveryLogger(): DeliveryLogger {
@@ -424,12 +492,60 @@ export class NotesStore {
   }
 
   private async hydrate(row: NoteRow): Promise<BoardNote> {
-    return toNote(row, await this.memberMap());
+    const [note] = await this.attachGraph([toNote(row, await this.memberMap())]);
+    return note;
   }
 
   private async hydrateMany(rows: NoteRow[]): Promise<BoardNote[]> {
     const members = await this.memberMap();
-    return rows.map((row) => toNote(row, members));
+    return this.attachGraph(rows.map((row) => toNote(row, members)));
+  }
+
+  private async attachGraph(notes: BoardNote[]): Promise<BoardNote[]> {
+    if (notes.length === 0) return notes;
+    const [links, children] = await Promise.all([
+      this.db.query<LinkRow>("select * from record_links"),
+      this.db.query<{ parent_id: string; count: string | number }>(
+        "select parent_id, count(*) as count from board_notes where parent_id is not null and parent_id <> '' and trashed_at is null group by parent_id",
+      ),
+    ]);
+    const byId = new Map(notes.map((note) => [note.id, note]));
+    const missingIds = new Set<string>();
+    for (const row of links.rows) {
+      if (!byId.has(row.from_id)) missingIds.add(row.from_id);
+      if (!byId.has(row.to_id)) missingIds.add(row.to_id);
+    }
+    if (missingIds.size > 0) {
+      const extra = await this.db.query<NoteRow>(
+        `select * from board_notes where id in (${[...missingIds].map((_, i) => `$${i + 1}`).join(", ")})`,
+        [...missingIds],
+      );
+      const members = await this.memberMap();
+      for (const row of extra.rows) byId.set(row.id, toNote(row, members));
+    }
+    const childCounts = new Map(children.rows.map((row) => [row.parent_id, Number(row.count)]));
+    for (const note of notes) {
+      note.blockedBy = [];
+      note.blocking = [];
+      note.relatedTo = [];
+      note.subtaskCount = childCounts.get(note.id) ?? 0;
+    }
+    for (const row of links.rows) {
+      const from = byId.get(row.from_id);
+      const to = byId.get(row.to_id);
+      if (!from || !to) continue;
+      if (row.kind === "related_to") {
+        if (notes.includes(from) && !from.relatedTo.some((item) => item.id === to.id)) from.relatedTo.push(toLinkedRef(to));
+        if (notes.includes(to) && !to.relatedTo.some((item) => item.id === from.id)) to.relatedTo.push(toLinkedRef(from));
+      } else {
+        if (notes.includes(from)) from.blockedBy.push(toLinkedRef(to));
+        if (notes.includes(to)) to.blocking.push(toLinkedRef(from));
+      }
+    }
+    for (const note of notes) {
+      note.openBlockerCount = note.blockedBy.filter((item) => item.status !== "done").length;
+    }
+    return notes;
   }
 
   // ---- Directory ----
@@ -531,7 +647,9 @@ export class NotesStore {
        returning *`,
       [randomUUID(), name, handle, kind, role, webhookUrl, secretEnc, events],
     );
-    return toMember(res.rows[0]);
+    const member = toMember(res.rows[0]);
+    this.emitChange("directory", member.id);
+    return member;
   }
 
   async updateMember(
@@ -600,7 +718,9 @@ export class NotesStore {
        returning *`,
       [existing.id, nextName, nextHandle, nextKind, nextRole, nextUrl, nextSecret, nextEvents],
     );
-    return toMember(res.rows[0]);
+    const member = toMember(res.rows[0]);
+    this.emitChange("directory", member.id);
+    return member;
   }
 
   async deleteMember(idOrHandle: string): Promise<DirectoryMember | null> {
@@ -622,6 +742,8 @@ export class NotesStore {
         serializeWatchList(next),
       ]);
     }
+    this.emitChange("directory", existing.id);
+    this.emitChange("board");
     return existing;
   }
 
@@ -725,7 +847,9 @@ export class NotesStore {
           "update projects set name = $2, description = $3, archived_at = null, updated_at = now() where id = $1 returning *",
           [existing.id, name, description || existing.description],
         );
-        return toProject(res.rows[0]);
+        const restored = toProject(res.rows[0]);
+        this.emitChange("projects", restored.id);
+        return restored;
       }
       return existing;
     }
@@ -736,7 +860,9 @@ export class NotesStore {
        returning *`,
       [randomUUID(), name, slug, description],
     );
-    return toProject(res.rows[0]);
+    const project = toProject(res.rows[0]);
+    this.emitChange("projects", project.id);
+    return project;
   }
 
   async updateProject(
@@ -777,7 +903,10 @@ export class NotesStore {
         nextName,
       ]);
     }
-    return toProject(res.rows[0]);
+    const project = toProject(res.rows[0]);
+    this.emitChange("projects", project.id);
+    this.emitChange("board");
+    return project;
   }
 
   async archiveProject(idOrName: string): Promise<ProjectRecord | null> {
@@ -791,7 +920,9 @@ export class NotesStore {
        returning *`,
       [trimmed, slug],
     );
-    return res.rows[0] ? toProject(res.rows[0]) : null;
+    const project = res.rows[0] ? toProject(res.rows[0]) : null;
+    if (project) this.emitChange("projects", project.id);
+    return project;
   }
 
   async resolveProjectName(raw?: string): Promise<string> {
@@ -846,6 +977,7 @@ export class NotesStore {
        on conflict (group_id, member_id) do nothing`,
       [randomUUID(), group.id, member.id],
     );
+    this.emitChange("groups", group.id);
     return this.listGroupMembers(group.id);
   }
 
@@ -855,6 +987,7 @@ export class NotesStore {
     const member = await this.findMember(memberIdOrHandle);
     if (!member) throw new Error(`Directory member not found: ${memberIdOrHandle}`);
     await this.db.query("delete from group_members where group_id = $1 and member_id = $2", [group.id, member.id]);
+    this.emitChange("groups", group.id);
     return this.listGroupMembers(group.id);
   }
 
@@ -948,7 +1081,9 @@ export class NotesStore {
        returning *`,
       [randomUUID(), name, slug, description, webhookUrl, webhookBearerEnc],
     );
-    return toGroup(res.rows[0]);
+    const group = toGroup(res.rows[0]);
+    this.emitChange("groups", group.id);
+    return group;
   }
 
   async updateGroup(
@@ -996,7 +1131,9 @@ export class NotesStore {
        returning *`,
       [existing.id, nextName, nextSlug, nextDesc, nextUrl, nextBearerEnc],
     );
-    return toGroup(res.rows[0]);
+    const group = toGroup(res.rows[0]);
+    this.emitChange("groups", group.id);
+    return group;
   }
 
   async deleteGroup(idOrName: string): Promise<AssignmentGroup | null> {
@@ -1005,6 +1142,8 @@ export class NotesStore {
     await this.db.query("delete from assignment_groups where id = $1", [existing.id]);
     await this.db.query("delete from group_members where group_id = $1", [existing.id]);
     await this.db.query("update board_notes set group_id = '' where group_id = $1", [existing.id]);
+    this.emitChange("groups", existing.id);
+    this.emitChange("board");
     return toGroup(existing);
   }
 
@@ -1193,7 +1332,7 @@ export class NotesStore {
       if (input.actor?.id && input.actor.id === memberId) continue;
       const decrypted = await this.getDecryptedMemberSecret(memberId);
       if (!decrypted?.member.webhookUrl) continue;
-      if (!decrypted.member.webhookEvents.includes(input.event)) continue;
+      if (input.event !== "escalated" && !decrypted.member.webhookEvents.includes(input.event)) continue;
       deliveries.push({
         url: decrypted.member.webhookUrl,
         bearer: decrypted.secret,
@@ -1345,13 +1484,16 @@ export class NotesStore {
     const status: NoteStatus =
       input.status ?? (kind === "note" ? "" : "open");
     const priority = normalizePriority(input.priority);
+    const dueAt = parseIsoTimestamp(input.dueAt, "due_at");
+    const slaAt = parseIsoTimestamp(input.slaAt, "sla_at");
 
     const id = input.id?.trim() || randomUUID();
+    const parentId = await this.resolveParentId(id, input.parentId);
     const res = await this.db.query<NoteRow>(
       `insert into board_notes
          (id, title, body, project, folder, source, tags, kind, audience, status, priority, claimed_by,
-          caller_id, assigned_to_id, watch_list, group_id, pinned, daily_on)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+          caller_id, assigned_to_id, watch_list, group_id, pinned, daily_on, parent_id, due_at, sla_at)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
        returning *`,
       [
         id,
@@ -1372,9 +1514,12 @@ export class NotesStore {
         group.id,
         Boolean(input.pinned),
         input.dailyOn || null,
+        parentId || null,
+        dueAt,
+        slaAt,
       ],
     );
-    const note = await this.hydrate(res.rows[0]);
+    let note = await this.hydrate(res.rows[0]);
     await this.recordActivity({
       recordId: note.id,
       kind: "created",
@@ -1383,12 +1528,25 @@ export class NotesStore {
       body: note.body.slice(0, 2000),
       metadata: { status: note.status, assigned_to_id: note.assignedToId, group_id: note.groupId },
     });
+    if (input.blockedBy?.length) {
+      for (const blocker of input.blockedBy) {
+        await this.linkRecords(note.id, blocker, "blocked_by", input);
+      }
+    }
+    if (input.relatedTo?.length) {
+      for (const related of input.relatedTo) {
+        await this.linkRecords(note.id, related, "related_to", input);
+      }
+    }
+    note = (await this.getNoteById(note.id)) ?? note;
     this.fireRouting({
       event: "created",
       note,
       actor,
       noticeEvent: "created",
     });
+    this.emitChange("board", note.id);
+    this.emitChange("record_updated", note.id);
     return note;
   }
 
@@ -1439,12 +1597,21 @@ export class NotesStore {
     }
 
     const watchList = await this.resolveWatchList(patch.watchList, existing.watchList);
+    const parentId = patch.parentId !== undefined ? await this.resolveParentId(id, patch.parentId) : existing.parentId;
+    const dueAt = patch.dueAt !== undefined ? parseIsoTimestamp(patch.dueAt, "due_at") : existing.dueAt || null;
+    const slaAt = patch.slaAt !== undefined ? parseIsoTimestamp(patch.slaAt, "sla_at") : existing.slaAt || null;
+    const dueChanged = (dueAt || "") !== (existing.dueAt || "");
+    const slaChanged = (slaAt || "") !== (existing.slaAt || "");
 
     const res = await this.db.query<NoteRow>(
       `update board_notes
        set title = $2, body = $3, project = $4, folder = $5, tags = $6,
            audience = $7, kind = $8, status = $9, priority = $10, claimed_by = $11, pinned = $12,
-           caller_id = $13, assigned_to_id = $14, watch_list = $15, group_id = $16, updated_at = now()
+           caller_id = $13, assigned_to_id = $14, watch_list = $15, group_id = $16,
+           parent_id = $17, due_at = $18, sla_at = $19,
+           due_escalated_at = case when $20 then null else due_escalated_at end,
+           sla_escalated_at = case when $21 then null else sla_escalated_at end,
+           updated_at = now()
        where id = $1
        returning *`,
       [
@@ -1464,9 +1631,14 @@ export class NotesStore {
         ownership.assignedToId,
         serializeWatchList(watchList),
         groupId,
+        parentId || null,
+        dueAt,
+        slaAt,
+        dueChanged,
+        slaChanged,
       ],
     );
-    const note = await this.hydrate(res.rows[0]);
+    let note = await this.hydrate(res.rows[0]);
 
     const assignedChanged = note.assignedToId !== existing.assignedToId;
     const reopened = existing.status === "done" && note.status !== "done" && note.status !== "blocked";
@@ -1488,6 +1660,36 @@ export class NotesStore {
       watchChanged,
       bodyChanged,
     });
+    if (parentId !== existing.parentId) {
+      await this.recordActivity({
+        recordId: note.id,
+        kind: "parent_changed",
+        actor,
+        summary: parentId ? `Parent set to ${parentId}` : "Parent cleared",
+        metadata: { from: existing.parentId, to: parentId },
+      });
+    }
+    if (dueChanged || slaChanged) {
+      await this.recordActivity({
+        recordId: note.id,
+        kind: "due_changed",
+        actor,
+        summary: dueChanged
+          ? `Due date ${dueAt ? `set to ${dueAt}` : "cleared"}`
+          : `SLA ${slaAt ? `set to ${slaAt}` : "cleared"}`,
+        metadata: { due_at: dueAt, sla_at: slaAt },
+      });
+    }
+    if (patch.blockedBy) {
+      await this.replaceLinks(note.id, "blocked_by", patch.blockedBy, patch);
+    }
+    if (patch.relatedTo) {
+      await this.replaceLinks(note.id, "related_to", patch.relatedTo, patch);
+    }
+    if (closed) {
+      await this.notifyDependentsOfResolution(note, actor);
+    }
+    note = (await this.getNoteById(note.id)) ?? note;
 
     let event: RoutingEvent = "status_changed";
     if (reopened) event = "reopened";
@@ -1530,6 +1732,8 @@ export class NotesStore {
         project: note.project,
       });
     }
+    this.emitChange("board", note.id);
+    this.emitChange("record_updated", note.id);
     return note;
   }
 
@@ -1577,6 +1781,8 @@ export class NotesStore {
       actor,
       summary: `Archived "${note.title || "Untitled"}"`,
     });
+    this.emitChange("board", note.id);
+    this.emitChange("record_updated", note.id);
     return note;
   }
 
@@ -1594,6 +1800,8 @@ export class NotesStore {
       actor,
       summary: `Restored "${note.title || "Untitled"}"`,
     });
+    this.emitChange("board", note.id);
+    this.emitChange("record_updated", note.id);
     return note;
   }
 
@@ -1761,6 +1969,7 @@ export class NotesStore {
         sanitizeWebhookPayload(input.payload).slice(0, 20_000),
       ],
     );
+    this.emitChange("deliveries", input.recordId || undefined);
     return id;
   }
 
@@ -2034,6 +2243,314 @@ export class NotesStore {
       }
     }
 
+    if (imported || updated) this.emitChange("board");
     return { imported, updated, skipped };
+  }
+
+  async listSubtasks(parentId: string): Promise<BoardNote[]> {
+    const parent = await this.getNoteById(parentId);
+    if (!parent) throw new Error(`Note not found: ${parentId}`);
+    const res = await this.db.query<NoteRow>(
+      "select * from board_notes where parent_id = $1 and trashed_at is null order by updated_at desc",
+      [parentId],
+    );
+    return this.hydrateMany(res.rows);
+  }
+
+  async setParent(id: string, parentId: string | null, actor?: MutationActorInput): Promise<BoardNote> {
+    return this.updateNote(id, { parentId, ...actor });
+  }
+
+  async listRecordLinks(recordId: string): Promise<{
+    record: BoardNote;
+    parent: BoardNote | null;
+    subtasks: BoardNote[];
+    blockedBy: LinkedRecordRef[];
+    blocking: LinkedRecordRef[];
+    relatedTo: LinkedRecordRef[];
+    links: RecordLink[];
+  }> {
+    const record = await this.getNoteById(recordId);
+    if (!record) throw new Error(`Note not found: ${recordId}`);
+    const parent = record.parentId ? await this.getNoteById(record.parentId) : null;
+    const subtasks = await this.listSubtasks(recordId);
+    const links = await this.db.query<LinkRow>(
+      "select * from record_links where from_id = $1 or to_id = $1 order by created_at asc",
+      [recordId],
+    );
+    return {
+      record,
+      parent,
+      subtasks,
+      blockedBy: record.blockedBy,
+      blocking: record.blocking,
+      relatedTo: record.relatedTo,
+      links: links.rows.map(toLink),
+    };
+  }
+
+  async linkRecords(
+    fromIdOrName: string,
+    toIdOrName: string,
+    kind: RecordLinkKind | string,
+    actor?: MutationActorInput,
+  ): Promise<RecordLink> {
+    const from = await this.resolveRecord(fromIdOrName);
+    const to = await this.resolveRecord(toIdOrName);
+    const linkKind: RecordLinkKind = kind === "related_to" ? "related_to" : "blocked_by";
+    if (from.id === to.id) throw new Error("A record cannot link to itself");
+    if (linkKind === "blocked_by") {
+      await this.assertNoBlockedByCycle(from.id, to.id);
+    }
+    const existing = await this.db.query<LinkRow>(
+      "select * from record_links where from_id = $1 and to_id = $2 and kind = $3 limit 1",
+      [from.id, to.id, linkKind],
+    );
+    if (existing.rows[0]) return toLink(existing.rows[0]);
+    if (linkKind === "related_to") {
+      const reverse = await this.db.query<LinkRow>(
+        "select * from record_links where from_id = $1 and to_id = $2 and kind = $3 limit 1",
+        [to.id, from.id, linkKind],
+      );
+      if (reverse.rows[0]) return toLink(reverse.rows[0]);
+    }
+    const id = randomUUID();
+    const res = await this.db.query<LinkRow>(
+      `insert into record_links (id, from_id, to_id, kind)
+       values ($1, $2, $3, $4)
+       returning *`,
+      [id, from.id, to.id, linkKind],
+    );
+    const resolvedActor = actor ? await this.resolveActor(actor) : null;
+    await this.recordActivity({
+      recordId: from.id,
+      kind: "linked",
+      actor: resolvedActor,
+      summary:
+        linkKind === "blocked_by"
+          ? `Blocked by "${to.title || "Untitled"}"`
+          : `Related to "${to.title || "Untitled"}"`,
+      metadata: { to_id: to.id, kind: linkKind },
+    });
+    if (linkKind === "related_to") {
+      await this.recordActivity({
+        recordId: to.id,
+        kind: "linked",
+        actor: resolvedActor,
+        summary: `Related to "${from.title || "Untitled"}"`,
+        metadata: { to_id: from.id, kind: linkKind },
+      });
+    }
+    this.emitChange("board", from.id);
+    this.emitChange("record_updated", from.id);
+    this.emitChange("record_updated", to.id);
+    return toLink(res.rows[0]);
+  }
+
+  async unlinkRecords(
+    fromIdOrName: string,
+    toIdOrName: string,
+    kind: RecordLinkKind | string,
+    actor?: MutationActorInput,
+  ): Promise<{ removed: boolean }> {
+    const from = await this.resolveRecord(fromIdOrName);
+    const to = await this.resolveRecord(toIdOrName);
+    const linkKind: RecordLinkKind = kind === "related_to" ? "related_to" : "blocked_by";
+    const res = await this.db.query(
+      `delete from record_links
+       where kind = $3 and ((from_id = $1 and to_id = $2) or ($3 = 'related_to' and from_id = $2 and to_id = $1))`,
+      [from.id, to.id, linkKind],
+    );
+    const removed = (res.rowCount ?? 0) > 0;
+    if (removed) {
+      const resolvedActor = actor ? await this.resolveActor(actor) : null;
+      await this.recordActivity({
+        recordId: from.id,
+        kind: "unlinked",
+        actor: resolvedActor,
+        summary:
+          linkKind === "blocked_by"
+            ? `Removed blocker "${to.title || "Untitled"}"`
+            : `Removed related record "${to.title || "Untitled"}"`,
+        metadata: { to_id: to.id, kind: linkKind },
+      });
+      this.emitChange("board", from.id);
+      this.emitChange("record_updated", from.id);
+    }
+    return { removed };
+  }
+
+  async bulkUpdate(
+    ids: string[],
+    patch: {
+      assignedToId?: string;
+      status?: string;
+      archive?: boolean;
+    } & MutationActorInput,
+  ): Promise<BoardNote[]> {
+    const unique = [...new Set(ids.map((id) => id.trim()).filter(Boolean))];
+    if (unique.length === 0) throw new Error("At least one record id is required");
+    const out: BoardNote[] = [];
+    for (const id of unique) {
+      if (patch.archive) {
+        out.push(await this.trashNote(id, patch));
+        continue;
+      }
+      const next: NotePatchInput = { ...patch };
+      if (patch.status === "claimed" || patch.status === "in_progress") {
+        next.status = "claimed";
+        if (!next.claimedBy) next.claimedBy = "web-ui";
+      }
+      out.push(await this.updateNote(id, next));
+    }
+    return out;
+  }
+
+  async sweepOverdue(now = new Date()): Promise<{ due: number; sla: number; recordIds: string[] }> {
+    const notes = await this.listAllNotes(false);
+    const recordIds: string[] = [];
+    let due = 0;
+    let sla = 0;
+    for (const note of notes) {
+      const dueHit = isOverdue(note, now.getTime()) && !note.dueEscalatedAt;
+      const slaHit = isSlaBreached(note, now.getTime()) && !note.slaEscalatedAt;
+      if (!dueHit && !slaHit) continue;
+      if (dueHit) {
+        await this.db.query("update board_notes set due_escalated_at = $2, updated_at = now() where id = $1", [
+          note.id,
+          now.toISOString(),
+        ]);
+        due += 1;
+      }
+      if (slaHit) {
+        await this.db.query("update board_notes set sla_escalated_at = $2, updated_at = now() where id = $1", [
+          note.id,
+          now.toISOString(),
+        ]);
+        sla += 1;
+      }
+      const refreshed = (await this.getNoteById(note.id)) ?? note;
+      const reasons = [dueHit ? "due date" : "", slaHit ? "SLA" : ""].filter(Boolean).join(" and ");
+      await this.recordActivity({
+        recordId: note.id,
+        kind: "escalated",
+        actor: null,
+        summary: `Escalated overdue ${reasons}`,
+        metadata: { due: dueHit, sla: slaHit, due_at: note.dueAt, sla_at: note.slaAt },
+      });
+      this.fireRouting({
+        event: "escalated",
+        note: refreshed,
+        actor: null,
+        changes: { due: dueHit, sla: slaHit },
+        noticeEvent: "updated",
+      });
+      recordIds.push(note.id);
+      this.emitChange("record_updated", note.id);
+    }
+    if (recordIds.length) this.emitChange("board");
+    return { due, sla, recordIds };
+  }
+
+  private async resolveRecord(idOrName: string): Promise<BoardNote> {
+    const byId = await this.getNoteById(idOrName);
+    if (byId && !byId.trashedAt) return byId;
+    const notes = await this.listAllNotes(false);
+    const match = notes.find((note) => note.title.toLowerCase() === idOrName.trim().toLowerCase());
+    if (!match) throw new Error(`Note not found: ${idOrName}`);
+    return match;
+  }
+
+  private async resolveParentId(recordId: string, parentId: string | null | undefined): Promise<string> {
+    const raw = (parentId ?? "").trim();
+    if (!raw) return "";
+    if (raw === recordId) throw new Error("A record cannot be its own parent");
+    const parent = await this.getNoteById(raw);
+    if (!parent || parent.trashedAt) throw new Error(`Parent record not found: ${raw}`);
+    let cursor = parent.parentId;
+    const seen = new Set<string>([recordId, parent.id]);
+    while (cursor) {
+      if (seen.has(cursor) || cursor === recordId) throw new Error("Parent assignment would create a cycle");
+      seen.add(cursor);
+      const next = await this.getNoteById(cursor);
+      cursor = next?.parentId ?? "";
+    }
+    return parent.id;
+  }
+
+  private async assertNoBlockedByCycle(fromId: string, toId: string): Promise<void> {
+    const reverse = await this.db.query<LinkRow>(
+      "select * from record_links where from_id = $1 and to_id = $2 and kind = 'blocked_by' limit 1",
+      [toId, fromId],
+    );
+    if (reverse.rows[0]) throw new Error("Direct circular blocked_by cycle is not allowed");
+    const stack = [toId];
+    const seen = new Set<string>();
+    while (stack.length) {
+      const current = stack.pop()!;
+      if (current === fromId) throw new Error("blocked_by cycle is not allowed");
+      if (seen.has(current)) continue;
+      seen.add(current);
+      const next = await this.db.query<LinkRow>(
+        "select to_id from record_links where from_id = $1 and kind = 'blocked_by'",
+        [current],
+      );
+      for (const row of next.rows) stack.push(row.to_id);
+    }
+  }
+
+  private async replaceLinks(
+    recordId: string,
+    kind: RecordLinkKind,
+    targets: string[],
+    actor?: MutationActorInput,
+  ): Promise<void> {
+    const current = await this.db.query<LinkRow>(
+      kind === "related_to"
+        ? "select * from record_links where kind = 'related_to' and (from_id = $1 or to_id = $1)"
+        : "select * from record_links where kind = 'blocked_by' and from_id = $1",
+      [recordId],
+    );
+    const wanted = new Set<string>();
+    for (const target of targets) {
+      const resolved = await this.resolveRecord(target);
+      wanted.add(resolved.id);
+    }
+    for (const row of current.rows) {
+      const other = row.from_id === recordId ? row.to_id : row.from_id;
+      if (!wanted.has(other)) await this.unlinkRecords(recordId, other, kind, actor);
+    }
+    for (const target of wanted) {
+      await this.linkRecords(recordId, target, kind, actor);
+    }
+  }
+
+  private async notifyDependentsOfResolution(blocker: BoardNote, actor: ActorRef | null): Promise<void> {
+    const res = await this.db.query<LinkRow>(
+      "select * from record_links where to_id = $1 and kind = 'blocked_by'",
+      [blocker.id],
+    );
+    for (const row of res.rows) {
+      const dependent = await this.getNoteById(row.from_id);
+      if (!dependent || dependent.trashedAt) continue;
+      await this.recordActivity({
+        recordId: dependent.id,
+        kind: "blocker_resolved",
+        actor,
+        summary: `Blocker "${blocker.title || "Untitled"}" was resolved`,
+        metadata: { blocker_id: blocker.id },
+      });
+      const remaining = dependent.blockedBy.filter((item) => item.id !== blocker.id && item.status !== "done");
+      if (remaining.length === 0) {
+        await this.recordActivity({
+          recordId: dependent.id,
+          kind: "unblocked",
+          actor,
+          summary: `"${dependent.title || "Untitled"}" is unblocked — all blockers are resolved`,
+          metadata: { blocker_id: blocker.id },
+        });
+      }
+      this.emitChange("record_updated", dependent.id);
+    }
   }
 }

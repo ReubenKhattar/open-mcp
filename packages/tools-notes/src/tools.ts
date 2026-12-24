@@ -88,6 +88,12 @@ function formatFullNote(note: BoardNote): string {
   if (note.priority) lines.push(`priority: ${note.priority}`);
   if (note.claimedBy) lines.push(`claimed_by: ${note.claimedBy}`);
   if (note.tags.length) lines.push(`tags: ${note.tags.join(", ")}`);
+  if (note.parentId) lines.push(`parent_id: ${note.parentId}`);
+  if (note.dueAt) lines.push(`due_at: ${note.dueAt}`);
+  if (note.slaAt) lines.push(`sla_at: ${note.slaAt}`);
+  if (note.blockedBy.length) lines.push(`blocked_by: ${note.blockedBy.map((item) => item.id).join(", ")}`);
+  if (note.relatedTo.length) lines.push(`related_to: ${note.relatedTo.map((item) => item.id).join(", ")}`);
+  if (note.subtaskCount) lines.push(`subtasks: ${note.subtaskCount}`);
   if (note.trashedAt) lines.push(`trashed_at: ${note.trashedAt}`);
   lines.push(`created: ${note.createdAt}`);
   lines.push(`updated: ${note.updatedAt}`);
@@ -667,6 +673,11 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           actor: str,
           actor_id: str,
           priority: { ...str, description: "Optional priority: low, normal, high, or critical." },
+          parent_id: { ...str, description: "Optional parent record id for a subtask." },
+          due_at: { ...str, description: "Optional ISO-8601 due timestamp." },
+          sla_at: { ...str, description: "Optional ISO-8601 SLA timestamp." },
+          blocked_by: { type: "array", items: str, description: "Record ids that block this record." },
+          related_to: { type: "array", items: str, description: "Related record ids." },
         },
         ["title"],
       ),
@@ -678,6 +689,9 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
         const tags = normalizeTags(args.tags ?? []);
         const ownership = ownershipFrom(args);
         const priority = optional(args, "priority", 20);
+        const parentId = optional(args, "parent_id", 120);
+        const dueAt = optional(args, "due_at", 40);
+        const slaAt = optional(args, "sla_at", 40);
 
         const note = await store.createNote({
           title,
@@ -693,6 +707,11 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           watchList: ownership.watchList,
           source: callerLabel(ctx),
           ...(priority ? { priority } : {}),
+          ...(parentId ? { parentId } : {}),
+          ...(dueAt ? { dueAt } : {}),
+          ...(slaAt ? { slaAt } : {}),
+          ...(Array.isArray(args.blocked_by) ? { blockedBy: args.blocked_by.map(String) } : {}),
+          ...(Array.isArray(args.related_to) ? { relatedTo: args.related_to.map(String) } : {}),
           ...actorFrom(args, ctx),
         });
         return {
@@ -725,6 +744,11 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           actor_id: str,
           tags: { type: "array", items: str },
           priority: { ...str, description: "Optional priority: low, normal, high, or critical." },
+          parent_id: { ...str, description: "Parent record id, or empty string to clear." },
+          due_at: { ...str, description: "ISO-8601 due timestamp, or empty string to clear." },
+          sla_at: { ...str, description: "ISO-8601 SLA timestamp, or empty string to clear." },
+          blocked_by: { type: "array", items: str, description: "Replace blocked_by links with these record ids." },
+          related_to: { type: "array", items: str, description: "Replace related_to links with these record ids." },
         },
         ["id"],
       ),
@@ -746,6 +770,11 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           ...(args.comment !== undefined ? { comment: String(args.comment ?? "") } : {}),
           ...(args.tags !== undefined ? { tags: normalizeTags(args.tags) } : {}),
           ...(args.priority !== undefined ? { priority: cut(args.priority, 20) } : {}),
+          ...(args.parent_id !== undefined ? { parentId: cut(args.parent_id, 120) } : {}),
+          ...(args.due_at !== undefined ? { dueAt: cut(args.due_at, 40) } : {}),
+          ...(args.sla_at !== undefined ? { slaAt: cut(args.sla_at, 40) } : {}),
+          ...(args.blocked_by !== undefined ? { blockedBy: Array.isArray(args.blocked_by) ? args.blocked_by.map(String) : [] } : {}),
+          ...(args.related_to !== undefined ? { relatedTo: Array.isArray(args.related_to) ? args.related_to.map(String) : [] } : {}),
           ...actorFrom(args, ctx),
         });
         return {
@@ -1443,13 +1472,100 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
         return { text: `${result.text} status=${result.status ?? "n/a"} latency_ms=${result.latencyMs}` };
       },
     },
+
+    {
+      name: "link_records",
+      description:
+        "Link two Board records. kind is blocked_by (from is blocked by to) or related_to. Self-links and blocked_by cycles are rejected.",
+      inputSchema: schema(
+        {
+          from_id: str,
+          to_id: str,
+          kind: { ...str, description: "blocked_by or related_to" },
+          actor: str,
+          actor_id: str,
+        },
+        ["from_id", "to_id", "kind"],
+      ),
+      async handler(args, ctx): Promise<McpToolResult> {
+        const fromId = need(args, "from_id", 120);
+        const toId = need(args, "to_id", 120);
+        const kind = need(args, "kind", 20);
+        const link = await store.linkRecords(fromId, toId, kind, actorFrom(args, ctx));
+        return { text: `Linked ${link.fromId} ${link.kind} ${link.toId}`, target: link.fromId };
+      },
+    },
+
+    {
+      name: "unlink_records",
+      description: "Remove a blocked_by or related_to link between two Board records.",
+      inputSchema: schema(
+        {
+          from_id: str,
+          to_id: str,
+          kind: { ...str, description: "blocked_by or related_to" },
+          actor: str,
+          actor_id: str,
+        },
+        ["from_id", "to_id", "kind"],
+      ),
+      async handler(args, ctx): Promise<McpToolResult> {
+        const fromId = need(args, "from_id", 120);
+        const toId = need(args, "to_id", 120);
+        const kind = need(args, "kind", 20);
+        const result = await store.unlinkRecords(fromId, toId, kind, actorFrom(args, ctx));
+        return { text: result.removed ? `Unlinked ${fromId} ${kind} ${toId}` : "No matching link found.", target: fromId };
+      },
+    },
+
+    {
+      name: "list_record_links",
+      description: "List parent, subtasks, blocked_by, blocking, and related_to links for a Board record.",
+      inputSchema: schema({ id: str }, ["id"]),
+      async handler(args): Promise<McpToolResult> {
+        const listed = await store.listRecordLinks(need(args, "id", 120));
+        const lines = [
+          `id: ${listed.record.id}`,
+          `parent_id: ${listed.parent?.id || ""}`,
+          `subtasks: ${listed.subtasks.map((item) => item.id).join(", ") || "(none)"}`,
+          `blocked_by: ${listed.blockedBy.map((item) => `${item.id} (${item.status || "open"})`).join(", ") || "(none)"}`,
+          `blocking: ${listed.blocking.map((item) => item.id).join(", ") || "(none)"}`,
+          `related_to: ${listed.relatedTo.map((item) => item.id).join(", ") || "(none)"}`,
+        ];
+        return { text: lines.join("\n"), target: listed.record.id };
+      },
+    },
+
+    {
+      name: "list_subtasks",
+      description: "List child records whose parent_id matches the given Board record.",
+      inputSchema: schema({ id: str }, ["id"]),
+      async handler(args): Promise<McpToolResult> {
+        const subtasks = await store.listSubtasks(need(args, "id", 120));
+        if (subtasks.length === 0) return { text: "No subtasks." };
+        return { text: subtasks.map(lineFor).join("\n\n") };
+      },
+    },
+
+    {
+      name: "sweep_overdue",
+      description:
+        "Escalate overdue Board records once. Fires Assigned To, Caller, and Watch List webhooks with event escalated. Already-escalated records are skipped.",
+      inputSchema: schema({}),
+      async handler(): Promise<McpToolResult> {
+        const result = await store.sweepOverdue();
+        return {
+          text: `Escalated ${result.recordIds.length} record(s) (due: ${result.due}, sla: ${result.sla}).`,
+        };
+      },
+    },
   ];
 
   return defineToolModule({
     name: "notes",
     version: "0.2.0",
     description:
-      "Collaborative Board with Directory users/bots, caller/assigned_to/watch_list ownership, optional assignment groups and rosters, activity timeline, webhook delivery log, and webhook-first routing.",
+      "Collaborative Board with Directory users/bots, caller/assigned_to/watch_list ownership, optional assignment groups and rosters, activity timeline, webhook delivery log, parent/subtask links, due dates, and webhook-first routing.",
     tools,
   });
 }
