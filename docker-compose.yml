@@ -5,9 +5,12 @@ services:
       - "3000:3000"
     environment:
       PORT: "3000"
+      HOST: "0.0.0.0"
       OPEN_MCP_SERVER_NAME: "open-mcp"
       OPEN_MCP_PUBLIC_URL: "http://localhost:3000"
       PGLITE_DATA_DIR: "/data/pglite"
+      # Required because the container binds 0.0.0.0. Set a strong secret in .env.
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in .env; required because the container binds 0.0.0.0}"
       # Uncomment to use external PostgreSQL instead of embedded PGlite:
       # DATABASE_URL: "postgres://postgres:postgres@db:5432/open_mcp"
       # OPEN_MCP_HOOK_KEY: "replace-with-a-long-random-secret"

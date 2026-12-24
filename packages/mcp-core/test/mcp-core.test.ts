@@ -70,10 +70,16 @@ describe("@open-mcp/core", () => {
     expect(optRes.status).toBe(204);
     expect(optRes.headers.get("access-control-allow-origin")).toBe("*");
 
+    const created = await keyStore.createKey({ label: "handshake-client" });
+    const authHeaders = {
+      "content-type": "application/json",
+      authorization: `Bearer ${created.token}`,
+    };
+
     const initRes = await handler(
       new Request("http://localhost:3000/mcp", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: authHeaders,
         body: JSON.stringify({
           jsonrpc: "2.0",
           id: 1,
@@ -90,7 +96,7 @@ describe("@open-mcp/core", () => {
     const batchRes = await handler(
       new Request("http://localhost:3000/mcp", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: authHeaders,
         body: JSON.stringify([
           { jsonrpc: "2.0", id: 2, method: "ping" },
           { jsonrpc: "2.0", id: 3, method: "tools/list" },
@@ -101,6 +107,67 @@ describe("@open-mcp/core", () => {
     const batchJson = (await batchRes.json()) as { id: number; result: { tools?: { name: string }[] } }[];
     expect(batchJson).toHaveLength(2);
     expect(batchJson[1].result.tools?.[0].name).toBe("echo_text");
+  });
+
+  it("rejects unauthenticated POST /mcp methods with 401 and WWW-Authenticate", async () => {
+    const methods = [
+      { jsonrpc: "2.0", id: 40, method: "initialize", params: { protocolVersion: "2025-03-26" } },
+      { jsonrpc: "2.0", id: 41, method: "tools/list" },
+      { jsonrpc: "2.0", id: 42, method: "tools/call", params: { name: "echo_text", arguments: { text: "nope" } } },
+      { jsonrpc: "2.0", id: 43, method: "ping" },
+    ];
+
+    for (const body of methods) {
+      const res = await handler(
+        new Request("http://localhost:3000/mcp", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        }),
+      );
+      expect(res.status).toBe(401);
+      expect(res.headers.get("www-authenticate")).toContain("oauth-protected-resource");
+    }
+
+    const getRes = await handler(new Request("http://localhost:3000/mcp", { method: "GET" }));
+    expect(getRes.status).toBe(401);
+    expect(getRes.headers.get("www-authenticate")).toContain("Bearer");
+
+    const deleteRes = await handler(new Request("http://localhost:3000/mcp", { method: "DELETE" }));
+    expect(deleteRes.status).toBe(401);
+  });
+
+  it("rejects invalid Bearer tokens on POST /mcp with 401", async () => {
+    const res = await handler(
+      new Request("http://localhost:3000/mcp", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer omcp_not_a_real_key",
+          "x-forwarded-for": "198.51.100.20",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 44, method: "tools/list" }),
+      }),
+    );
+    expect(res.status).toBe(401);
+    expect(res.headers.get("www-authenticate")).toContain("oauth-protected-resource");
+  });
+
+  it("accepts a valid omcp_ Bearer token on POST /mcp tools/list", async () => {
+    const created = await keyStore.createKey({ label: "list-client" });
+    const res = await handler(
+      new Request("http://localhost:3000/mcp", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${created.token}`,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 45, method: "tools/list" }),
+      }),
+    );
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as { result: { tools: { name: string }[] } };
+    expect(json.result.tools[0]?.name).toBe("echo_text");
   });
 
   it("returns 401 with WWW-Authenticate challenge when unauthenticated on tools/call", async () => {

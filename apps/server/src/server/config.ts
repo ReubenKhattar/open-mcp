@@ -1,8 +1,13 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
+export const DEFAULT_BIND_HOST = "127.0.0.1";
+
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
+
 export interface ServerConfig {
   port: number;
+  host: string;
   serverName: string;
   appName: string;
   publicUrl?: string;
@@ -49,11 +54,54 @@ function loadDotEnvIfPresent(env: NodeJS.ProcessEnv): void {
   }
 }
 
+export function normalizeBindHost(host: string | undefined): string {
+  const trimmed = host?.trim() || DEFAULT_BIND_HOST;
+  if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+    return trimmed.slice(1, -1) || DEFAULT_BIND_HOST;
+  }
+  return trimmed;
+}
+
+export function isLoopbackHost(host: string): boolean {
+  return LOOPBACK_HOSTS.has(normalizeBindHost(host).toLowerCase());
+}
+
+export function formatListenUrl(host: string, port: number): string {
+  const normalized = normalizeBindHost(host);
+  const displayHost = normalized.includes(":") ? `[${normalized}]` : normalized;
+  return `http://${displayHost}:${port}`;
+}
+
+export function listenLogLines(input: {
+  host: string;
+  port: number;
+  serverName: string;
+  driver: string;
+  toolCount: number;
+}): string[] {
+  const url = formatListenUrl(input.host, input.port);
+  return [
+    `[open-mcp] "${input.serverName}" listening on ${url}`,
+    `[open-mcp] MCP endpoint: ${url}/mcp (db: ${input.driver}, tools: ${input.toolCount})`,
+  ];
+}
+
+export function assertSafeBind(config: Pick<ServerConfig, "host" | "adminPassword" | "adminToken">): void {
+  if (isLoopbackHost(config.host)) return;
+  if (config.adminPassword?.trim() || config.adminToken?.trim()) return;
+  throw new Error(
+    `Refusing to bind ${normalizeBindHost(config.host)} without ADMIN_PASSWORD. ` +
+      `Set ADMIN_PASSWORD (or ADMIN_TOKEN) before exposing the server on a non-loopback address, ` +
+      `or leave HOST unset / HOST=127.0.0.1 for local-only access.`,
+  );
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
   loadDotEnvIfPresent(env);
   const port = Number(env.PORT || 3000) || 3000;
   return {
     port,
+    host: normalizeBindHost(env.HOST),
     serverName: env.OPEN_MCP_SERVER_NAME?.trim() || "open-mcp",
     appName: env.OPEN_MCP_APP_NAME?.trim() || "Board",
     publicUrl: env.OPEN_MCP_BASE_URL?.trim() || env.OPEN_MCP_PUBLIC_URL?.trim() || undefined,

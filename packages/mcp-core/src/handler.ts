@@ -16,15 +16,6 @@ interface JsonRpcRequest {
   params?: Record<string, unknown>;
 }
 
-const PUBLIC_METHODS = new Set([
-  "initialize",
-  "notifications/initialized",
-  "ping",
-  "tools/list",
-  "resources/list",
-  "prompts/list",
-]);
-
 export interface McpHandlerOptions {
   registry: McpToolRegistry;
   keyStore: ApiKeyStore;
@@ -35,7 +26,6 @@ export interface McpHandlerOptions {
   publicOrigin?: string;
   staticToken?: string;
   allowQueryToken?: boolean;
-  requireAuthForDiscovery?: boolean;
 }
 
 function rpcResult(id: JsonRpcId, result: unknown) {
@@ -101,7 +91,6 @@ export function createMcpHttpHandler(options: McpHandlerOptions) {
   const serverVersion = options.serverVersion?.trim() || "0.1.0";
   const rateLimiter = options.rateLimiter ?? new AuthRateLimiter();
   const allowQueryToken = Boolean(options.allowQueryToken);
-  const requireAuthForDiscovery = Boolean(options.requireAuthForDiscovery);
 
   async function resolveIdentity(token: string | null): Promise<McpAuthIdentity | null> {
     if (!token) return null;
@@ -138,7 +127,7 @@ export function createMcpHttpHandler(options: McpHandlerOptions) {
 
   async function handleSingle(
     req: JsonRpcRequest,
-    identity: McpAuthIdentity | null,
+    identity: McpAuthIdentity,
     request: Request,
   ): Promise<unknown | null> {
     const id: JsonRpcId = req.id ?? null;
@@ -147,10 +136,6 @@ export function createMcpHttpHandler(options: McpHandlerOptions) {
     const isNotification = req.id === undefined;
 
     if (isNotification) return null;
-
-    if (!PUBLIC_METHODS.has(method) && !identity) {
-      return rpcError(id, -32001, "Unauthorized");
-    }
 
     switch (method) {
       case "initialize": {
@@ -173,7 +158,6 @@ export function createMcpHttpHandler(options: McpHandlerOptions) {
       case "prompts/list":
         return rpcResult(id, { prompts: [] });
       case "tools/call": {
-        if (!identity) return rpcError(id, -32001, "Unauthorized");
         const toolName = String(params.name ?? "").trim();
         const args =
           params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments)
@@ -205,35 +189,7 @@ export function createMcpHttpHandler(options: McpHandlerOptions) {
     }
   }
 
-  return async function handleMcpRequest(request: Request): Promise<Response> {
-    if (request.method === "OPTIONS") {
-      return new Response(null, { status: 204, headers: mcpCorsHeaders() });
-    }
-
-    if (request.method === "GET") {
-      return new Response(
-        JSON.stringify({
-          name: serverName,
-          version: serverVersion,
-          protocol: DEFAULT_MCP_PROTOCOL,
-          status: "ok",
-          tools: options.registry.listDescriptors().length,
-        }),
-        {
-          status: 200,
-          headers: { ...mcpCorsHeaders(), "Content-Type": "application/json; charset=utf-8" },
-        },
-      );
-    }
-
-    if (request.method === "DELETE") {
-      return new Response(null, { status: 204, headers: mcpCorsHeaders() });
-    }
-
-    if (request.method !== "POST") {
-      return encodeResponse({ error: "method_not_allowed" }, request, 405);
-    }
-
+  async function authenticate(request: Request): Promise<McpAuthIdentity | Response> {
     const ip = clientIpFromRequest(request);
     if (rateLimiter.isLimited(ip)) {
       return encodeResponse({ error: "too_many_requests" }, request, 429, {
@@ -242,42 +198,70 @@ export function createMcpHttpHandler(options: McpHandlerOptions) {
     }
 
     const token = extractToken(request, allowQueryToken);
-    let identity: McpAuthIdentity | null = null;
-    if (token) {
-      identity = await resolveIdentity(token);
-      if (!identity) {
-        rateLimiter.recordFailure(ip);
-        return unauthorizedResponse(request);
-      }
-    }
-
-    let payload: unknown;
-    try {
-      payload = await request.json();
-    } catch {
-      return encodeResponse(rpcError(null, -32700, "Parse error"), request, 400);
-    }
-
-    const requests: JsonRpcRequest[] = Array.isArray(payload) ? payload : [payload as JsonRpcRequest];
-    if (requests.length === 0) {
-      return encodeResponse(rpcError(null, -32600, "Invalid Request"), request, 400);
-    }
-
-    const needsAuth =
-      requireAuthForDiscovery ||
-      requests.some((req) => req.id !== undefined && !PUBLIC_METHODS.has(req.method ?? ""));
-    if (needsAuth && !identity) {
+    if (!token) {
       return unauthorizedResponse(request);
     }
 
-    const responses = await Promise.all(requests.map((req) => handleSingle(req, identity, request)));
-    const filtered = responses.filter((res) => res !== null);
+    const identity = await resolveIdentity(token);
+    if (!identity) {
+      rateLimiter.recordFailure(ip);
+      return unauthorizedResponse(request);
+    }
+    return identity;
+  }
 
-    if (filtered.length === 0) {
-      return new Response(null, { status: 202, headers: mcpCorsHeaders() });
+  return async function handleMcpRequest(request: Request): Promise<Response> {
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: mcpCorsHeaders() });
     }
 
-    const body = Array.isArray(payload) ? filtered : filtered[0];
-    return encodeResponse(body, request, 200);
+    if (request.method === "GET" || request.method === "DELETE" || request.method === "POST") {
+      const auth = await authenticate(request);
+      if (auth instanceof Response) return auth;
+
+      if (request.method === "GET") {
+        return new Response(
+          JSON.stringify({
+            name: serverName,
+            version: serverVersion,
+            protocol: DEFAULT_MCP_PROTOCOL,
+            status: "ok",
+            tools: options.registry.listDescriptors().length,
+          }),
+          {
+            status: 200,
+            headers: { ...mcpCorsHeaders(), "Content-Type": "application/json; charset=utf-8" },
+          },
+        );
+      }
+
+      if (request.method === "DELETE") {
+        return new Response(null, { status: 204, headers: mcpCorsHeaders() });
+      }
+
+      let payload: unknown;
+      try {
+        payload = await request.json();
+      } catch {
+        return encodeResponse(rpcError(null, -32700, "Parse error"), request, 400);
+      }
+
+      const requests: JsonRpcRequest[] = Array.isArray(payload) ? payload : [payload as JsonRpcRequest];
+      if (requests.length === 0) {
+        return encodeResponse(rpcError(null, -32600, "Invalid Request"), request, 400);
+      }
+
+      const responses = await Promise.all(requests.map((req) => handleSingle(req, auth, request)));
+      const filtered = responses.filter((res) => res !== null);
+
+      if (filtered.length === 0) {
+        return new Response(null, { status: 202, headers: mcpCorsHeaders() });
+      }
+
+      const body = Array.isArray(payload) ? filtered : filtered[0];
+      return encodeResponse(body, request, 200);
+    }
+
+    return encodeResponse({ error: "method_not_allowed" }, request, 405);
   };
 }
