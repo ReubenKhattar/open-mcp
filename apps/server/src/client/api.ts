@@ -11,6 +11,43 @@ export interface AppConfig {
   modules: { name: string; version: string; description: string; toolCount: number }[];
 }
 
+export type NoteKind = "note" | "handoff" | "task";
+export type NoteStatus = "" | "open" | "claimed" | "done" | "blocked";
+export type NotePriority = "low" | "normal" | "high" | "critical";
+export type MemberKind = "user" | "bot";
+
+export const ROUTING_EVENTS = [
+  "created",
+  "assigned",
+  "reassigned",
+  "reopened",
+  "resolved",
+  "closed",
+  "blocked",
+  "status_changed",
+  "work_note",
+  "comment",
+  "escalated",
+] as const;
+
+export type RoutingEvent = (typeof ROUTING_EVENTS)[number];
+
+export interface MemberSummary {
+  id: string;
+  name: string;
+  handle: string;
+  kind: MemberKind;
+  role: string;
+}
+
+export interface DirectoryMember extends MemberSummary {
+  webhookUrl: string;
+  hasWebhookSecret: boolean;
+  webhookEvents: RoutingEvent[];
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface BoardNote {
   id: string;
   title: string;
@@ -19,15 +56,40 @@ export interface BoardNote {
   folder: string;
   source: string;
   tags: string[];
-  kind: "note" | "handoff" | "task";
+  kind: NoteKind;
   audience: string;
-  status: "" | "open" | "claimed" | "done";
+  status: NoteStatus;
+  priority: NotePriority;
   claimedBy: string;
+  callerId: string;
+  assignedToId: string;
+  watchList: string[];
+  groupId: string;
+  caller: MemberSummary | null;
+  assignedTo: MemberSummary | null;
+  watchers: MemberSummary[];
   pinned: boolean;
   dailyOn: string;
   trashedAt: string;
   createdAt: string;
   updatedAt: string;
+  parentId: string;
+  dueAt: string;
+  slaAt: string;
+  dueEscalatedAt: string;
+  slaEscalatedAt: string;
+  blockedBy: LinkedRecordRef[];
+  blocking: LinkedRecordRef[];
+  relatedTo: LinkedRecordRef[];
+  subtaskCount: number;
+  openBlockerCount: number;
+}
+
+export interface LinkedRecordRef {
+  id: string;
+  title: string;
+  status: NoteStatus;
+  kind: NoteKind;
 }
 
 export interface ProjectRecord {
@@ -47,6 +109,7 @@ export interface AssignmentGroup {
   description: string;
   webhookUrl: string;
   hasWebhookBearer: boolean;
+  members: MemberSummary[];
   createdAt: string;
   updatedAt: string;
 }
@@ -61,6 +124,38 @@ export interface ApiKeyRecord {
   createdAt: string;
   lastUsedAt: string | null;
   revokedAt: string | null;
+  memberId: string | null;
+}
+
+export interface RecordActivity {
+  id: string;
+  recordId: string;
+  kind: string;
+  actorId: string;
+  actorName: string;
+  actorHandle: string;
+  summary: string;
+  body: string;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface WebhookDelivery {
+  id: string;
+  targetType: "member" | "group" | "global";
+  targetId: string;
+  targetName: string;
+  targetUrl: string;
+  event: string;
+  recordId: string;
+  httpStatus: number | null;
+  latencyMs: number;
+  ok: boolean;
+  errorMessage: string;
+  attemptCount: number;
+  payloadJson: string;
+  createdAt: string;
+  lastAttemptAt: string;
 }
 
 export interface KeyAuditEvent {
@@ -85,6 +180,20 @@ export interface NoteHookRecord {
   updatedAt: string;
 }
 
+export interface BoardPayload {
+  notes: BoardNote[];
+  projects: ProjectRecord[];
+  groups: AssignmentGroup[];
+  members: DirectoryMember[];
+}
+
+export interface WebhookPingResult {
+  ok: boolean;
+  status?: number;
+  latencyMs: number;
+  text: string;
+}
+
 export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
     ...init,
@@ -95,7 +204,18 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> 
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error((data as { error?: string }).error || `Request failed (${res.status})`);
+    throw new Error((data as { error?: string; text?: string }).error || (data as { text?: string }).text || `Request failed (${res.status})`);
   }
   return data as T;
 }
+
+export function deriveHandle(name: string): string {
+  return name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 64);
+}
+
+export const ACTING_AS_KEY = "open-mcp-acting-as";

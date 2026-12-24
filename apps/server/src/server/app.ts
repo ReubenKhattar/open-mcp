@@ -23,9 +23,9 @@ import {
   createNotesToolModule,
   NOTES_MIGRATIONS,
   NotesStore,
-  testWebhookEndpoint,
 } from "@open-mcp/tools-notes";
 import { loadConfig, type ServerConfig } from "./config.js";
+import { ChangeBus } from "./events.js";
 
 export interface OpenMcpAppInstance {
   app: Hono;
@@ -34,6 +34,7 @@ export interface OpenMcpAppInstance {
   oauthStore: OAuthStore;
   notesStore: NotesStore;
   registry: McpToolRegistry;
+  bus: ChangeBus;
   close(): Promise<void>;
 }
 
@@ -72,11 +73,20 @@ export async function createOpenMcpApp(
   const keyStore = new ApiKeyStore(db);
   const oauthStore = new OAuthStore(db);
   const rateLimiter = new AuthRateLimiter();
+  const bus = new ChangeBus();
   const notesStore = new NotesStore(db, {
     defaultProject: config.defaultProject,
     hookSecret: config.hookSecret,
     globalWebhookUrl: config.globalWebhookUrl,
+    onChange: (event) => bus.emit(event.type, event.recordId),
   });
+  if ((await notesStore.listMembers()).length === 0) {
+    await notesStore.ensureOwnerMember({
+      name: process.env.OPEN_MCP_OWNER_NAME?.trim() || "Owner",
+      handle: process.env.OPEN_MCP_OWNER_HANDLE?.trim() || undefined,
+      role: "Owner",
+    });
+  }
 
   const registry = new McpToolRegistry();
   registry.register(createNotesToolModule(notesStore));
@@ -332,16 +342,80 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
     if (!isAdminAuthorized(c)) return c.json({ error: "Unauthorized" }, 401);
     await next();
   });
+  app.use("/api/directory*", async (c, next) => {
+    if (!isAdminAuthorized(c)) return c.json({ error: "Unauthorized" }, 401);
+    await next();
+  });
+  app.use("/api/directory", async (c, next) => {
+    if (!isAdminAuthorized(c)) return c.json({ error: "Unauthorized" }, 401);
+    await next();
+  });
+  app.use("/api/webhooks*", async (c, next) => {
+    if (!isAdminAuthorized(c)) return c.json({ error: "Unauthorized" }, 401);
+    await next();
+  });
+  app.use("/api/webhooks", async (c, next) => {
+    if (!isAdminAuthorized(c)) return c.json({ error: "Unauthorized" }, 401);
+    await next();
+  });
+  app.use("/api/events", async (c, next) => {
+    if (!isAdminAuthorized(c)) return c.json({ error: "Unauthorized" }, 401);
+    await next();
+  });
+
+  app.get("/api/events", (c) => {
+    const encoder = new TextEncoder();
+    let unsubscribe = () => undefined as void;
+    let heartbeat: ReturnType<typeof setInterval> | undefined;
+    const stream = new ReadableStream({
+      start(controller) {
+        const send = (payload: unknown, event = "message") => {
+          controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`));
+        };
+        send({ type: "hello", at: new Date().toISOString() }, "hello");
+        unsubscribe = bus.subscribe((change) => send(change, change.type));
+        heartbeat = setInterval(() => {
+          try {
+            controller.enqueue(encoder.encode(`: ping\n\n`));
+          } catch {
+            // Stream already closed.
+          }
+        }, 15000);
+        const abort = () => {
+          if (heartbeat) clearInterval(heartbeat);
+          unsubscribe();
+          try {
+            controller.close();
+          } catch {
+            // Already closed.
+          }
+        };
+        c.req.raw.signal.addEventListener("abort", abort);
+      },
+      cancel() {
+        if (heartbeat) clearInterval(heartbeat);
+        unsubscribe();
+      },
+    });
+    return new Response(stream, {
+      headers: {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        Connection: "keep-alive",
+      },
+    });
+  });
 
   // ---- Board API ----
   app.get("/api/board", async (c) => {
     const includeTrashed = c.req.query("includeTrashed") === "true";
-    const [notes, projects, groups] = await Promise.all([
+    const [notes, projects, groups, members] = await Promise.all([
       notesStore.listAllNotes(includeTrashed),
       notesStore.listProjects(true),
       notesStore.listGroups(),
+      notesStore.listMembers(),
     ]);
-    return c.json({ notes, projects, groups });
+    return c.json({ notes, projects, groups, members });
   });
 
   app.post("/api/board", async (c) => {
@@ -356,6 +430,30 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
         tags: Array.isArray(body.tags) ? body.tags.map(String) : undefined,
         kind: body.kind === "handoff" || body.kind === "task" ? body.kind : "note",
         audience: body.audience ? String(body.audience) : body.for ? String(body.for) : undefined,
+        priority: body.priority ? String(body.priority) : undefined,
+        status:
+          body.status === "claimed" || body.status === "in_progress"
+            ? "claimed"
+            : body.status === "done"
+              ? "done"
+              : body.status === "open"
+                ? "open"
+                : undefined,
+        claimedBy: body.claimedBy ? String(body.claimedBy) : undefined,
+        callerId: body.callerId ? String(body.callerId) : body.caller_id ? String(body.caller_id) : undefined,
+        caller: body.caller ? String(body.caller) : undefined,
+        assignedToId: body.assignedToId ? String(body.assignedToId) : body.assigned_to_id ? String(body.assigned_to_id) : undefined,
+        assignedTo: body.assignedTo ? String(body.assignedTo) : body.assigned_to ? String(body.assigned_to) : undefined,
+        watchList: Array.isArray(body.watchList) ? body.watchList.map(String) : Array.isArray(body.watch_list) ? body.watch_list.map(String) : undefined,
+        groupId: body.groupId ? String(body.groupId) : body.group_id ? String(body.group_id) : undefined,
+        actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
+        actor: body.actor ? String(body.actor) : undefined,
+        actorHandle: body.actorHandle ? String(body.actorHandle) : body.actor_handle ? String(body.actor_handle) : undefined,
+        parentId: body.parentId !== undefined ? String(body.parentId ?? "") : body.parent_id !== undefined ? String(body.parent_id ?? "") : undefined,
+        dueAt: body.dueAt !== undefined ? String(body.dueAt ?? "") : body.due_at !== undefined ? String(body.due_at ?? "") : undefined,
+        slaAt: body.slaAt !== undefined ? String(body.slaAt ?? "") : body.sla_at !== undefined ? String(body.sla_at ?? "") : undefined,
+        blockedBy: Array.isArray(body.blockedBy) ? body.blockedBy.map(String) : Array.isArray(body.blocked_by) ? body.blocked_by.map(String) : undefined,
+        relatedTo: Array.isArray(body.relatedTo) ? body.relatedTo.map(String) : Array.isArray(body.related_to) ? body.related_to.map(String) : undefined,
       });
       return c.json({ note }, 201);
     } catch (err) {
@@ -375,11 +473,58 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
         ...(body.tags !== undefined ? { tags: Array.isArray(body.tags) ? body.tags.map(String) : [] } : {}),
         ...(body.audience !== undefined ? { audience: String(body.audience) } : {}),
         ...(body.kind === "note" || body.kind === "handoff" || body.kind === "task" ? { kind: body.kind } : {}),
-        ...(body.status === "" || body.status === "open" || body.status === "claimed" || body.status === "done"
-          ? { status: body.status }
-          : {}),
-        ...(body.claimedBy !== undefined ? { claimedBy: String(body.claimedBy) } : {}),
+        ...(body.priority !== undefined ? { priority: String(body.priority) } : {}),
+        ...(body.status === "reopen"
+          ? { status: "open" as const, claimedBy: "" }
+          : body.status === "in_progress" || body.status === "claimed"
+            ? { status: "claimed" as const }
+            : body.status === "" || body.status === "open" || body.status === "done"
+              ? { status: body.status }
+              : {}),
+        ...(body.status === "reopen"
+          ? {}
+          : body.claimedBy !== undefined
+            ? { claimedBy: String(body.claimedBy) }
+            : body.status === "in_progress" || body.status === "claimed"
+              ? { claimedBy: String(body.claimedBy ?? "web-ui") }
+              : {}),
         ...(body.pinned !== undefined ? { pinned: Boolean(body.pinned) } : {}),
+        ...(body.callerId !== undefined || body.caller_id !== undefined
+          ? { callerId: String(body.callerId ?? body.caller_id ?? "") }
+          : body.caller !== undefined
+            ? { caller: String(body.caller ?? "") }
+            : {}),
+        ...(body.assignedToId !== undefined || body.assigned_to_id !== undefined
+          ? { assignedToId: String(body.assignedToId ?? body.assigned_to_id ?? "") }
+          : body.assignedTo !== undefined || body.assigned_to !== undefined
+            ? { assignedTo: String(body.assignedTo ?? body.assigned_to ?? "") }
+            : {}),
+        ...(body.watchList !== undefined || body.watch_list !== undefined
+          ? { watchList: Array.isArray(body.watchList) ? body.watchList.map(String) : Array.isArray(body.watch_list) ? body.watch_list.map(String) : [] }
+          : {}),
+        ...(body.groupId !== undefined || body.group_id !== undefined
+          ? { groupId: String(body.groupId ?? body.group_id ?? "") }
+          : {}),
+        ...(body.comment !== undefined ? { comment: String(body.comment ?? "") } : {}),
+        ...(body.status === "blocked" ? { status: "blocked" as const } : {}),
+        ...(body.parentId !== undefined || body.parent_id !== undefined
+          ? { parentId: String(body.parentId ?? body.parent_id ?? "") }
+          : {}),
+        ...(body.dueAt !== undefined || body.due_at !== undefined
+          ? { dueAt: String(body.dueAt ?? body.due_at ?? "") }
+          : {}),
+        ...(body.slaAt !== undefined || body.sla_at !== undefined
+          ? { slaAt: String(body.slaAt ?? body.sla_at ?? "") }
+          : {}),
+        ...(body.blockedBy !== undefined || body.blocked_by !== undefined
+          ? { blockedBy: Array.isArray(body.blockedBy) ? body.blockedBy.map(String) : Array.isArray(body.blocked_by) ? body.blocked_by.map(String) : [] }
+          : {}),
+        ...(body.relatedTo !== undefined || body.related_to !== undefined
+          ? { relatedTo: Array.isArray(body.relatedTo) ? body.relatedTo.map(String) : Array.isArray(body.related_to) ? body.related_to.map(String) : [] }
+          : {}),
+        actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
+        actor: body.actor ? String(body.actor) : undefined,
+        actorHandle: body.actorHandle ? String(body.actorHandle) : body.actor_handle ? String(body.actor_handle) : undefined,
       });
       return c.json({ note });
     } catch (err) {
@@ -389,7 +534,11 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
 
   app.post("/api/board/:id/trash", async (c) => {
     try {
-      const note = await notesStore.trashNote(c.req.param("id"));
+      const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+      const note = await notesStore.trashNote(c.req.param("id"), {
+        actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
+        actor: body.actor ? String(body.actor) : undefined,
+      });
       return c.json({ note });
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : "Not found" }, 404);
@@ -398,7 +547,11 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
 
   app.post("/api/board/:id/restore", async (c) => {
     try {
-      const note = await notesStore.restoreNote(c.req.param("id"));
+      const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+      const note = await notesStore.restoreNote(c.req.param("id"), {
+        actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
+        actor: body.actor ? String(body.actor) : undefined,
+      });
       return c.json({ note });
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : "Not found" }, 404);
@@ -417,6 +570,217 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
       return c.json(result);
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : "Import failed" }, 400);
+    }
+  });
+
+  app.post("/api/board/bulk", async (c) => {
+    try {
+      const body = (await c.req.json()) as Record<string, unknown>;
+      const ids = Array.isArray(body.ids) ? body.ids.map(String) : [];
+      const notes = await notesStore.bulkUpdate(ids, {
+        assignedToId: body.assignedToId !== undefined ? String(body.assignedToId ?? "") : body.assigned_to_id !== undefined ? String(body.assigned_to_id ?? "") : undefined,
+        status: body.status ? String(body.status) : undefined,
+        archive: Boolean(body.archive),
+        actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
+        actor: body.actor ? String(body.actor) : undefined,
+      });
+      return c.json({ notes });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Bulk update failed" }, 400);
+    }
+  });
+
+  app.post("/api/board/sweep-overdue", async (c) => {
+    try {
+      const result = await notesStore.sweepOverdue();
+      return c.json(result);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Sweep failed" }, 400);
+    }
+  });
+
+  app.get("/api/board/:id/activity", async (c) => {
+    try {
+      const activity = await notesStore.listActivity(c.req.param("id"));
+      return c.json({ activity });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Not found" }, 404);
+    }
+  });
+
+  app.get("/api/board/:id/links", async (c) => {
+    try {
+      return c.json(await notesStore.listRecordLinks(c.req.param("id")));
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Not found" }, 404);
+    }
+  });
+
+  app.get("/api/board/:id/subtasks", async (c) => {
+    try {
+      return c.json({ notes: await notesStore.listSubtasks(c.req.param("id")) });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Not found" }, 404);
+    }
+  });
+
+  app.post("/api/board/:id/links", async (c) => {
+    try {
+      const body = (await c.req.json()) as Record<string, unknown>;
+      const link = await notesStore.linkRecords(
+        c.req.param("id"),
+        String(body.toId ?? body.to_id ?? body.target ?? ""),
+        String(body.kind ?? "blocked_by"),
+        {
+          actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
+          actor: body.actor ? String(body.actor) : undefined,
+        },
+      );
+      return c.json({ link }, 201);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Failed to link records" }, 400);
+    }
+  });
+
+  app.post("/api/board/:id/unlink", async (c) => {
+    try {
+      const body = (await c.req.json()) as Record<string, unknown>;
+      const result = await notesStore.unlinkRecords(
+        c.req.param("id"),
+        String(body.toId ?? body.to_id ?? body.target ?? ""),
+        String(body.kind ?? "blocked_by"),
+        {
+          actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
+          actor: body.actor ? String(body.actor) : undefined,
+        },
+      );
+      return c.json(result);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Failed to unlink records" }, 400);
+    }
+  });
+
+  app.get("/api/board/:id", async (c) => {
+    const note = await notesStore.getNoteById(c.req.param("id"));
+    if (!note) return c.json({ error: "Note not found" }, 404);
+    return c.json({ note });
+  });
+
+  app.post("/api/board/:id/reopen", async (c) => {
+    try {
+      const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+      const note = await notesStore.updateNote(c.req.param("id"), {
+        status: "open",
+        claimedBy: "",
+        actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
+        actor: body.actor ? String(body.actor) : undefined,
+      });
+      return c.json({ note });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Not found" }, 404);
+    }
+  });
+
+  app.post("/api/board/:id/comment", async (c) => {
+    try {
+      const body = (await c.req.json()) as Record<string, unknown>;
+      const note = await notesStore.appendToNote(c.req.param("id"), String(body.comment ?? body.text ?? ""), {
+        actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
+        actor: body.actor ? String(body.actor) : undefined,
+      });
+      return c.json({ note });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Failed to add comment" }, 400);
+    }
+  });
+
+  // ---- Directory API ----
+  app.get("/api/directory", async (c) => c.json({ members: await notesStore.listMembers() }));
+
+  app.post("/api/directory", async (c) => {
+    try {
+      const body = (await c.req.json()) as Record<string, unknown>;
+      const member = await notesStore.createMember({
+        name: String(body.name ?? ""),
+        handle: body.handle ? String(body.handle) : undefined,
+        kind: body.kind ? String(body.kind) : "user",
+        role: body.role ? String(body.role) : undefined,
+        webhookUrl: body.webhookUrl ? String(body.webhookUrl) : body.webhook_url ? String(body.webhook_url) : undefined,
+        webhookSecret: body.webhookSecret ? String(body.webhookSecret) : body.webhook_secret ? String(body.webhook_secret) : undefined,
+        webhookEvents: Array.isArray(body.webhookEvents)
+          ? body.webhookEvents.map(String)
+          : Array.isArray(body.webhook_events)
+            ? body.webhook_events.map(String)
+            : undefined,
+        upsert: body.upsert !== false,
+      });
+      return c.json({ member }, 201);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Failed to save directory member" }, 400);
+    }
+  });
+
+  app.patch("/api/directory/:id", async (c) => {
+    try {
+      const body = (await c.req.json()) as Record<string, unknown>;
+      const member = await notesStore.updateMember(c.req.param("id"), {
+        ...(body.name !== undefined ? { name: String(body.name) } : {}),
+        ...(body.handle !== undefined ? { handle: String(body.handle) } : {}),
+        ...(body.kind !== undefined ? { kind: String(body.kind) } : {}),
+        ...(body.role !== undefined ? { role: String(body.role) } : {}),
+        ...(body.webhookUrl !== undefined || body.webhook_url !== undefined
+          ? { webhookUrl: String(body.webhookUrl ?? body.webhook_url ?? "") }
+          : {}),
+        ...(body.webhookSecret !== undefined || body.webhook_secret !== undefined
+          ? { webhookSecret: String(body.webhookSecret ?? body.webhook_secret ?? "") }
+          : {}),
+        ...(body.webhookEvents !== undefined || body.webhook_events !== undefined
+          ? { webhookEvents: Array.isArray(body.webhookEvents) ? body.webhookEvents.map(String) : Array.isArray(body.webhook_events) ? body.webhook_events.map(String) : [] }
+          : {}),
+      });
+      return c.json({ member });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Failed to update directory member" }, 400);
+    }
+  });
+
+  app.delete("/api/directory/:id", async (c) => {
+    const deleted = await notesStore.deleteMember(c.req.param("id"));
+    if (!deleted) return c.json({ error: "Directory member not found" }, 404);
+    return c.json({ deleted });
+  });
+
+  app.post("/api/directory/:id/test-webhook", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const actor = await notesStore.resolveActor({
+      actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
+      actor: body.actor ? String(body.actor) : undefined,
+    });
+    const result = await notesStore.testMemberWebhook(c.req.param("id"), actor);
+    return c.json(result, result.ok ? 200 : 400);
+  });
+
+  app.post("/api/directory/:id/ping", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const actor = await notesStore.resolveActor({
+      actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
+      actor: body.actor ? String(body.actor) : undefined,
+    });
+    const result = await notesStore.testMemberWebhook(c.req.param("id"), actor);
+    return c.json(result, result.ok ? 200 : 400);
+  });
+
+  app.post("/api/directory/owner", async (c) => {
+    try {
+      const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+      const member = await notesStore.ensureOwnerMember({
+        name: body.name ? String(body.name) : undefined,
+        handle: body.handle ? String(body.handle) : undefined,
+        role: body.role ? String(body.role) : undefined,
+      });
+      return c.json({ member });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Failed to seed owner" }, 400);
     }
   });
 
@@ -464,6 +828,47 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
     return c.json({ deleted });
   });
 
+  app.get("/api/groups/:id/members", async (c) => {
+    try {
+      const members = await notesStore.listGroupMembers(c.req.param("id"));
+      return c.json({ members });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Group not found" }, 404);
+    }
+  });
+
+  app.post("/api/groups/:id/members", async (c) => {
+    try {
+      const body = (await c.req.json()) as { member?: string; memberId?: string; member_id?: string };
+      const members = await notesStore.addGroupMember(
+        c.req.param("id"),
+        String(body.member ?? body.memberId ?? body.member_id ?? ""),
+      );
+      return c.json({ members }, 201);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Failed to add group member" }, 400);
+    }
+  });
+
+  app.delete("/api/groups/:id/members/:memberId", async (c) => {
+    try {
+      const members = await notesStore.removeGroupMember(c.req.param("id"), c.req.param("memberId"));
+      return c.json({ members });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Failed to remove group member" }, 400);
+    }
+  });
+
+  app.post("/api/groups/:id/test-webhook", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const actor = await notesStore.resolveActor({
+      actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
+      actor: body.actor ? String(body.actor) : undefined,
+    });
+    const result = await notesStore.testGroupWebhook(c.req.param("id"), actor);
+    return c.json(result, result.ok ? 200 : 400);
+  });
+
   // ---- Projects API ----
   app.get("/api/projects", async (c) => {
     const includeArchived = c.req.query("includeArchived") !== "false";
@@ -489,6 +894,19 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
     return c.json({ project });
   });
 
+  app.patch("/api/projects/:id", async (c) => {
+    try {
+      const body = (await c.req.json()) as { name?: string; description?: string };
+      const project = await notesStore.updateProject(c.req.param("id"), {
+        ...(body.name !== undefined ? { name: String(body.name) } : {}),
+        ...(body.description !== undefined ? { description: String(body.description) } : {}),
+      });
+      return c.json({ project });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Failed to update project" }, 400);
+    }
+  });
+
   // ---- API Keys & Audit API ----
   app.get("/api/keys", async (c) => {
     const [keys, events] = await Promise.all([
@@ -500,21 +918,56 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
 
   app.post("/api/keys", async (c) => {
     try {
-      const body = (await c.req.json()) as { label?: string; note?: string };
+      const body = (await c.req.json()) as { label?: string; note?: string; memberId?: string; member_id?: string };
+      const memberRaw = (body.memberId ?? body.member_id ?? "").trim();
+      let memberId: string | null = null;
+      if (memberRaw) {
+        const member = await notesStore.findMember(memberRaw);
+        if (!member) return c.json({ error: `Directory member not found: ${memberRaw}` }, 400);
+        memberId = member.id;
+      }
       const created = await keyStore.createKey({
         label: body.label ?? "",
         note: body.note,
         createdBy: "web-ui",
+        memberId,
       });
+      bus.emit("keys", created.key.id);
       return c.json(created, 201);
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : "Failed to create key" }, 400);
     }
   });
 
+  app.patch("/api/keys/:id", async (c) => {
+    try {
+      const body = (await c.req.json()) as { note?: string; memberId?: string | null; member_id?: string | null };
+      let memberId: string | null | undefined;
+      if (body.memberId !== undefined || body.member_id !== undefined) {
+        const raw = body.memberId !== undefined ? body.memberId : body.member_id;
+        if (!raw) memberId = null;
+        else {
+          const member = await notesStore.findMember(String(raw));
+          if (!member) return c.json({ error: `Directory member not found: ${raw}` }, 400);
+          memberId = member.id;
+        }
+      }
+      const key = await keyStore.updateKey(c.req.param("id"), {
+        ...(body.note !== undefined ? { note: String(body.note) } : {}),
+        ...(memberId !== undefined ? { memberId } : {}),
+      });
+      if (!key) return c.json({ error: "API key not found" }, 404);
+      bus.emit("keys", key.id);
+      return c.json({ key });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Failed to update key" }, 400);
+    }
+  });
+
   app.post("/api/keys/:id/revoke", async (c) => {
     const revoked = await keyStore.revokeKey(c.req.param("id"), "web-ui");
     if (!revoked) return c.json({ error: "Active key not found" }, 404);
+    bus.emit("keys", revoked.id);
     return c.json({ key: revoked });
   });
 
@@ -552,8 +1005,31 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
   app.post("/api/hooks/:id/test", async (c) => {
     const hook = await notesStore.getDecryptedHook(c.req.param("id"));
     if (!hook) return c.json({ error: "Webhook not found" }, 404);
-    const result = await testWebhookEndpoint(hook.url, hook.bearer);
-    return c.json(result);
+    const result = await notesStore.testGlobalWebhook(c.req.param("id"));
+    return c.json(result, result.ok ? 200 : 400);
+  });
+
+  app.get("/api/webhooks/deliveries", async (c) => {
+    const okRaw = c.req.query("ok") ?? c.req.query("status");
+    const ok = okRaw === "true" || okRaw === "ok" ? true : okRaw === "false" || okRaw === "failed" ? false : undefined;
+    const deliveries = await notesStore.listDeliveries({
+      ok,
+      targetType: c.req.query("target_type") || c.req.query("targetType") || undefined,
+      targetId: c.req.query("target_id") || c.req.query("targetId") || undefined,
+      event: c.req.query("event") || undefined,
+      recordId: c.req.query("record_id") || c.req.query("recordId") || undefined,
+      limit: c.req.query("limit") ? Number(c.req.query("limit")) : 100,
+    });
+    return c.json({ deliveries });
+  });
+
+  app.post("/api/webhooks/deliveries/:id/retry", async (c) => {
+    try {
+      const delivery = await notesStore.retryDelivery(c.req.param("id"));
+      return c.json({ delivery });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Retry failed" }, 400);
+    }
   });
 
   // ---- Static Client UI (built Vite SPA) ----
@@ -582,6 +1058,17 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
     );
   }
 
+  const sweepMs = Number(process.env.OPEN_MCP_SLA_SWEEP_MS ?? 60_000);
+  const sweepTimer =
+    Number.isFinite(sweepMs) && sweepMs > 0
+      ? setInterval(() => {
+          void notesStore.sweepOverdue().catch(() => undefined);
+        }, sweepMs)
+      : undefined;
+  if (sweepTimer && typeof sweepTimer === "object" && "unref" in sweepTimer) {
+    sweepTimer.unref();
+  }
+
   return {
     app,
     db,
@@ -589,7 +1076,9 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
     oauthStore,
     notesStore,
     registry,
+    bus,
     async close() {
+      if (sweepTimer) clearInterval(sweepTimer);
       await db.close();
     },
   };

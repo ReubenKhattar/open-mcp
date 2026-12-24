@@ -9,6 +9,8 @@ export interface McpAuthIdentity {
   kind: "api_key" | "oauth" | "static_token";
   id: string;
   label: string;
+  /** Directory member bound to this API key, when configured. */
+  memberId?: string;
 }
 
 export interface McpCallContext {

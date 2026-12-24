@@ -19,6 +19,13 @@ function parseArgs(argv) {
   const opts = {
     label: "",
     group: "",
+    owner: "",
+    ownerHandle: "",
+    bot: "",
+    botHandle: "",
+    botRole: "",
+    botWebhook: "",
+    botSecret: "",
     port: "",
     baseUrl: "",
     dataDir: "",
@@ -36,6 +43,20 @@ function parseArgs(argv) {
     else if (arg.startsWith("--label=")) opts.label = arg.slice("--label=".length);
     else if (arg === "--group") opts.group = next();
     else if (arg.startsWith("--group=")) opts.group = arg.slice("--group=".length);
+    else if (arg === "--owner") opts.owner = next();
+    else if (arg.startsWith("--owner=")) opts.owner = arg.slice("--owner=".length);
+    else if (arg === "--owner-handle") opts.ownerHandle = next();
+    else if (arg.startsWith("--owner-handle=")) opts.ownerHandle = arg.slice("--owner-handle=".length);
+    else if (arg === "--bot") opts.bot = next();
+    else if (arg.startsWith("--bot=")) opts.bot = arg.slice("--bot=".length);
+    else if (arg === "--bot-handle") opts.botHandle = next();
+    else if (arg.startsWith("--bot-handle=")) opts.botHandle = arg.slice("--bot-handle=".length);
+    else if (arg === "--bot-role") opts.botRole = next();
+    else if (arg.startsWith("--bot-role=")) opts.botRole = arg.slice("--bot-role=".length);
+    else if (arg === "--bot-webhook") opts.botWebhook = next();
+    else if (arg.startsWith("--bot-webhook=")) opts.botWebhook = arg.slice("--bot-webhook=".length);
+    else if (arg === "--bot-secret") opts.botSecret = next();
+    else if (arg.startsWith("--bot-secret=")) opts.botSecret = arg.slice("--bot-secret=".length);
     else if (arg === "--port") opts.port = next();
     else if (arg.startsWith("--port=")) opts.port = arg.slice("--port=".length);
     else if (arg === "--base-url") opts.baseUrl = next();
@@ -56,7 +77,14 @@ Usage:
 
 Options:
   --label <name>       Label for the initial omcp_ API key (default: default-agent)
-  --group <name>       Optional starter assignment group to create (e.g. Engineering)
+  --owner <name>       Human owner seeded into the Directory (default: Owner)
+  --owner-handle <h>   Optional owner handle (auto-derived from owner name)
+  --bot <name>         Optional bot to onboard in the Directory
+  --bot-handle <h>     Optional bot handle (auto-derived from bot name)
+  --bot-role <role>    Optional bot role
+  --bot-webhook <url>  Optional bot webhook URL
+  --bot-secret <value> Optional bot webhook Bearer secret (never printed)
+  --group <name>       Optional assignment group (queues are optional; 1-to-1 handoffs use Directory members)
   --port <port>        Server port written to .env (default: 3000). If omitted and 3000 is busy, setup picks a free port.
   --base-url <url>     Public/LAN base URL written to .env (default: http://localhost:<port>)
   --data-dir <path>    PGlite storage directory (default: .open-mcp-data)
@@ -167,7 +195,14 @@ async function main() {
         : askedBaseUrl
     ).replace(/\/+$/, "");
     const label = opts.label || (await ask("Initial API key label (agent/client name)", "default-agent"));
-    const group = opts.group || (interactive ? await ask("Starter assignment group (optional, Enter to skip)", "") : "");
+    const owner = opts.owner || (interactive ? await ask("Directory owner name", "Owner") : "Owner");
+    const ownerHandle = opts.ownerHandle || "";
+    const bot = opts.bot || (interactive ? await ask("Onboard a bot now? Name (Enter to skip)", "") : "");
+    const botHandle = opts.botHandle || "";
+    const botRole = opts.botRole || (interactive && bot ? await ask("Bot role (optional)", "") : "");
+    const botWebhook = opts.botWebhook || (interactive && bot ? await ask("Bot webhook URL (optional)", "") : "");
+    const botSecret = opts.botSecret || (interactive && bot ? await ask("Bot webhook Bearer secret (optional)", "") : "");
+    const group = opts.group || (interactive ? await ask("Optional assignment group (Enter to skip)", "") : "");
     const dataDir = opts.dataDir || ".open-mcp-data";
 
     // 1. Create .env if missing (never overwrite an existing .env)
@@ -234,9 +269,28 @@ async function main() {
     try {
       await coreMod.runMigrations(db, [...coreMod.CORE_MIGRATIONS, ...notesMod.NOTES_MIGRATIONS]);
 
+      const notesStore = new notesMod.NotesStore(db, { hookSecret: effectiveHookKey });
+      const ownerMember = await notesStore.ensureOwnerMember({
+        name: owner.trim() || "Owner",
+        handle: ownerHandle.trim() || undefined,
+        role: "Owner",
+      });
+
+      let createdBot = null;
+      if (bot.trim()) {
+        createdBot = await notesStore.createMember({
+          name: bot.trim(),
+          handle: botHandle.trim() || undefined,
+          kind: "bot",
+          role: botRole.trim() || undefined,
+          webhookUrl: botWebhook.trim() || undefined,
+          webhookSecret: botSecret.trim() || undefined,
+          upsert: true,
+        });
+      }
+
       let createdGroup = null;
       if (group.trim()) {
-        const notesStore = new notesMod.NotesStore(db, { hookSecret: effectiveHookKey });
         const existing = await notesStore.findGroup(group.trim());
         if (existing) {
           createdGroup = { name: existing.name, status: "existing" };
@@ -247,10 +301,13 @@ async function main() {
       }
 
       const keyStore = new coreMod.ApiKeyStore(db);
+      const bindTarget = createdBot?.handle || label.trim();
+      const boundMember = bindTarget ? await notesStore.findMember(bindTarget) : null;
       const { key, token } = await keyStore.createKey({
         label: label.trim() || "default-agent",
         note: "Minted via pnpm run setup",
         createdBy: "setup-cli",
+        memberId: boundMember?.id ?? null,
       });
 
       const mcpUrl = `${effectiveBaseUrl}/mcp`;
@@ -274,9 +331,15 @@ async function main() {
       console.log("============================================================");
       console.log(`Database driver : ${db.driver}${db.driver === "pglite" ? ` (${resolvedDataDir})` : ""}`);
       console.log(`Env file        : ${envPath}${createdEnv ? " (created)" : " (existing)"}`);
+      console.log(`Directory owner : ${ownerMember.name} (@${ownerMember.handle})`);
+      if (createdBot) {
+        console.log(`Directory bot   : ${createdBot.name} (@${createdBot.handle})${createdBot.webhookUrl ? " · webhook set" : ""}`);
+      }
       if (createdGroup) {
         console.log(`Assignment group: ${createdGroup.name} (${createdGroup.status})`);
       }
+      console.log("Next            : onboard bots in Directory, then assign records with caller / assigned_to.");
+      console.log("Board UI        : Light/Dark/System theme, live SSE refresh, due dates, and parent/subtask links.");
       console.log(`Server port     : ${fileEnv.PORT || port}`);
       console.log(`Health check    : ${effectiveBaseUrl}/api/health`);
       console.log(`MCP endpoint    : ${mcpUrl}`);

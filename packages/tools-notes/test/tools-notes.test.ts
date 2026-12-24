@@ -38,41 +38,66 @@ describe("@open-mcp/tools-notes", () => {
     await db.close();
   });
 
-  it("registers all 31 expected MCP tools", () => {
+  it("registers all 56 expected MCP tools", () => {
     const names = registry.listDescriptors().map((t) => t.name).sort();
-    expect(names).toHaveLength(31);
+    expect(names).toHaveLength(56);
     const expected = [
+      "add_comment",
+      "add_group_member",
       "add_to_named_note",
+      "add_watcher",
       "append_to_note",
       "archive_project",
       "briefing",
       "capture",
       "claim",
       "complete",
+      "create_directory_member",
+      "create_global_webhook",
       "create_group",
       "create_note",
       "create_project",
+      "delete_directory_member",
+      "delete_global_webhook",
       "delete_group",
       "delete_note",
       "export_board",
       "get_note",
       "import_board",
       "leave_handoff",
+      "link_records",
+      "list_activity",
+      "list_directory",
+      "list_global_webhooks",
+      "list_group_members",
       "list_groups",
       "list_notes",
       "list_projects",
+      "list_record_links",
+      "list_subtasks",
+      "list_webhook_deliveries",
       "open_daily_note",
       "open_tasks",
       "pickup",
       "read_note",
       "recall",
+      "remove_group_member",
+      "remove_watcher",
       "reopen_note",
       "restore_note",
+      "retry_webhook_delivery",
       "search_notes",
       "set_project",
       "set_tags",
+      "sweep_overdue",
+      "test_directory_webhook",
+      "test_global_webhook",
+      "test_group_webhook",
+      "unlink_records",
+      "update_directory_member",
       "update_group",
       "update_note",
+      "update_project",
     ].sort();
     expect(names).toEqual(expected);
   });
@@ -120,6 +145,7 @@ describe("@open-mcp/tools-notes", () => {
     expect(note?.project).toBe("Platform Core");
     expect(note?.audience).toBe("Backend Team");
     expect(note?.source).toBe("Agent Alpha");
+    expect(note?.priority).toBe("normal");
 
     // Pickup -> Claim -> Complete -> Reopen lifecycle
     const picked = await registry.callTool("pickup", { project: "Platform Core" }, ctxBotB);
@@ -172,10 +198,11 @@ describe("@open-mcp/tools-notes", () => {
   it("supports note CRUD, search, daily notes, trash/restore, and export/import", async () => {
     const created = await registry.callTool(
       "create_note",
-      { title: "Architecture Plan", body: "Initial draft\n- [ ] Review schema", project: "Docs", tags: ["rfc"] },
+      { title: "Architecture Plan", body: "Initial draft\n- [ ] Review schema", project: "Docs", tags: ["rfc"], priority: "high" },
       ctxBotA,
     );
     const id = created.target!;
+    expect((await store.getNoteById(id))?.priority).toBe("high");
 
     await registry.callTool("append_to_note", { id, text: "Added section 2." }, ctxBotA);
     await registry.callTool("add_to_named_note", { name: "Architecture Plan", text: "Added section 3." }, ctxBotA);

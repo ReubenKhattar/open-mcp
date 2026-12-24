@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { Plus, Send, Trash2, Webhook } from "lucide-react";
 import { apiFetch, type NoteHookRecord } from "../api";
 
 export function WebhooksTab() {
@@ -36,7 +37,7 @@ export function WebhooksTab() {
       setName("");
       setUrl("");
       setBearer("");
-      setNotice("Webhook saved with AES-256-GCM encrypted bearer.");
+      setNotice("Webhook saved.");
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to save webhook");
@@ -67,23 +68,26 @@ export function WebhooksTab() {
 
   return (
     <div>
+      <div className="page-head">
+        <div>
+          <h2>Webhooks</h2>
+          <p>Global notifications fire when records are created, updated, or completed.</p>
+        </div>
+      </div>
       {error && <div className="error-banner">{error}</div>}
       {notice && <div className="success-banner">{notice}</div>}
 
       <div className="card">
-        <h2>Global Webhooks</h2>
-        <p className="muted">
-          Global webhooks receive JSON notifications whenever any note or handoff is created, updated, or completed. For group-specific routing, configure a webhook on an Assignment Group.
-        </p>
+        <h2><Webhook size={16} /> Add Webhook</h2>
         <form onSubmit={handleAdd}>
           <div className="row">
             <div className="field">
               <label>Name</label>
-              <input value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Slack Relay" required />
+              <input value={name} onChange={(e) => setName(e.target.value)} required />
             </div>
             <div className="field" style={{ flex: 2 }}>
-              <label>Webhook URL</label>
-              <input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://example.com/webhook" required />
+              <label>URL</label>
+              <input value={url} onChange={(e) => setUrl(e.target.value)} required />
             </div>
             <div className="field">
               <label>Environment</label>
@@ -95,57 +99,44 @@ export function WebhooksTab() {
             </div>
           </div>
           <div className="row space-between">
-            <input
-              type="password"
-              value={bearer}
-              onChange={(e) => setBearer(e.target.value)}
-              placeholder="Optional Bearer Secret (encrypted at rest)"
-              style={{ flex: 1, minWidth: 200 }}
-            />
-            <button type="submit">Add Webhook</button>
+            <input type="password" value={bearer} onChange={(e) => setBearer(e.target.value)} placeholder="Optional bearer secret" style={{ flex: 1 }} />
+            <button type="submit"><Plus size={14} /> Add Webhook</button>
           </div>
         </form>
       </div>
 
-      <div className="card">
-        <h2>Configured Webhooks</h2>
-        {hooks.length === 0 ? (
-          <p className="muted">No global webhooks configured.</p>
-        ) : (
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>Name</th>
-                  <th>URL</th>
-                  <th>Env</th>
-                  <th>Secret</th>
-                  <th />
+      <div className="table-panel">
+        <div className="table-wrap">
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>URL</th>
+                <th>Env</th>
+                <th>Secret</th>
+                <th />
+              </tr>
+            </thead>
+            <tbody>
+              {hooks.length === 0 ? (
+                <tr><td colSpan={5} className="muted">No global webhooks configured.</td></tr>
+              ) : hooks.map((h) => (
+                <tr key={h.id}>
+                  <td><strong>{h.name}</strong></td>
+                  <td className="muted">{h.url}</td>
+                  <td><span className="pill">{h.environment}</span></td>
+                  <td>{h.hasBearer ? <span className="pill ok">Encrypted</span> : <span className="muted">None</span>}</td>
+                  <td>
+                    <div className="row">
+                      <button type="button" className="secondary sm" onClick={() => void handleTest(h.id)}><Send size={12} /> Test</button>
+                      <button type="button" className="danger sm" onClick={() => void handleDelete(h.id)}><Trash2 size={12} /> Delete</button>
+                    </div>
+                  </td>
                 </tr>
-              </thead>
-              <tbody>
-                {hooks.map((h) => (
-                  <tr key={h.id}>
-                    <td><strong>{h.name}</strong></td>
-                    <td className="muted" style={{ wordBreak: "break-all" }}>{h.url}</td>
-                    <td><span className="pill">{h.environment}</span></td>
-                    <td>{h.hasBearer ? <span className="pill ok">Encrypted</span> : <span className="muted">None</span>}</td>
-                    <td>
-                      <div className="row">
-                        <button type="button" className="secondary sm" onClick={() => handleTest(h.id)}>
-                          Test
-                        </button>
-                        <button type="button" className="danger sm" onClick={() => handleDelete(h.id)}>
-                          Delete
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
+              ))}
+            </tbody>
+          </table>
+        </div>
       </div>
     </div>
   );

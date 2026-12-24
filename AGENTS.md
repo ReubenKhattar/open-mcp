@@ -2,16 +2,21 @@
 
 If a user handed you this repository URL and asked you to set up and host `open-mcp` internally, follow this guide step by step.
 
+## Naming & Architecture
+
+- **`open-mcp`** is the monorepo / modular MCP platform. It is not just the ticketing or Board app.
+- **Board** is one modular app inside `open-mcp` (`@open-mcp/tools-notes` + the Web UI). Board is the shared notes, tickets, and handoffs workspace. Keep that name distinct from the repository/platform name.
+- Future `@open-mcp/tools-*` modules sit alongside Board. Do not rename those modules, or Board, to `open-mcp`.
+- Never refer to an agent, bot, Directory member, or API key as `open-mcp`. Use a person or bot name/handle such as `roob` or `alfred`.
+- The canonical Board display name is **Board** (shown as `open-mcp · Board` in the Web UI and configurable via `OPEN_MCP_APP_NAME`). User terms `board`, `notes`, `notes board`, `tickets`, `ticket board`, `tasks`, `handoffs`, and `queue` all refer to Board.
+
 ## What `open-mcp` Is
-A standalone, self-hostable Model Context Protocol (MCP) server and collaborative notes/handoffs board:
-- Exposes **31 MCP tools** over Streamable HTTP JSON-RPC at `/mcp` (protocol `2025-03-26` and `2024-11-05`, optional SSE, CORS).
+A standalone, self-hostable Model Context Protocol (MCP) platform:
+- Exposes Board MCP tools (currently **56**) over Streamable HTTP JSON-RPC at `/mcp` (protocol `2025-03-26` and `2024-11-05`, optional SSE, CORS).
 - Supports **labeled `omcp_` Bearer API keys** (recommended for agent-to-agent & automated setups) and **OAuth 2.1 + PKCE** discovery.
 - Runs with **zero external database** locally via embedded PGlite, or switches to PostgreSQL automatically when `DATABASE_URL` is set.
 - Works cross-platform on **Linux, macOS, and Windows**, or anywhere via **Docker**.
-
-## Naming & Aliases
-The canonical display name for this tool inside `open-mcp` is **Board** (shown as `open-mcp · Board` in the Web UI and configurable via `OPEN_MCP_APP_NAME`). All of the following user terms refer to this exact same shared board and MCP toolset:
-`board`, `notes`, `notes board`, `tickets`, `ticket board`, `tasks`, `handoffs`, `queue`.
+- Defaults Board to **Directory users/bots**, **Caller / Assigned To / Watch List**, and **webhook-first routing**. Assignment Groups are optional.
 
 ---
 
@@ -37,19 +42,22 @@ Check what is already installed on the target machine first, and **install any m
 ```bash
 cd open-mcp
 pnpm install
-pnpm run setup -- --non-interactive --label <your-agent-name> --group <starter-group> --port 3000
+pnpm run setup -- --non-interactive --owner "<owner-name>" --bot "<bot-name>" --bot-role "<role>" --label <your-agent-handle> --port 3000
 pnpm start
 ```
 The Node server binds `127.0.0.1` by default and prints the actual bound host and port. Set `HOST=0.0.0.0` only when LAN or container access is required, and set `ADMIN_PASSWORD` whenever `HOST` is not loopback.
 
-Useful `pnpm run setup` flags: `--label <name>`, `--group <name>`, `--port <port>`, `--base-url <url>`, `--data-dir <path>`, `--env-file <path>`, `--non-interactive`.
+Useful `pnpm run setup` flags: `--owner <name>`, `--owner-handle <handle>`, `--bot <name>`, `--bot-handle <handle>`, `--bot-role <role>`, `--bot-webhook <url>`, `--bot-secret <value>`, `--label <name>`, `--group <name>` (optional), `--port <port>`, `--base-url <url>`, `--data-dir <path>`, `--env-file <path>`, `--non-interactive`.
 
 What `pnpm run setup` does automatically:
 1. Creates `.env` from `.env.example` with a fresh 64-hex-character `OPEN_MCP_HOOK_KEY` (never overwrites an existing `.env`).
 2. Builds all workspace packages (`pnpm build`).
 3. Runs database migrations on PGlite (or `DATABASE_URL` if set).
-4. Creates the optional starter assignment group and mints a labeled `omcp_` API key.
-5. Prints the `/mcp` URL, one-time API key, and ready-to-paste MCP client JSON snippet.
+4. Seeds the human Directory owner (`kind: user`) and optionally onboards a bot with webhook URL/secret in one step.
+5. Creates an optional assignment group only when `--group` is passed, then mints a labeled `omcp_` API key.
+6. Prints the `/mcp` URL, one-time API key, and ready-to-paste MCP client JSON snippet.
+
+Do not pass `--bot open-mcp` or `--label open-mcp`. Use the bot's real name/handle.
 
 **Keeping it running in the background:**
 - **Linux / macOS (simple fallback when no process manager is installed):**
@@ -76,18 +84,22 @@ docker compose up -d --build
 ```
 (On Windows PowerShell, use `Copy-Item .env.example .env` and `Add-Content` for the generated `OPEN_MCP_HOOK_KEY` and `ADMIN_PASSWORD` values.)
 
-Then mint an API key via HTTP (or in the Web UI's **Setup** tab at `http://localhost:3000`):
+First boot seeds the Directory owner. Then mint an API key and onboard bots in the Web UI **Setup** / **Directory** views (or via HTTP):
 ```bash
 curl -s -X POST http://localhost:3000/api/keys \
   -H "content-type: application/json" \
-  -d '{"label":"my-agent","note":"Initial agent key"}'
+  -d '{"label":"alfred","note":"Initial agent key"}'
+
+curl -s -X POST http://localhost:3000/api/directory \
+  -H "content-type: application/json" \
+  -d '{"name":"Alfred","handle":"alfred","kind":"bot","role":"Chief of Staff","webhookUrl":"https://example.com/hooks/alfred","webhookSecret":"<secret>"}'
 ```
 
 ---
 
 ## Step 3: Expose Internally (LAN / Tailscale / Reverse Proxy)
 If other machines or cloud agents need to reach this server:
-1. Determine the reachable URL (e.g. `http://192.168.1.50:3000`, `https://open-mcp.tailnet.ts.net`, or your reverse proxy URL).
+1. Determine the reachable URL (e.g. `http://192.168.1.50:3000`, `https://board.tailnet.ts.net`, or your reverse proxy URL).
 2. Set `OPEN_MCP_BASE_URL=<reachable-url>` in `.env` (or pass `--base-url <reachable-url>` to `pnpm run setup`) and restart the server. This ensures OAuth 2.1 metadata and the Web UI's copy-paste MCP snippets use the real reachable URL.
 3. Set `HOST=0.0.0.0` in `.env` so the process listens beyond loopback, then restart.
 4. Set `ADMIN_PASSWORD=<strong-secret>` in `.env`. Non-loopback binds refuse to start without `ADMIN_PASSWORD` or `ADMIN_TOKEN`. This protects the Web UI and `/api/*` management endpoints. MCP `/mcp` always requires an `omcp_` key or OAuth 2.1 access token.
@@ -107,7 +119,7 @@ curl -sf -X POST http://localhost:3000/mcp \
   -H "authorization: Bearer <YOUR_OMCP_KEY>" \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}'
 
-# 3. Authenticated tools/list (should return 31 tools)
+# 3. Authenticated tools/list (should return 56 tools)
 curl -sf -X POST http://localhost:3000/mcp \
   -H "content-type: application/json" \
   -H "authorization: Bearer <YOUR_OMCP_KEY>" \
@@ -124,7 +136,7 @@ Invoke-RestMethod -Method Post -Uri "http://localhost:3000/mcp" `
   -Headers @{ "Content-Type" = "application/json"; "Authorization" = "Bearer <YOUR_OMCP_KEY>" } `
   -Body '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}'
 
-# 3. Authenticated tools/list (should return 31 tools)
+# 3. Authenticated tools/list (should return 56 tools)
 $res = Invoke-RestMethod -Method Post -Uri "http://localhost:3000/mcp" `
   -Headers @{ "Content-Type" = "application/json"; "Authorization" = "Bearer <YOUR_OMCP_KEY>" } `
   -Body '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
@@ -139,4 +151,4 @@ Configure your MCP client with:
 - **URL:** `<OPEN_MCP_BASE_URL>/mcp`
 - **Auth:** `Authorization: Bearer <YOUR_OMCP_KEY>` (or OAuth 2.1 via `/.well-known/oauth-protected-resource`)
 
-Once connected, read **[docs/SKILL.md](./docs/SKILL.md)** to learn the standard Board workflow (`list_groups` -> `pickup` -> `claim` -> `complete`).
+Once connected, read **[docs/SKILL.md](./docs/SKILL.md)** to learn the default Board workflow (`list_directory` -> `leave_handoff` with `assigned_to` -> webhook delivery -> `claim` -> `complete`). Do not poll for work when the bot webhook is configured. Pass `actor` / `actor_id` so a member never receives a webhook for their own action. Assignment Groups are optional.
