@@ -1,14 +1,17 @@
 import { useEffect, useState } from "react";
 import { Archive, RotateCcw, Save, Trash2, X } from "lucide-react";
-import type { AssignmentGroup, BoardNote, NoteKind, NotePriority, ProjectRecord } from "../api";
-import { displayStatus, formatStamp, shortId, toggleChecklistLine } from "../lib/display";
+import type { AssignmentGroup, BoardNote, DirectoryMember, NoteKind, NotePriority, ProjectRecord } from "../api";
+import { displayStatus, formatStamp, memberName, shortId, toggleChecklistLine } from "../lib/display";
 import { MarkdownView } from "../lib/markdown";
-import { GroupPill, KindPill, PriorityPill, ProjectPill, StatusPill } from "./Pills";
+import { MemberSelect, WatchListPicker } from "./MemberSelect";
+import { GroupPill, KindPill, MemberPill, PriorityPill, ProjectPill, StatusPill } from "./Pills";
 
 export function RecordDrawer({
   note,
   projects,
   groups,
+  members,
+  actorId,
   onClose,
   onPatch,
   onTrash,
@@ -18,16 +21,19 @@ export function RecordDrawer({
   note: BoardNote;
   projects: ProjectRecord[];
   groups: AssignmentGroup[];
+  members: DirectoryMember[];
+  actorId: string;
   onClose: () => void;
   onPatch: (id: string, patch: Record<string, unknown>) => Promise<void>;
   onTrash: (note: BoardNote) => Promise<void>;
   onRestore: (note: BoardNote) => Promise<void>;
-  onFilter: (patch: Partial<{ project: string; group: string; kind: string; status: string; priority: string; tag: string }>) => void;
+  onFilter: (patch: Partial<{ project: string; group: string; kind: string; status: string; priority: string; tag: string; callerId: string; assignedToId: string }>) => void;
 }) {
   const [editing, setEditing] = useState(false);
   const [title, setTitle] = useState(note.title);
   const [body, setBody] = useState(note.body);
   const [tagsText, setTagsText] = useState(note.tags.join(", "));
+  const [comment, setComment] = useState("");
   const [confirmTrash, setConfirmTrash] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -38,14 +44,19 @@ export function RecordDrawer({
     setTagsText(note.tags.join(", "));
     setEditing(false);
     setConfirmTrash(false);
+    setComment("");
     setError("");
   }, [note.id, note.updatedAt, note.title, note.body, note.tags]);
+
+  async function patch(fields: Record<string, unknown>) {
+    await onPatch(note.id, { ...fields, actor_id: actorId || undefined });
+  }
 
   async function saveEdits() {
     setSaving(true);
     setError("");
     try {
-      await onPatch(note.id, {
+      await patch({
         title,
         body,
         tags: tagsText.split(",").map((t) => t.trim()).filter(Boolean),
@@ -60,7 +71,7 @@ export function RecordDrawer({
 
   async function toggleCheck(index: number) {
     const next = toggleChecklistLine(note.body, index);
-    await onPatch(note.id, { body: next });
+    await patch({ body: next });
   }
 
   const status = displayStatus(note);
@@ -82,6 +93,8 @@ export function RecordDrawer({
               <StatusPill status={status} onClick={() => onFilter({ status })} />
               <PriorityPill priority={note.priority || "normal"} onClick={() => onFilter({ priority: note.priority || "normal" })} />
               <ProjectPill name={note.project} onClick={() => onFilter({ project: note.project })} />
+              <MemberPill name={memberName(note.caller, note.source)} kind={note.caller?.kind} onClick={() => note.callerId && onFilter({ callerId: note.callerId })} />
+              <MemberPill name={memberName(note.assignedTo, note.claimedBy) || "Unassigned"} kind={note.assignedTo?.kind} onClick={() => note.assignedToId && onFilter({ assignedToId: note.assignedToId })} />
               <GroupPill name={note.audience} onClick={() => onFilter({ group: note.audience })} />
             </div>
           </div>
@@ -99,13 +112,15 @@ export function RecordDrawer({
                 value={status}
                 onChange={(e) => {
                   const next = e.target.value;
-                  if (next === "in_progress") void onPatch(note.id, { status: "in_progress", claimedBy: note.claimedBy || "web-ui" });
-                  else if (next === "done") void onPatch(note.id, { status: "done" });
-                  else void onPatch(note.id, { status: "open", claimedBy: "" });
+                  if (next === "in_progress") void patch({ status: "in_progress", assignedToId: note.assignedToId || actorId, claimedBy: note.claimedBy || "web-ui" });
+                  else if (next === "done") void patch({ status: "done" });
+                  else if (next === "blocked") void patch({ status: "blocked" });
+                  else void patch({ status: "open" });
                 }}
               >
                 <option value="open">Open</option>
                 <option value="in_progress">In Progress</option>
+                <option value="blocked">Blocked</option>
                 <option value="done">Done</option>
               </select>
             </div>
@@ -113,7 +128,7 @@ export function RecordDrawer({
               <label>Priority</label>
               <select
                 value={note.priority || "normal"}
-                onChange={(e) => void onPatch(note.id, { priority: e.target.value as NotePriority })}
+                onChange={(e) => void patch({ priority: e.target.value as NotePriority })}
               >
                 <option value="low">Low</option>
                 <option value="normal">Normal</option>
@@ -123,22 +138,19 @@ export function RecordDrawer({
             </div>
             <div className="meta-block">
               <label>Kind</label>
-              <select value={note.kind} onChange={(e) => void onPatch(note.id, { kind: e.target.value as NoteKind })}>
+              <select value={note.kind} onChange={(e) => void patch({ kind: e.target.value as NoteKind })}>
                 <option value="note">Note</option>
                 <option value="task">Task</option>
                 <option value="handoff">Handoff</option>
               </select>
             </div>
             <div className="meta-block">
-              <label>Assigned / Claimed By</label>
-              <input
-                defaultValue={note.claimedBy}
-                key={`${note.id}-claimed-${note.claimedBy}`}
-                placeholder="Unassigned"
-                onBlur={(e) => {
-                  if (e.target.value !== note.claimedBy) void onPatch(note.id, { claimedBy: e.target.value });
-                }}
-              />
+              <label>Caller</label>
+              <MemberSelect members={members} value={note.callerId} onChange={(id) => void patch({ callerId: id })} placeholder="No caller" />
+            </div>
+            <div className="meta-block">
+              <label htmlFor="drawer-assigned">Assigned To</label>
+              <MemberSelect id="drawer-assigned" members={members} value={note.assignedToId} onChange={(id) => void patch({ assignedToId: id, claimedBy: members.find((m) => m.id === id)?.name ?? "" })} />
             </div>
             <div className="meta-block">
               <label>Project</label>
@@ -147,7 +159,7 @@ export function RecordDrawer({
                 defaultValue={note.project}
                 key={`${note.id}-project-${note.project}`}
                 onBlur={(e) => {
-                  if (e.target.value !== note.project) void onPatch(note.id, { project: e.target.value });
+                  if (e.target.value !== note.project) void patch({ project: e.target.value });
                 }}
               />
               <datalist id="drawer-projects">
@@ -155,18 +167,18 @@ export function RecordDrawer({
               </datalist>
             </div>
             <div className="meta-block">
-              <label>Assignment Group</label>
-              <input
-                list="drawer-groups"
-                defaultValue={note.audience}
-                key={`${note.id}-group-${note.audience}`}
-                onBlur={(e) => {
-                  if (e.target.value !== note.audience) void onPatch(note.id, { audience: e.target.value });
-                }}
-              />
-              <datalist id="drawer-groups">
-                {groups.map((g) => <option key={g.id} value={g.name} />)}
-              </datalist>
+              <label>Assignment Group (optional)</label>
+              <select
+                value={note.audience}
+                onChange={(e) => void patch({ audience: e.target.value })}
+              >
+                <option value="">No group</option>
+                {groups.map((g) => <option key={g.id} value={g.name}>{g.name}</option>)}
+              </select>
+            </div>
+            <div className="meta-block" style={{ gridColumn: "1 / -1" }}>
+              <label>Watch List</label>
+              <WatchListPicker members={members} value={note.watchList} onChange={(ids) => void patch({ watchList: ids })} />
             </div>
           </div>
 
@@ -208,6 +220,21 @@ export function RecordDrawer({
             </div>
           )}
 
+          <div className="field" style={{ marginTop: 16 }}>
+            <label>Work note / comment</label>
+            <textarea value={comment} onChange={(e) => setComment(e.target.value)} placeholder="Add a work note. Caller and Watch List are notified unless you are the actor." />
+            <button
+              type="button"
+              className="secondary sm"
+              disabled={!comment.trim()}
+              onClick={() => {
+                void patch({ comment }).then(() => setComment(""));
+              }}
+            >
+              Add comment
+            </button>
+          </div>
+
           <div className="card" style={{ marginTop: 16, marginBottom: 0 }}>
             <h3>Record metadata</h3>
             <div className="muted">ID: {note.id}</div>
@@ -221,21 +248,24 @@ export function RecordDrawer({
 
         <div className="drawer-actions">
           {note.kind !== "note" && status !== "in_progress" && status !== "done" && (
-            <button type="button" className="secondary" onClick={() => void onPatch(note.id, { status: "in_progress", claimedBy: note.claimedBy || "web-ui" })}>
+            <button type="button" className="secondary" onClick={() => void patch({ status: "in_progress", assignedToId: note.assignedToId || actorId })}>
               Claim
             </button>
           )}
           {status !== "done" && (
-            <button type="button" onClick={() => void onPatch(note.id, { status: "done" })}>Complete</button>
+            <button type="button" onClick={() => void patch({ status: "done" })}>Complete</button>
           )}
-          {(status === "done" || status === "in_progress") && (
-            <button type="button" className="secondary" onClick={() => void onPatch(note.id, { status: "reopen" })}>
+          {status !== "blocked" && status !== "done" && (
+            <button type="button" className="secondary" onClick={() => void patch({ status: "blocked" })}>Block</button>
+          )}
+          {(status === "done" || status === "in_progress" || status === "blocked") && (
+            <button type="button" className="secondary" onClick={() => void patch({ status: "reopen" })}>
               <RotateCcw size={14} /> Reopen
             </button>
           )}
-          {note.claimedBy && (
-            <button type="button" className="secondary" onClick={() => void onPatch(note.id, { claimedBy: "" })}>
-              Unclaim
+          {note.assignedToId && (
+            <button type="button" className="secondary" onClick={() => void patch({ assignedToId: "", claimedBy: "" })}>
+              Unassign
             </button>
           )}
           {note.trashedAt ? (

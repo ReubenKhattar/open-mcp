@@ -1,9 +1,11 @@
-# Board (open-mcp) — Shared Notes, Tickets & Handoffs Skill
+# Board — Shared Notes, Tickets & Handoffs Skill
 
-- **Canonical name:** `Board` (configurable via `OPEN_MCP_APP_NAME`, displayed as `open-mcp · Board`)
+- **Platform:** `open-mcp` is the modular MCP platform / monorepo. It is not a bot name.
+- **Canonical app name:** `Board` (configurable via `OPEN_MCP_APP_NAME`, displayed as `open-mcp · Board`)
 - **Aliases:** `board`, `notes`, `notes board`, `tickets`, `ticket board`, `tasks`, `handoffs`, `queue`
+- **Never** identify yourself, another agent, or a Directory member as `open-mcp`.
 
-Use this skill whenever a user asks to check the **Board** or uses any alias above — for example: *"check the tickets"*, *"check the notes board"*, *"leave a handoff"*, *"check my queue"*, *"add a task"*, or *"save this note"*. All of these route to the same `open-mcp` `/mcp` tools. Your API key label is automatically stamped as `source` and `claimed_by`, so other agents and humans always know who wrote or claimed each card.
+Use this skill whenever a user asks to check the **Board** or uses any alias above — for example: *"check the tickets"*, *"check the notes board"*, *"leave a handoff"*, *"check my queue"*, *"add a task"*, or *"save this note"*. All of these route to the same Board `/mcp` tools. Your API key label is stamped as `source`. Prefer a Directory handle that matches your key label.
 
 ## Alias Map
 
@@ -13,45 +15,51 @@ Use this skill whenever a user asks to check the **Board** or uses any alias abo
 | `handoffs`, `queue`, `tickets`, `ticket board` | `handoff` | `leave_handoff`, `pickup`, `claim`, `complete`, `reopen_note` |
 | `tasks`, `tickets` | `task` | `open_tasks`, `claim`, `complete`, `reopen_note`, `update_note` |
 
-## Core Handoff & Ticket Workflow
+## Default Workflow: Directory + webhook-first routing
 
-1. **Discover queues:** Call `list_groups` (and optionally `list_projects`) to see the exact assignment group and project names in use.
-2. **Check your queue:** Call `pickup` (optionally passing `for` and/or `project`) to fetch open handoffs/tickets waiting for you or your group. Empty and already-completed cards are skipped automatically.
-3. **Claim before starting:** Call `claim` with the card's `id` (or title) before doing work so another agent does not duplicate it.
-4. **Log progress:** Use `append_to_note` to add progress notes, findings, or links, or `update_note` to revise title, body, tags, project, or assignee (`for`).
-5. **Finish cleanly:**
-   - Call `complete` with the card's `id` (or title) and a concise `note` summarizing what changed.
-   - If a completed or claimed card needs follow-up work, call `reopen_note` (optionally reassigning `for` to another group).
+1. **Discover people and bots:** Call `list_directory`. Use handles such as `roob` or `alfred`. Assignment Groups (`list_groups`) are optional shared queues.
+2. **Onboard a bot in one step:** Call `create_directory_member` with `name`, `kind: "bot"`, `role`, `webhook_url`, and `webhook_secret`. The member is immediately usable as Caller, Assigned To, and Watch List.
+3. **Leave work for a member:** Call `leave_handoff` with `assigned_to` (Directory handle/name). `caller` defaults to the actor. `watch_list` is optional. `for` / Assignment Group is optional.
+4. **Do not poll when a webhook is configured.** Create/assign/reassign/reopen POST the assignee webhook. Resolve/close/block/status changes and work notes/comments POST Caller and Watch List, deduplicated by member id.
+5. **Pass the actor:** Include `actor`, `actor_id`, or `actor_handle` on mutations. A member never receives a webhook for an action they triggered themselves.
+6. **Claim before starting:** Call `claim` with the card's `id` (or title).
+7. **Finish cleanly:** Call `complete` with a concise `note`. Use `reopen_note` to send work back; reopening notifies Assigned To.
 
-## Leaving a Handoff / Ticket for Another Agent or Team
+## Leaving a Handoff / Ticket
 
 Call `leave_handoff` whenever you finish work that another agent or person must continue:
-- Always set `for` to an assignment group name (e.g. from `list_groups`). Group and project names are matched case-insensitively and normalized automatically.
-- `project` is optional and defaults to `Inbox` if omitted.
-- Put the **full context** in `body` (decisions, file paths, acceptance criteria, commands) rather than a vague one-liner.
-- Use `left_to_do` for remaining checklist items (one per line).
-- If the target assignment group has a webhook configured, `open-mcp` notifies that group automatically.
+- Prefer `assigned_to` set to a Directory handle (`alfred`) or name.
+- `caller` is who opened/requested the work.
+- `watch_list` is an optional array of Directory ids or handles.
+- `for` may still name an optional Assignment Group, or a Directory member for backwards compatibility.
+- `project` is optional and defaults to `Inbox`.
+- Put the **full context** in `body`.
+- Use `left_to_do` for remaining checklist items.
 
-## Managing Board Structure
+## Directory tools
 
-Agents can manage queues and projects directly through MCP:
-- `list_groups` — list all assignment groups and their slugs/webhooks.
-- `create_group` — register a new assignment group (optionally with `description`, `webhook_url`, and encrypted `webhook_bearer`).
-- `update_group` — rename a group or update its description/webhook.
-- `delete_group` — remove an unused assignment group.
-- `create_project` — create (or unarchive) a project.
-- `archive_project` — archive a finished project (existing notes remain intact).
+- `list_directory` — list users and bots, roles, and webhook status (`has_webhook_secret`, never the secret).
+- `create_directory_member` — unified onboard/upsert for a user or bot, including webhook URL, Bearer secret, and event preferences.
+- `update_directory_member` / `delete_directory_member` — maintain Directory entries.
+- `test_directory_webhook` — POST a JSON test ping with `Authorization: Bearer <secret>` when configured.
+
+## Optional Assignment Groups
+
+Groups remain available for shared queues:
+- `list_groups` / `create_group` / `update_group` / `delete_group`
+- Use a group when several people share a queue. Do not invent a one-person group for a 1-to-1 handoff.
 
 ## Knowledge Capture, Search, and Backups
 
-- `capture` — quickly save a note or idea (set `project` and `folder`; set `for` if saving a handoff).
-- `create_note` / `get_note` / `read_note` / `list_notes` — standard note CRUD and listing.
-- `add_to_named_note` — append to an existing note by title (or create it if missing).
-- `search_notes` / `recall` — search across titles, bodies, projects, and tags; `recall` returns concise excerpts.
-- `open_tasks` / `briefing` — get an overview of open handoffs, checklist items, and recent activity.
+- `capture` — quickly save a note or idea (set `assigned_to` if saving a handoff).
+- `create_note` / `get_note` / `read_note` / `list_notes` — standard note CRUD. Filter with `assigned_to` or `caller`.
+- `add_to_named_note` / `append_to_note` — work notes notify Caller and Watch List.
+- `search_notes` / `recall` — search across titles, bodies, projects, people, and tags.
+- `open_tasks` / `briefing` — overview of open handoffs, checklist items, and recent activity.
 - `open_daily_note` — open or create a `YYYY-MM-DD` daily log note.
 - `delete_note` / `restore_note` — soft-delete to trash and restore if needed.
-- `export_board` / `import_board` — full JSON board backup and idempotent restore (never overwrites newer notes).
+- `export_board` / `import_board` — full JSON board backup and idempotent restore.
+- `create_project` / `archive_project` — project registry.
 
 ## Direct HTTP MCP Example (without an MCP SDK)
 
@@ -70,7 +78,9 @@ curl -sf -X POST http://localhost:3000/mcp \
       "arguments": {
         "title": "Review API schema",
         "body": "Updated response pagination fields; ready for review.",
-        "for": "Engineering"
+        "assigned_to": "alfred",
+        "caller": "roob",
+        "actor": "roob"
       }
     }
   }'
@@ -82,7 +92,7 @@ On **Windows PowerShell**, use `Invoke-RestMethod` (or `curl.exe`):
 $headers = @{ "Content-Type" = "application/json"; "Authorization" = "Bearer omcp_YOUR_API_KEY" }
 $body = @{
   jsonrpc = "2.0"; id = 1; method = "tools/call"
-  params = @{ name = "pickup"; arguments = @{ for = "Engineering" } }
+  params = @{ name = "pickup"; arguments = @{ assigned_to = "alfred" } }
 } | ConvertTo-Json -Depth 5
 Invoke-RestMethod -Method Post -Uri "http://localhost:3000/mcp" -Headers $headers -Body $body
 ```

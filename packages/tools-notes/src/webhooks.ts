@@ -1,5 +1,5 @@
 import { isSealedSecret, openSecret, sealSecret } from "@open-mcp/core";
-import type { NoteNotice } from "./types.js";
+import type { MemberWebhookPayload, NoteNotice } from "./types.js";
 
 const DEV_FALLBACK_HOOK_KEY = "open-mcp-local-dev-hook-encryption-key";
 
@@ -114,4 +114,46 @@ export async function testWebhookEndpoint(url: string, bearer: string): Promise<
       text: err instanceof Error ? `Webhook request failed: ${err.message}` : "Webhook request failed.",
     };
   }
+}
+
+export async function postMemberWebhook(
+  url: string,
+  bearer: string,
+  payload: MemberWebhookPayload,
+): Promise<{ ok: boolean; status?: number; latencyMs: number; text: string }> {
+  const started = Date.now();
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...(bearer ? { authorization: `Bearer ${bearer}` } : {}),
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(8000),
+    });
+    const latencyMs = Date.now() - started;
+    return {
+      ok: res.ok,
+      status: res.status,
+      latencyMs,
+      text: `Webhook responded with HTTP ${res.status} in ${latencyMs}ms.`,
+    };
+  } catch (err) {
+    const latencyMs = Date.now() - started;
+    return {
+      ok: false,
+      latencyMs,
+      text: err instanceof Error ? `Webhook request failed: ${err.message}` : "Webhook request failed.",
+    };
+  }
+}
+
+export async function dispatchMemberWebhooks(
+  deliveries: { url: string; bearer: string; payload: MemberWebhookPayload }[],
+): Promise<void> {
+  if (deliveries.length === 0) return;
+  await Promise.all(
+    deliveries.map((item) => postMemberWebhook(item.url, item.bearer, item.payload).catch(() => undefined)),
+  );
 }

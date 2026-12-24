@@ -6,9 +6,10 @@ import {
   type McpToolModule,
   type McpToolResult,
 } from "@open-mcp/core";
+import { parseWatchList, parseWebhookEvents } from "./directory.js";
 import { alreadyShipped, namesPerson, normalizeTags, slugify, titleScore } from "./match.js";
 import type { NotesStore } from "./store.js";
-import type { BoardNote } from "./types.js";
+import type { BoardNote, MutationActorInput } from "./types.js";
 
 type Args = Record<string, unknown>;
 
@@ -50,12 +51,22 @@ function waitingOn(note: BoardNote): boolean {
   return Boolean(note.body.trim()) && !alreadyShipped(note);
 }
 
+function memberLabel(note: BoardNote, which: "caller" | "assignedTo"): string {
+  const member = which === "caller" ? note.caller : note.assignedTo;
+  if (member) return `${member.name} (@${member.handle})`;
+  if (which === "assignedTo") return note.claimedBy;
+  return note.source;
+}
+
 function lineFor(note: BoardNote): string {
   const tags = note.tags.length ? `\n  tags: ${note.tags.join(", ")}` : "";
   const who = note.audience ? `\n  for: ${note.audience}` : "";
+  const caller = memberLabel(note, "caller");
+  const assigned = memberLabel(note, "assignedTo");
+  const watch = note.watchers.length ? `\n  watch_list: ${note.watchers.map((m) => m.handle).join(", ")}` : "";
   const claimed = note.claimedBy ? `\n  claimed_by: ${note.claimedBy}` : "";
   const status = note.kind === "note" && !note.status ? "" : `\n  status: ${note.status || "open"}`;
-  return `- ${titleOf(note)}\n  id: ${note.id}\n  project: ${note.project || "Unsorted"}\n  folder: ${note.folder || "Notes"}\n  source: ${note.source || "Unknown"}${who}${status}${claimed}${tags}\n  updated: ${note.updatedAt}\n  preview: ${snippet(note.body) || "Empty"}`;
+  return `- ${titleOf(note)}\n  id: ${note.id}\n  project: ${note.project || "Unsorted"}\n  folder: ${note.folder || "Notes"}\n  source: ${note.source || "Unknown"}${caller ? `\n  caller: ${caller}` : ""}${assigned ? `\n  assigned_to: ${assigned}` : ""}${who}${status}${claimed}${watch}${tags}\n  updated: ${note.updatedAt}\n  preview: ${snippet(note.body) || "Empty"}`;
 }
 
 function formatFullNote(note: BoardNote): string {
@@ -67,6 +78,11 @@ function formatFullNote(note: BoardNote): string {
     `kind: ${note.kind}`,
     `source: ${note.source || "Unknown"}`,
   ];
+  if (note.caller) lines.push(`caller: ${note.caller.name} (@${note.caller.handle})`);
+  else if (note.callerId) lines.push(`caller_id: ${note.callerId}`);
+  if (note.assignedTo) lines.push(`assigned_to: ${note.assignedTo.name} (@${note.assignedTo.handle})`);
+  else if (note.assignedToId) lines.push(`assigned_to_id: ${note.assignedToId}`);
+  if (note.watchers.length) lines.push(`watch_list: ${note.watchers.map((m) => `@${m.handle}`).join(", ")}`);
   if (note.audience) lines.push(`for: ${note.audience}`);
   if (note.status) lines.push(`status: ${note.status}`);
   if (note.priority) lines.push(`priority: ${note.priority}`);
@@ -124,19 +140,56 @@ function callerLabel(ctx: McpCallContext): string {
   return ctx.identity.label || ctx.identity.id || "agent";
 }
 
+function actorFrom(args: Args, ctx: McpCallContext): MutationActorInput {
+  return {
+    actorId: optional(args, "actor_id", 120) || undefined,
+    actorHandle: optional(args, "actor_handle", 80) || undefined,
+    actor: optional(args, "actor", 80) || callerLabel(ctx),
+  };
+}
+
+function ownershipFrom(args: Args): {
+  caller?: string;
+  callerId?: string;
+  assignedTo?: string;
+  assignedToId?: string;
+  watchList?: string[];
+  audience?: string;
+} {
+  const watchRaw = args.watch_list ?? args.watchList;
+  return {
+    caller: optional(args, "caller", 80) || undefined,
+    callerId: optional(args, "caller_id", 120) || undefined,
+    assignedTo: optional(args, "assigned_to", 80) || undefined,
+    assignedToId: optional(args, "assigned_to_id", 120) || undefined,
+    watchList: watchRaw !== undefined ? parseWatchList(watchRaw) : undefined,
+    audience: optional(args, "for", 80) || optional(args, "group", 80) || undefined,
+  };
+}
+
+function matchesAssignee(note: BoardNote, target: string): boolean {
+  if (namesPerson(note.audience, target)) return true;
+  if (note.assignedTo && (namesPerson(note.assignedTo.name, target) || namesPerson(note.assignedTo.handle, target))) {
+    return true;
+  }
+  if (note.claimedBy && namesPerson(note.claimedBy, target)) return true;
+  return false;
+}
+
 export function createNotesToolModule(store: NotesStore): McpToolModule {
   const tools: McpToolDefinition[] = [
     // 1. pickup
     {
       name: "pickup",
       description:
-        "Return open handoffs waiting for this caller or a specified assignment group ('for'). Skips empty and already completed cards.",
+        "Return open handoffs assigned to this caller, a Directory member, or an optional assignment group. Prefer assigned_to / Directory handles. Skips empty and already completed cards. Webhook routing notifies assignees automatically; polling is optional.",
       inputSchema: schema({
         project: { ...str, description: "Optional project name to filter by." },
-        for: { ...str, description: "Assignment group or assignee name. Defaults to caller's key label." },
+        for: { ...str, description: "Directory member handle/name or optional assignment group. Defaults to caller's key label." },
+        assigned_to: { ...str, description: "Directory member id, handle, or name." },
       }),
       async handler(args, ctx): Promise<McpToolResult> {
-        const target = optional(args, "for", 80) || callerLabel(ctx);
+        const target = optional(args, "assigned_to", 80) || optional(args, "for", 80) || callerLabel(ctx);
         const project = optional(args, "project", 80);
         const projectSlug = project ? slugify(project) : "";
 
@@ -144,7 +197,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
         const waiting = notes.filter((note) => {
           if (note.kind === "note") return false;
           if (!waitingOn(note)) return false;
-          if (!namesPerson(note.audience, target)) return false;
+          if (!matchesAssignee(note, target)) return false;
           if (projectSlug && slugify(note.project) !== projectSlug) return false;
           return true;
         });
@@ -163,22 +216,31 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     {
       name: "leave_handoff",
       description:
-        "Create a handoff card for another agent or assignment group. Project is optional and defaults to Inbox when omitted. Put the full document in body. The caller's key label is stamped as source.",
+        "Create a handoff for a Directory member (assigned_to) or optional assignment group (for). Assignment Group is optional for 1-to-1 bot/human handoffs. Creating or assigning fires the assignee webhook unless the actor assigned it to themselves. Project defaults to Inbox.",
       inputSchema: schema(
         {
           project: { ...str, description: "Optional project name (defaults to Inbox when omitted)." },
           title: str,
           body: { ...str, description: "Full handoff document or instructions." },
-          for: { ...str, description: "Assignment group or agent who should pick this up." },
+          for: { ...str, description: "Optional assignment group, or a Directory member handle/name." },
+          assigned_to: { ...str, description: "Directory member id, handle, or name who owns the work." },
+          assigned_to_id: str,
+          caller: { ...str, description: "Directory member who opened/requested the record. Defaults to the actor." },
+          caller_id: str,
+          watch_list: { type: "array", items: str, description: "Directory member ids or handles to notify on status/comments." },
+          actor: { ...str, description: "Acting Directory member handle or name. Self-actions never webhook the actor." },
+          actor_id: str,
           left_to_do: { ...str, description: "Optional open steps, one per line." },
         },
-        ["title", "body", "for"],
+        ["title", "body"],
       ),
       async handler(args, ctx): Promise<McpToolResult> {
         const project = optional(args, "project", 80);
         const title = need(args, "title", 200);
         const rawBody = need(args, "body", 90_000);
-        const targetFor = need(args, "for", 80);
+        const ownership = ownershipFrom(args);
+        const targetFor = ownership.audience || ownership.assignedTo || ownership.assignedToId || "";
+        if (!targetFor) throw new Error("assigned_to or for is required");
         const leftToDo = optional(args, "left_to_do", 10_000);
 
         const body = leftToDo
@@ -198,12 +260,19 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           source: callerLabel(ctx),
           tags: ["handoff"],
           kind: "handoff",
-          audience: targetFor,
+          audience: ownership.audience,
+          assignedTo: ownership.assignedTo || (!ownership.audience ? targetFor : undefined),
+          assignedToId: ownership.assignedToId,
+          caller: ownership.caller,
+          callerId: ownership.callerId,
+          watchList: ownership.watchList,
           status: "open",
+          ...actorFrom(args, ctx),
         });
 
+        const dest = note.assignedTo ? `@${note.assignedTo.handle}` : note.audience;
         return {
-          text: `Handoff created for ${note.audience} in ${note.project}.\nid: ${note.id}\ntitle: ${note.title}`,
+          text: `Handoff created for ${dest} in ${note.project}.\nid: ${note.id}\ntitle: ${note.title}`,
           target: note.id,
         };
       },
@@ -213,15 +282,24 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     {
       name: "claim",
       description: "Claim an open handoff or task by title or id so another agent does not take it.",
-      inputSchema: schema({ name: str, project: str }, ["name"]),
+      inputSchema: schema({
+        name: str,
+        project: str,
+        actor: str,
+        actor_id: str,
+        assigned_to: str,
+      }, ["name"]),
       async handler(args, ctx): Promise<McpToolResult> {
         const name = need(args, "name", 200);
         const project = optional(args, "project", 80);
         const found = await resolveNoteByNameOrId(store, name, project);
-        const claimer = callerLabel(ctx);
+        const actor = actorFrom(args, ctx);
+        const claimer = actor.actor || callerLabel(ctx);
         const updated = await store.updateNote(found.id, {
           status: "claimed",
           claimedBy: claimer,
+          assignedTo: optional(args, "assigned_to", 80) || claimer,
+          ...actor,
         });
         return {
           text: `Claimed "${updated.title}" (id: ${updated.id}) as ${claimer}.`,
@@ -234,21 +312,24 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     {
       name: "complete",
       description: "Mark a handoff or task as done, optionally appending a short completion note.",
-      inputSchema: schema({ name: str, note: str, project: str }, ["name"]),
+      inputSchema: schema({ name: str, note: str, project: str, actor: str, actor_id: str }, ["name"]),
       async handler(args, ctx): Promise<McpToolResult> {
         const name = need(args, "name", 200);
         const project = optional(args, "project", 80);
         const completionNote = optional(args, "note", 10_000);
         const found = await resolveNoteByNameOrId(store, name, project);
-        const actor = callerLabel(ctx);
+        const actor = actorFrom(args, ctx);
+        const actorName = actor.actor || callerLabel(ctx);
 
         const body = completionNote
-          ? `${found.body.trimEnd()}\n\n---\nCompleted by ${actor}: ${completionNote}`
+          ? `${found.body.trimEnd()}\n\n---\nCompleted by ${actorName}: ${completionNote}`
           : found.body;
 
         const updated = await store.updateNote(found.id, {
           status: "done",
           body,
+          comment: completionNote || undefined,
+          ...actor,
         });
         return {
           text: `Completed "${updated.title}" (id: ${updated.id}).`,
@@ -298,7 +379,12 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           project: str,
           folder: str,
           source: str,
-          for: { ...str, description: "Assignee or group. Required when folder is Handoff." },
+          for: { ...str, description: "Optional assignment group or Directory member. Handoffs need assigned_to or for." },
+          assigned_to: str,
+          caller: str,
+          watch_list: { type: "array", items: str },
+          actor: str,
+          actor_id: str,
         },
         ["text"],
       ),
@@ -309,7 +395,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
         const project = optional(args, "project", 80);
         const folder = optional(args, "folder", 80) || "Notes";
         const source = optional(args, "source", 80) || callerLabel(ctx);
-        const audience = optional(args, "for", 80);
+        const ownership = ownershipFrom(args);
         const isHandoff = folder.toLowerCase() === "handoff";
 
         const note = await store.createNote({
@@ -318,10 +404,16 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           project,
           folder,
           source,
-          audience,
+          audience: ownership.audience,
+          assignedTo: ownership.assignedTo,
+          assignedToId: ownership.assignedToId,
+          caller: ownership.caller,
+          callerId: ownership.callerId,
+          watchList: ownership.watchList,
           kind: isHandoff ? "handoff" : "note",
           tags: isHandoff ? ["handoff"] : [],
           status: isHandoff ? "open" : "",
+          ...actorFrom(args, ctx),
         });
         return {
           text: `Captured "${note.title}" in ${note.project} (id: ${note.id}).`,
@@ -344,7 +436,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
         const notes = await store.listAllNotes(false);
         const matches = matchesByName(notes, name);
         if (matches.length > 0) {
-          const updated = await store.appendToNote(matches[0].id, text);
+          const updated = await store.appendToNote(matches[0].id, text, actorFrom(args, ctx));
           return {
             text: `Appended to "${updated.title}" (id: ${updated.id}).`,
             target: updated.id,
@@ -357,6 +449,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           project,
           folder,
           source: callerLabel(ctx),
+          ...actorFrom(args, ctx),
         });
         return {
           text: `Created "${created.title}" in ${created.project} (id: ${created.id}).`,
@@ -448,12 +541,15 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
         project: str,
         folder: str,
         for: str,
+        assigned_to: str,
+        caller: str,
         include_trashed: { type: "boolean" },
       }),
       async handler(args): Promise<McpToolResult> {
         const project = optional(args, "project", 80);
         const folder = optional(args, "folder", 80).toLowerCase();
-        const targetFor = optional(args, "for", 80);
+        const targetFor = optional(args, "assigned_to", 80) || optional(args, "for", 80);
+        const caller = optional(args, "caller", 80);
         const includeTrashed = Boolean(args.include_trashed);
 
         let notes = await store.listAllNotes(includeTrashed);
@@ -465,7 +561,13 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           notes = notes.filter((n) => n.folder.toLowerCase() === folder);
         }
         if (targetFor) {
-          notes = notes.filter((n) => namesPerson(n.audience, targetFor) && !alreadyShipped(n));
+          notes = notes.filter((n) => matchesAssignee(n, targetFor) && !alreadyShipped(n));
+        }
+        if (caller) {
+          notes = notes.filter((n) =>
+            (n.caller && (namesPerson(n.caller.name, caller) || namesPerson(n.caller.handle, caller))) ||
+            namesPerson(n.source, caller),
+          );
         }
 
         if (notes.length === 0) {
@@ -531,7 +633,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
         const query = need(args, "query", 200).toLowerCase();
         const notes = await store.listAllNotes(false);
         const hits = notes.filter((n) => {
-          const hay = `${n.title} ${n.body} ${n.project} ${n.folder} ${n.audience} ${n.tags.join(" ")}`.toLowerCase();
+          const hay = `${n.title} ${n.body} ${n.project} ${n.folder} ${n.audience} ${n.claimedBy} ${n.caller?.name ?? ""} ${n.assignedTo?.name ?? ""} ${n.tags.join(" ")}`.toLowerCase();
           return hay.includes(query);
         });
         if (hits.length === 0) return { text: `No notes matched "${query}".` };
@@ -543,7 +645,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     {
       name: "create_note",
       description:
-        "Create a note. Project defaults to Inbox when omitted. Set 'for' when creating a handoff (Handoff folder or handoff tag).",
+        "Create a note. Project defaults to Inbox when omitted. Set assigned_to (Directory member) and optional caller/watch_list. Assignment group ('for') is optional, including for handoffs.",
       inputSchema: schema(
         {
           title: str,
@@ -551,7 +653,14 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           project: str,
           folder: str,
           tags: { type: "array", items: str },
-          for: { ...str, description: "Assignment group or assignee. Required for handoffs." },
+          for: { ...str, description: "Optional assignment group, or a Directory member handle/name." },
+          assigned_to: str,
+          assigned_to_id: str,
+          caller: str,
+          caller_id: str,
+          watch_list: { type: "array", items: str },
+          actor: str,
+          actor_id: str,
           priority: { ...str, description: "Optional priority: low, normal, high, or critical." },
         },
         ["title"],
@@ -562,7 +671,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
         const project = optional(args, "project", 80);
         const folder = optional(args, "folder", 80) || "Notes";
         const tags = normalizeTags(args.tags ?? []);
-        const audience = optional(args, "for", 80);
+        const ownership = ownershipFrom(args);
         const priority = optional(args, "priority", 20);
 
         const note = await store.createNote({
@@ -571,12 +680,18 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           project,
           folder,
           tags,
-          audience,
+          audience: ownership.audience,
+          assignedTo: ownership.assignedTo,
+          assignedToId: ownership.assignedToId,
+          caller: ownership.caller,
+          callerId: ownership.callerId,
+          watchList: ownership.watchList,
           source: callerLabel(ctx),
           ...(priority ? { priority } : {}),
+          ...actorFrom(args, ctx),
         });
         return {
-          text: `Created note "${note.title}"\nid: ${note.id}\nproject: ${note.project}${note.audience ? `\nfor: ${note.audience}` : ""}`,
+          text: `Created note "${note.title}"\nid: ${note.id}\nproject: ${note.project}${note.assignedTo ? `\nassigned_to: @${note.assignedTo.handle}` : ""}${note.audience ? `\nfor: ${note.audience}` : ""}`,
           target: note.id,
         };
       },
@@ -585,7 +700,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     // 16. update_note
     {
       name: "update_note",
-      description: "Update the title, body, project, folder, tags, or assignee ('for') of a note.",
+      description: "Update a note, including caller, assigned_to, watch_list, optional assignment group, and status. Pass actor/actor_id so self-actions do not webhook the actor. Status/comment changes notify Caller and Watch List.",
       inputSchema: schema(
         {
           id: str,
@@ -594,21 +709,39 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           project: str,
           folder: str,
           for: str,
+          assigned_to: str,
+          assigned_to_id: str,
+          caller: str,
+          caller_id: str,
+          watch_list: { type: "array", items: str },
+          status: str,
+          comment: str,
+          actor: str,
+          actor_id: str,
           tags: { type: "array", items: str },
           priority: { ...str, description: "Optional priority: low, normal, high, or critical." },
         },
         ["id"],
       ),
-      async handler(args): Promise<McpToolResult> {
+      async handler(args, ctx): Promise<McpToolResult> {
         const id = need(args, "id", 120);
+        const ownership = ownershipFrom(args);
         const updated = await store.updateNote(id, {
           ...(args.title !== undefined ? { title: cut(args.title, 200) } : {}),
           ...(args.body !== undefined ? { body: String(args.body ?? "") } : {}),
           ...(args.project !== undefined ? { project: cut(args.project, 80) } : {}),
           ...(args.folder !== undefined ? { folder: cut(args.folder, 80) } : {}),
           ...(args.for !== undefined ? { audience: cut(args.for, 80) } : {}),
+          ...(args.assigned_to !== undefined ? { assignedTo: cut(args.assigned_to, 80) } : {}),
+          ...(args.assigned_to_id !== undefined ? { assignedToId: cut(args.assigned_to_id, 120) } : {}),
+          ...(args.caller !== undefined ? { caller: cut(args.caller, 80) } : {}),
+          ...(args.caller_id !== undefined ? { callerId: cut(args.caller_id, 120) } : {}),
+          ...(args.watch_list !== undefined ? { watchList: ownership.watchList } : {}),
+          ...(args.status !== undefined ? { status: cut(args.status, 20) } : {}),
+          ...(args.comment !== undefined ? { comment: String(args.comment ?? "") } : {}),
           ...(args.tags !== undefined ? { tags: normalizeTags(args.tags) } : {}),
           ...(args.priority !== undefined ? { priority: cut(args.priority, 20) } : {}),
+          ...actorFrom(args, ctx),
         });
         return {
           text: `Updated "${updated.title}" (id: ${updated.id}).`,
@@ -622,10 +755,10 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
       name: "append_to_note",
       description: "Append text to a note body by id.",
       inputSchema: schema({ id: str, text: str }, ["id", "text"]),
-      async handler(args): Promise<McpToolResult> {
+      async handler(args, ctx): Promise<McpToolResult> {
         const id = need(args, "id", 120);
         const text = need(args, "text", 50_000);
-        const updated = await store.appendToNote(id, text);
+        const updated = await store.appendToNote(id, text, actorFrom(args, ctx));
         return {
           text: `Appended to "${updated.title}" (id: ${updated.id}).`,
           target: updated.id,
@@ -742,14 +875,17 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     {
       name: "reopen_note",
       description: "Reopen a completed or claimed handoff/task back to open status and clear claimed_by.",
-      inputSchema: schema({ id: str, for: str }, ["id"]),
-      async handler(args): Promise<McpToolResult> {
+      inputSchema: schema({ id: str, for: str, assigned_to: str, actor: str, actor_id: str }, ["id"]),
+      async handler(args, ctx): Promise<McpToolResult> {
         const id = need(args, "id", 120);
         const nextFor = optional(args, "for", 80);
+        const assignedTo = optional(args, "assigned_to", 80);
         const updated = await store.updateNote(id, {
           status: "open",
           claimedBy: "",
           ...(nextFor ? { audience: nextFor } : {}),
+          ...(assignedTo ? { assignedTo } : {}),
+          ...actorFrom(args, ctx),
         });
         return {
           text: `Reopened "${updated.title}" (id: ${updated.id}, status: open${updated.audience ? `, for: ${updated.audience}` : ""}).`,
@@ -882,12 +1018,145 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
         };
       },
     },
+
+    // 32. list_directory
+    {
+      name: "list_directory",
+      description:
+        "List Directory users and bots with handle, role, and webhook status. Secrets are never returned; has_webhook_secret indicates whether a Bearer secret is stored.",
+      inputSchema: schema({
+        kind: { ...str, description: "Optional filter: user or bot." },
+      }),
+      async handler(args): Promise<McpToolResult> {
+        const kind = optional(args, "kind", 12).toLowerCase();
+        let members = await store.listMembers();
+        if (kind === "user" || kind === "bot") members = members.filter((m) => m.kind === kind);
+        if (members.length === 0) return { text: "Directory is empty. Onboard a user or bot with create_directory_member." };
+        return {
+          text: members
+            .map((m) => {
+              const hook = m.webhookUrl ? `webhook: ${m.webhookUrl}` : "webhook: none";
+              const secret = m.hasWebhookSecret ? "secret: set" : "secret: none";
+              const role = m.role ? ` | ${m.role}` : "";
+              return `- ${m.name} (@${m.handle}) [${m.kind}]${role} | ${hook} | ${secret} | id: ${m.id}`;
+            })
+            .join("\n"),
+        };
+      },
+    },
+
+    // 33. create_directory_member
+    {
+      name: "create_directory_member",
+      description:
+        "Onboard a Directory user or bot in one step: name, handle, kind, role, webhook URL, Bearer secret, and event preferences. Upserts when the handle already exists. Secrets are encrypted at rest and never returned.",
+      inputSchema: schema(
+        {
+          name: str,
+          handle: { ...str, description: "Unique slug. Auto-derived from name when omitted." },
+          kind: { ...str, description: "user or bot. Defaults to user." },
+          role: str,
+          webhook_url: str,
+          webhook_secret: { ...str, description: "Optional Bearer secret. Stored encrypted; never echoed back." },
+          webhook_events: { type: "array", items: str },
+          upsert: { type: "boolean" },
+        },
+        ["name"],
+      ),
+      async handler(args): Promise<McpToolResult> {
+        const member = await store.createMember({
+          name: need(args, "name", 80),
+          handle: optional(args, "handle", 64) || undefined,
+          kind: optional(args, "kind", 12) || "user",
+          role: optional(args, "role", 80),
+          webhookUrl: optional(args, "webhook_url", 500) || undefined,
+          webhookSecret: optional(args, "webhook_secret", 500) || undefined,
+          webhookEvents: args.webhook_events !== undefined ? parseWebhookEvents(args.webhook_events) : undefined,
+          upsert: args.upsert !== false,
+        });
+        return {
+          text: `Directory member ready: ${member.name} (@${member.handle}, ${member.kind}${member.role ? `, ${member.role}` : ""}). webhook: ${member.webhookUrl || "none"}; has_webhook_secret: ${member.hasWebhookSecret}.`,
+          target: member.id,
+        };
+      },
+    },
+
+    // 34. update_directory_member
+    {
+      name: "update_directory_member",
+      description: "Update a Directory member's name, handle, kind, role, webhook URL, secret, or event preferences. Secrets are never returned.",
+      inputSchema: schema(
+        {
+          id: { ...str, description: "Member id, handle, or name." },
+          name: str,
+          handle: str,
+          kind: str,
+          role: str,
+          webhook_url: str,
+          webhook_secret: str,
+          webhook_events: { type: "array", items: str },
+        },
+        ["id"],
+      ),
+      async handler(args): Promise<McpToolResult> {
+        const updated = await store.updateMember(need(args, "id", 120), {
+          ...(args.name !== undefined ? { name: cut(args.name, 80) } : {}),
+          ...(args.handle !== undefined ? { handle: cut(args.handle, 64) } : {}),
+          ...(args.kind !== undefined ? { kind: cut(args.kind, 12) } : {}),
+          ...(args.role !== undefined ? { role: cut(args.role, 80) } : {}),
+          ...(args.webhook_url !== undefined ? { webhookUrl: cut(args.webhook_url, 500) } : {}),
+          ...(args.webhook_secret !== undefined ? { webhookSecret: cut(args.webhook_secret, 500) } : {}),
+          ...(args.webhook_events !== undefined ? { webhookEvents: parseWebhookEvents(args.webhook_events) } : {}),
+        });
+        return {
+          text: `Updated Directory member ${updated.name} (@${updated.handle}). has_webhook_secret: ${updated.hasWebhookSecret}.`,
+          target: updated.id,
+        };
+      },
+    },
+
+    // 35. delete_directory_member
+    {
+      name: "delete_directory_member",
+      description: "Delete a Directory user or bot by id, handle, or name. Existing records keep loading with empty ownership fields.",
+      inputSchema: schema({ id: { ...str, description: "Member id, handle, or name." } }, ["id"]),
+      async handler(args): Promise<McpToolResult> {
+        const deleted = await store.deleteMember(need(args, "id", 120));
+        if (!deleted) throw new Error(`Directory member not found: ${cut(args.id, 120)}`);
+        return {
+          text: `Deleted Directory member ${deleted.name} (@${deleted.handle}).`,
+          target: deleted.id,
+        };
+      },
+    },
+
+    // 36. test_directory_webhook
+    {
+      name: "test_directory_webhook",
+      description:
+        "Send a test ping to a Directory member webhook as POST JSON with Authorization Bearer secret when configured. Returns HTTP status and latency. Never logs or returns the secret.",
+      inputSchema: schema(
+        {
+          id: { ...str, description: "Member id, handle, or name." },
+          actor: str,
+          actor_id: str,
+        },
+        ["id"],
+      ),
+      async handler(args, ctx): Promise<McpToolResult> {
+        const actor = await store.resolveActor(actorFrom(args, ctx));
+        const result = await store.testMemberWebhook(need(args, "id", 120), actor);
+        if (!result.ok) throw new Error(result.text);
+        return { text: `${result.text} status=${result.status ?? "n/a"} latency_ms=${result.latencyMs}` };
+      },
+    },
   ];
 
   return defineToolModule({
     name: "notes",
-    version: "0.1.0",
-    description: "Collaborative notes, handoffs, assignment groups, projects, and webhooks.",
+    version: "0.2.0",
+    description:
+      "Collaborative board with Directory users/bots, caller/assigned_to/watch_list ownership, optional assignment groups, and webhook-first routing.",
     tools,
   });
 }

@@ -1,6 +1,65 @@
 export type NoteKind = "note" | "handoff" | "task";
-export type NoteStatus = "" | "open" | "claimed" | "done";
+export type NoteStatus = "" | "open" | "claimed" | "done" | "blocked";
 export type NotePriority = "low" | "normal" | "high" | "critical";
+export type MemberKind = "user" | "bot";
+
+export const ROUTING_EVENTS = [
+  "created",
+  "assigned",
+  "reassigned",
+  "reopened",
+  "resolved",
+  "closed",
+  "blocked",
+  "status_changed",
+  "work_note",
+  "comment",
+] as const;
+
+export type RoutingEvent = (typeof ROUTING_EVENTS)[number];
+
+export const ASSIGNEE_ROUTING_EVENTS: RoutingEvent[] = [
+  "created",
+  "assigned",
+  "reassigned",
+  "reopened",
+];
+
+export const WATCH_ROUTING_EVENTS: RoutingEvent[] = [
+  "resolved",
+  "closed",
+  "blocked",
+  "status_changed",
+  "work_note",
+  "comment",
+];
+
+export interface DirectoryMember {
+  id: string;
+  name: string;
+  handle: string;
+  kind: MemberKind;
+  role: string;
+  webhookUrl: string;
+  hasWebhookSecret: boolean;
+  webhookEvents: RoutingEvent[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MemberSummary {
+  id: string;
+  name: string;
+  handle: string;
+  kind: MemberKind;
+  role: string;
+}
+
+export interface ActorRef {
+  id: string;
+  handle: string;
+  name: string;
+}
 
 export interface BoardNote {
   id: string;
@@ -15,6 +74,13 @@ export interface BoardNote {
   status: NoteStatus;
   priority: NotePriority;
   claimedBy: string;
+  callerId: string;
+  assignedToId: string;
+  watchList: string[];
+  groupId: string;
+  caller: MemberSummary | null;
+  assignedTo: MemberSummary | null;
+  watchers: MemberSummary[];
   pinned: boolean;
   dailyOn: string;
   trashedAt: string;
@@ -61,6 +127,18 @@ export interface NoteNotice {
   project: string;
 }
 
+export interface MemberWebhookPayload {
+  event: RoutingEvent | "test";
+  timestamp: string;
+  actor: ActorRef | null;
+  recipient: ActorRef;
+  record: Record<string, unknown> | null;
+  comment?: string;
+  changes?: Record<string, unknown>;
+  test?: boolean;
+  source?: string;
+}
+
 export interface ExportedBoardNote {
   id: string;
   title: string;
@@ -74,6 +152,10 @@ export interface ExportedBoardNote {
   status: string;
   priority?: string;
   claimedBy: string;
+  callerId?: string;
+  assignedToId?: string;
+  watchList?: string[];
+  groupId?: string;
   pinned?: boolean;
   dailyOn?: string;
   trashedAt?: string;
@@ -85,4 +167,11 @@ export interface BoardExportPayload {
   version: number;
   exportedAt: string;
   notes: ExportedBoardNote[];
+  members?: DirectoryMember[];
+}
+
+export interface MutationActorInput {
+  actorId?: string;
+  actor?: string;
+  actorHandle?: string;
 }

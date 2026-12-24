@@ -1,0 +1,31 @@
+import { defineConfig } from "@playwright/test";
+
+const port = Number(process.env.E2E_PORT || 3460);
+
+export default defineConfig({
+  testDir: "./apps/server/e2e",
+  timeout: 60000,
+  retries: 0,
+  use: {
+    baseURL: `http://127.0.0.1:${port}`,
+    viewport: { width: 1440, height: 900 },
+    screenshot: "off",
+    trace: "off",
+  },
+  webServer: {
+    command: "node dist/server/index.js",
+    url: `http://127.0.0.1:${port}/api/health`,
+    reuseExistingServer: false,
+    timeout: 30000,
+    cwd: "apps/server",
+    env: {
+      ...process.env,
+      PORT: String(port),
+      HOST: "127.0.0.1",
+      PGLITE_DATA_DIR: process.env.E2E_DATA_DIR || `/tmp/open-mcp-e2e-${port}`,
+      OPEN_MCP_HOOK_KEY: "e2e-hook-encryption-key-2026",
+      OPEN_MCP_OWNER_NAME: "Roob",
+      OPEN_MCP_OWNER_HANDLE: "roob",
+    },
+  },
+});

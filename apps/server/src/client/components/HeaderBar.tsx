@@ -1,12 +1,17 @@
 import { Menu, Plus, Search } from "lucide-react";
+import type { DirectoryMember } from "../api";
 import type { ViewId } from "./Sidebar";
 
 const LABELS: Record<ViewId, string> = {
   board: "Board",
   queue: "Queue / Handoffs",
+  assigned: "Assigned to Me",
+  opened: "Opened by Me",
+  unassigned: "Unassigned",
+  directory: "Directory",
   groups: "Groups & Projects",
   keys: "API Keys & Connect",
-  webhooks: "Webhooks",
+  webhooks: "Directory",
   setup: "Setup",
 };
 
@@ -16,6 +21,9 @@ export function HeaderBar({
   search,
   healthy,
   authRequired,
+  members,
+  actingAsId,
+  onActingAs,
   onSearch,
   onNewRecord,
   onOpenMobileNav,
@@ -26,6 +34,9 @@ export function HeaderBar({
   search: string;
   healthy: boolean;
   authRequired: boolean;
+  members: DirectoryMember[];
+  actingAsId: string;
+  onActingAs: (id: string) => void;
   onSearch: (value: string) => void;
   onNewRecord: () => void;
   onOpenMobileNav: () => void;
@@ -51,6 +62,15 @@ export function HeaderBar({
         />
       </div>
       <div className="topbar-actions">
+        <label className="acting-as">
+          <span>Acting as</span>
+          <select value={actingAsId} onChange={(e) => onActingAs(e.target.value)} aria-label="Acting as">
+            <option value="">Select me</option>
+            {members.map((member) => (
+              <option key={member.id} value={member.id}>{member.name}</option>
+            ))}
+          </select>
+        </label>
         <span className={`health-chip ${healthy ? "" : "down"}`}>
           <span className="status-dot" />
           {healthy ? "Healthy" : "Offline"}
