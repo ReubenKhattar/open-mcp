@@ -34,7 +34,7 @@ export interface BoardFilters {
   assignedToId: string;
   includeTrashed: boolean;
   kpi: "" | "active" | "queue" | "progress" | "done";
-  slice: "" | "assigned" | "opened" | "unassigned";
+  slice: "" | "assigned" | "opened" | "unassigned" | "mygroups";
 }
 
 export const EMPTY_FILTERS: BoardFilters = {
@@ -57,6 +57,7 @@ export function applyBoardFilters(
   filters: BoardFilters,
   queueOnly = false,
   actingAsId = "",
+  myGroupIds: string[] = [],
 ): BoardNote[] {
   return notes.filter((note) => {
     if (!filters.includeTrashed && note.trashedAt) return false;
@@ -72,6 +73,7 @@ export function applyBoardFilters(
     if (filters.slice === "assigned" && note.assignedToId !== actingAsId) return false;
     if (filters.slice === "opened" && note.callerId !== actingAsId) return false;
     if (filters.slice === "unassigned" && (note.assignedToId || note.claimedBy)) return false;
+    if (filters.slice === "mygroups" && (!note.groupId || !myGroupIds.includes(note.groupId))) return false;
     if (!matchesStatusFilter(note, filters.status)) return false;
     if (filters.kpi === "active" && note.trashedAt) return false;
     if (filters.kpi === "queue" && !(note.kind !== "note" && displayStatus(note) === "open")) return false;
@@ -98,6 +100,7 @@ export function BoardWorkspace({
   selectedId,
   queueOnly,
   actingAsId,
+  myGroupIds,
   loading,
   onFilters,
   onViewMode,
@@ -114,6 +117,7 @@ export function BoardWorkspace({
   selectedId: string | null;
   queueOnly?: boolean;
   actingAsId: string;
+  myGroupIds?: string[];
   loading: boolean;
   onFilters: (next: BoardFilters) => void;
   onViewMode: (mode: "table" | "kanban") => void;
@@ -126,7 +130,7 @@ export function BoardWorkspace({
     progress: activeNotes.filter((n) => displayStatus(n) === "in_progress").length,
     done: activeNotes.filter((n) => displayStatus(n) === "done").length,
   };
-  const filtered = applyBoardFilters(notes, filters, queueOnly, actingAsId);
+  const filtered = applyBoardFilters(notes, filters, queueOnly, actingAsId, myGroupIds ?? []);
   const chips = [
     filters.project && { key: "project", label: `Project: ${filters.project}` },
     filters.group && { key: "group", label: `Group: ${filters.group}` },

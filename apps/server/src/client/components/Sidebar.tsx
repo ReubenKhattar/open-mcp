@@ -10,9 +10,10 @@ import {
   Settings,
   UserRound,
   Users,
+  UsersRound,
 } from "lucide-react";
 
-export type ViewId = "board" | "queue" | "assigned" | "opened" | "unassigned" | "directory" | "groups" | "keys" | "webhooks" | "setup";
+export type ViewId = "board" | "queue" | "assigned" | "opened" | "unassigned" | "mygroups" | "directory" | "groups" | "keys" | "webhooks" | "setup";
 
 export interface NavCounts {
   board: number;
@@ -20,6 +21,7 @@ export interface NavCounts {
   assigned: number;
   opened: number;
   unassigned: number;
+  mygroups: number;
   directory: number;
   groups: number;
   keys: number;
@@ -29,6 +31,7 @@ const ITEMS: { id: ViewId; label: string; icon: typeof LayoutDashboard; countKey
   { id: "board", label: "Board", icon: LayoutDashboard, countKey: "board" },
   { id: "assigned", label: "Assigned to Me", icon: UserRound, countKey: "assigned" },
   { id: "opened", label: "Opened by Me", icon: Inbox, countKey: "opened" },
+  { id: "mygroups", label: "My Groups' Work", icon: UsersRound, countKey: "mygroups" },
   { id: "unassigned", label: "Unassigned", icon: ListTodo, countKey: "unassigned" },
   { id: "queue", label: "Queue / Handoffs", icon: ListTodo, countKey: "queue" },
   { id: "directory", label: "Directory", icon: Users, countKey: "directory" },

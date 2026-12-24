@@ -91,6 +91,7 @@ export interface AssignmentGroup {
   description: string;
   webhookUrl: string;
   hasWebhookBearer: boolean;
+  members: MemberSummary[];
   createdAt: string;
   updatedAt: string;
 }
@@ -105,6 +106,38 @@ export interface ApiKeyRecord {
   createdAt: string;
   lastUsedAt: string | null;
   revokedAt: string | null;
+  memberId: string | null;
+}
+
+export interface RecordActivity {
+  id: string;
+  recordId: string;
+  kind: string;
+  actorId: string;
+  actorName: string;
+  actorHandle: string;
+  summary: string;
+  body: string;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface WebhookDelivery {
+  id: string;
+  targetType: "member" | "group" | "global";
+  targetId: string;
+  targetName: string;
+  targetUrl: string;
+  event: string;
+  recordId: string;
+  httpStatus: number | null;
+  latencyMs: number;
+  ok: boolean;
+  errorMessage: string;
+  attemptCount: number;
+  payloadJson: string;
+  createdAt: string;
+  lastAttemptAt: string;
 }
 
 export interface KeyAuditEvent {

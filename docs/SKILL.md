@@ -20,8 +20,8 @@ Use this skill whenever a user asks to check the **Board** or uses any alias abo
 1. **Discover people and bots:** Call `list_directory`. Use handles such as `roob` or `alfred`. Assignment Groups (`list_groups`) are optional shared queues.
 2. **Onboard a bot in one step:** Call `create_directory_member` with `name`, `kind: "bot"`, `role`, `webhook_url`, and `webhook_secret`. The member is immediately usable as Caller, Assigned To, and Watch List.
 3. **Leave work for a member:** Call `leave_handoff` with `assigned_to` (Directory handle/name). `caller` defaults to the actor. `watch_list` is optional. `for` / Assignment Group is optional.
-4. **Do not poll when a webhook is configured.** Create/assign/reassign/reopen POST the assignee webhook. Resolve/close/block/status changes and work notes/comments POST Caller and Watch List, deduplicated by member id.
-5. **Pass the actor:** Include `actor`, `actor_id`, or `actor_handle` on mutations. A member never receives a webhook for an action they triggered themselves.
+4. **Do not poll when a webhook is configured.** Create/assign/reassign/reopen POST the assignee webhook and fan out to Assignment Group roster members. Resolve/close/block/status changes and work notes/comments POST Caller and Watch List, deduplicated by member id.
+5. **Actor attribution:** If the `omcp_` key is bound to a Directory member, mutations automatically use that member as `actor_id`. Otherwise include `actor`, `actor_id`, or `actor_handle`. A member never receives a webhook for an action they triggered themselves. Inspect failures with `list_webhook_deliveries` and `retry_webhook_delivery`.
 6. **Claim before starting:** Call `claim` with the card's `id` (or title).
 7. **Finish cleanly:** Call `complete` with a concise `note`. Use `reopen_note` to send work back; reopening notifies Assigned To.
 
@@ -47,7 +47,16 @@ Call `leave_handoff` whenever you finish work that another agent or person must 
 
 Groups remain available for shared queues:
 - `list_groups` / `create_group` / `update_group` / `delete_group`
+- `list_group_members` / `add_group_member` / `remove_group_member` / `test_group_webhook`
 - Use a group when several people share a queue. Do not invent a one-person group for a 1-to-1 handoff.
+
+## Activity, comments, and webhook delivery
+
+- `add_comment` / `list_activity` — append a work note and read the structured record timeline.
+- `add_watcher` / `remove_watcher` — change Watch List membership without replacing the full array.
+- `list_webhook_deliveries` / `retry_webhook_delivery` — inspect recent deliveries and retry a failure. Secrets are never returned.
+- `update_project` — rename a project or edit its description.
+- `list_global_webhooks` / `create_global_webhook` / `delete_global_webhook` / `test_global_webhook` — manage the optional firehose. Secrets are never returned.
 
 ## Knowledge Capture, Search, and Backups
 
@@ -59,7 +68,7 @@ Groups remain available for shared queues:
 - `open_daily_note` — open or create a `YYYY-MM-DD` daily log note.
 - `delete_note` / `restore_note` — soft-delete to trash and restore if needed.
 - `export_board` / `import_board` — full JSON board backup and idempotent restore.
-- `create_project` / `archive_project` — project registry.
+- `create_project` / `update_project` / `archive_project` — project registry.
 
 ## Direct HTTP MCP Example (without an MCP SDK)
 

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Archive, RotateCcw, Save, Trash2, X } from "lucide-react";
-import type { AssignmentGroup, BoardNote, DirectoryMember, NoteKind, NotePriority, ProjectRecord } from "../api";
+import { apiFetch, type AssignmentGroup, type BoardNote, type DirectoryMember, type NoteKind, type NotePriority, type ProjectRecord, type RecordActivity } from "../api";
 import { displayStatus, formatStamp, memberName, shortId, toggleChecklistLine } from "../lib/display";
 import { MarkdownView } from "../lib/markdown";
 import { MemberSelect, WatchListPicker } from "./MemberSelect";
@@ -37,6 +37,7 @@ export function RecordDrawer({
   const [confirmTrash, setConfirmTrash] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const [activity, setActivity] = useState<RecordActivity[]>([]);
 
   useEffect(() => {
     setTitle(note.title);
@@ -47,6 +48,20 @@ export function RecordDrawer({
     setComment("");
     setError("");
   }, [note.id, note.updatedAt, note.title, note.body, note.tags]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void apiFetch<{ activity: RecordActivity[] }>(`/api/board/${note.id}/activity`)
+      .then((data) => {
+        if (!cancelled) setActivity(data.activity);
+      })
+      .catch(() => {
+        if (!cancelled) setActivity([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [note.id, note.updatedAt]);
 
   async function patch(fields: Record<string, unknown>) {
     await onPatch(note.id, { ...fields, actor_id: actorId || undefined });
@@ -219,6 +234,31 @@ export function RecordDrawer({
               ))}
             </div>
           )}
+
+          <div className="activity-panel">
+            <div className="row space-between" style={{ marginBottom: 8 }}>
+              <strong>Activity Timeline</strong>
+              <span className="muted">{activity.length} event{activity.length === 1 ? "" : "s"}</span>
+            </div>
+            <ol className="activity-timeline">
+              {activity.length === 0 ? (
+                <li className="muted">No activity recorded yet.</li>
+              ) : activity.map((item) => (
+                <li key={item.id} className={`activity-item kind-${item.kind}`}>
+                  <div className="activity-dot" />
+                  <div>
+                    <div className="row" style={{ gap: 6 }}>
+                      <span className="pill accent">{item.actorName || item.actorHandle || "System"}</span>
+                      <span className="pill">{item.kind.replaceAll("_", " ")}</span>
+                      <span className="muted">{formatStamp(item.createdAt)}</span>
+                    </div>
+                    <div style={{ marginTop: 4 }}>{item.summary}</div>
+                    {item.body && <div className="activity-body">{item.body}</div>}
+                  </div>
+                </li>
+              ))}
+            </ol>
+          </div>
 
           <div className="field" style={{ marginTop: 16 }}>
             <label>Work note / comment</label>

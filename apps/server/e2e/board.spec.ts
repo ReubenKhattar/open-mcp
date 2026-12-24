@@ -96,7 +96,7 @@ test.describe("Board Directory workflow", () => {
 
       await page.goto("/#directory");
       await expect(page.getByRole("heading", { name: "Directory" })).toBeVisible();
-      await expect(page.getByRole("strong").filter({ hasText: "Alfred" })).toBeVisible();
+      await expect(page.locator(".member-card").filter({ hasText: "Alfred" })).toBeVisible();
       await page.locator(".member-card").filter({ hasText: "Alfred" }).getByRole("button", { name: "Test Ping" }).click();
       await expect(page.getByText(/HTTP 200/)).toBeVisible({ timeout: 10000 });
       expect(received.some((item) => item.auth === "Bearer e2e-alfred-secret" && item.body.event === "test")).toBe(true);
@@ -141,6 +141,79 @@ test.describe("Board Directory workflow", () => {
       await page.locator("#new-record-assigned").selectOption({ label: "Alfred (@alfred) · bot" });
       await page.getByRole("button", { name: "Create Record" }).click();
       await expect(page.getByText("Created from UI")).toBeVisible();
+
+      await page.getByRole("button", { name: "Groups & Projects" }).click();
+      await expect(page.getByRole("heading", { name: "Groups & Projects" })).toBeVisible();
+      await page.getByLabel("Group Name").fill("Platform");
+      await page.getByRole("button", { name: "Add Group" }).click();
+      await expect(page.getByRole("strong").filter({ hasText: "Platform" })).toBeVisible();
+      await page.getByLabel("Add member to Platform").selectOption({ label: "Alfred (@alfred)" });
+      await page.locator(".group-card").filter({ hasText: "Platform" }).getByRole("button", { name: "Add" }).click();
+      await expect(page.locator(".group-card").filter({ hasText: "Platform" }).getByText("Alfred")).toBeVisible();
+      await page.getByLabel("Add member to Platform").selectOption({ label: "Roob (@roob)" });
+      await page.locator(".group-card").filter({ hasText: "Platform" }).getByRole("button", { name: "Add" }).click();
+      await expect(page.locator(".group-card").filter({ hasText: "Platform" }).getByText("Roob")).toBeVisible();
+
+      await json(origin, "/api/board", {
+        method: "POST",
+        body: JSON.stringify({
+          title: "Group queue item",
+          body: "Assigned to Platform",
+          kind: "handoff",
+          audience: "Platform",
+          assignedToId: (bot.body.member as { id: string }).id,
+          actor_id: owner!.id,
+        }),
+      });
+      await page.goto("/#mygroups");
+      await page.reload();
+      await expect(page.getByRole("heading", { name: "My Groups' Work" })).toBeVisible();
+      await expect(page.getByText("Group queue item")).toBeVisible();
+
+      await page.getByRole("button", { name: "Groups & Projects" }).click();
+      await page.getByLabel("Project Name").fill("Launch");
+      await page.getByRole("button", { name: "Create Project" }).click();
+      await expect(page.getByRole("strong").filter({ hasText: "Launch" })).toBeVisible();
+      await page.getByRole("row").filter({ hasText: "Launch" }).getByRole("button", { name: "Edit" }).click();
+      await page.getByLabel("Project description").fill("Edited from UI");
+      await page.getByRole("button", { name: "Save" }).click();
+      await expect(page.getByText("Edited from UI")).toBeVisible();
+
+      await page.goto("/#board");
+      await page.getByText("Review webhook routing").click();
+      await expect(page.getByRole("dialog")).toBeVisible();
+      await expect(page.getByText("Activity Timeline")).toBeVisible();
+      await page.getByPlaceholder("Add a work note. Caller and Watch List are notified unless you are the actor.").fill("Timeline work note from UI");
+      await page.getByRole("button", { name: "Add comment" }).click();
+      await expect(page.getByText("Timeline work note from UI")).toBeVisible();
+      await page.getByRole("button", { name: "Close record" }).click();
+
+      const failing = await json(origin, "/api/directory", {
+        method: "POST",
+        body: JSON.stringify({
+          name: "Failing Bot",
+          handle: "failing-bot",
+          kind: "bot",
+          webhookUrl: "http://127.0.0.1:9/fail",
+          webhookSecret: "fail-secret",
+        }),
+      });
+      await json(origin, `/api/directory/${(failing.body.member as { id: string }).id}/test-webhook`, {
+        method: "POST",
+        body: "{}",
+      });
+      await page.goto("/#directory");
+      await expect(page.getByRole("heading", { name: "Webhook Delivery Log" })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Retry" }).first()).toBeVisible({ timeout: 10000 });
+      await expect(page.locator(".data-table").filter({ hasText: "Latency" })).toBeVisible();
+
+      await page.goto("/#keys");
+      await expect(page.getByRole("heading", { name: "API Keys & Connect" })).toBeVisible();
+      await page.getByLabel("Key Label").fill("alfred-ui");
+      await page.locator("#key-member").selectOption({ label: "Alfred (@alfred)" });
+      await page.getByRole("button", { name: "Generate Key" }).click();
+      await expect(page.getByRole("strong").filter({ hasText: "alfred-ui" })).toBeVisible();
+      await expect(page.getByLabel("Bind alfred-ui to Directory member")).toBeVisible();
 
       expect(errors, errors.join("\n")).toEqual([]);
     } finally {

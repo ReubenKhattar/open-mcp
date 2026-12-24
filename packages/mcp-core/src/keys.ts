@@ -12,6 +12,7 @@ export interface ApiKeyRecord {
   createdAt: string;
   lastUsedAt: string | null;
   revokedAt: string | null;
+  memberId: string | null;
 }
 
 export interface CreatedApiKey {
@@ -42,6 +43,7 @@ type KeyRow = {
   created_at: string | Date;
   last_used_at: string | Date | null;
   revoked_at: string | Date | null;
+  member_id?: string | null;
 };
 
 type EventRow = {
@@ -73,8 +75,12 @@ function toKeyRecord(row: KeyRow): ApiKeyRecord {
     createdAt: iso(row.created_at),
     lastUsedAt: row.last_used_at ? iso(row.last_used_at) : null,
     revokedAt: row.revoked_at ? iso(row.revoked_at) : null,
+    memberId: row.member_id?.trim() ? row.member_id : null,
   };
 }
+
+const KEY_COLUMNS =
+  "id, label, note, token_prefix, status, created_by, created_at, last_used_at, revoked_at, member_id";
 
 function toEventRecord(row: EventRow): KeyAuditEvent {
   return {
@@ -94,11 +100,12 @@ function toEventRecord(row: EventRow): KeyAuditEvent {
 export class ApiKeyStore {
   constructor(private readonly db: DbClient) {}
 
-  async createKey(input: { label: string; note?: string; createdBy?: string }): Promise<CreatedApiKey> {
+  async createKey(input: { label: string; note?: string; createdBy?: string; memberId?: string | null }): Promise<CreatedApiKey> {
     const label = input.label.trim().slice(0, 80);
     if (!label) throw new Error("Key label is required");
     const note = (input.note ?? "").trim().slice(0, 240);
     const createdBy = (input.createdBy ?? "").trim().slice(0, 120);
+    const memberId = (input.memberId ?? "").trim().slice(0, 120) || null;
 
     const id = randomUUID();
     const token = randomToken("omcp_", 24);
@@ -106,10 +113,10 @@ export class ApiKeyStore {
     const tokenPrefix = token.slice(0, 12);
 
     const res = await this.db.query<KeyRow>(
-      `insert into mcp_keys (id, label, note, token_hash, token_prefix, status, created_by)
-       values ($1, $2, $3, $4, $5, 'active', $6)
-       returning id, label, note, token_prefix, status, created_by, created_at, last_used_at, revoked_at`,
-      [id, label, note, tokenHash, tokenPrefix, createdBy],
+      `insert into mcp_keys (id, label, note, token_hash, token_prefix, status, created_by, member_id)
+       values ($1, $2, $3, $4, $5, 'active', $6, $7)
+       returning ${KEY_COLUMNS}`,
+      [id, label, note, tokenHash, tokenPrefix, createdBy, memberId],
     );
     const key = toKeyRecord(res.rows[0]);
     await this.logEvent({
@@ -124,7 +131,7 @@ export class ApiKeyStore {
 
   async listKeys(): Promise<ApiKeyRecord[]> {
     const res = await this.db.query<KeyRow>(
-      `select id, label, note, token_prefix, status, created_by, created_at, last_used_at, revoked_at
+      `select ${KEY_COLUMNS}
        from mcp_keys
        order by case when status = 'active' then 0 else 1 end, created_at desc`,
     );
@@ -136,7 +143,7 @@ export class ApiKeyStore {
       `update mcp_keys
        set status = 'revoked', revoked_at = now()
        where id = $1 and status = 'active'
-       returning id, label, note, token_prefix, status, created_by, created_at, last_used_at, revoked_at`,
+       returning ${KEY_COLUMNS}`,
       [id],
     );
     const row = res.rows[0];
@@ -160,10 +167,48 @@ export class ApiKeyStore {
       `update mcp_keys
        set last_used_at = now()
        where token_hash = $1 and status = 'active'
-       returning id, label, note, token_prefix, status, created_by, created_at, last_used_at, revoked_at`,
+       returning ${KEY_COLUMNS}`,
       [tokenHash],
     );
     return res.rows[0] ? toKeyRecord(res.rows[0]) : null;
+  }
+
+  async updateKey(
+    id: string,
+    input: { note?: string; memberId?: string | null },
+    actor = "admin",
+  ): Promise<ApiKeyRecord | null> {
+    const existing = await this.db.query<KeyRow>(
+      `select ${KEY_COLUMNS} from mcp_keys where id = $1 limit 1`,
+      [id],
+    );
+    const row = existing.rows[0];
+    if (!row) return null;
+    const nextNote = input.note !== undefined ? input.note.trim().slice(0, 240) : row.note;
+    const nextMemberId =
+      input.memberId !== undefined ? ((input.memberId ?? "").trim().slice(0, 120) || null) : (row.member_id ?? null);
+    const res = await this.db.query<KeyRow>(
+      `update mcp_keys
+       set note = $2, member_id = $3
+       where id = $1
+       returning ${KEY_COLUMNS}`,
+      [id, nextNote, nextMemberId],
+    );
+    const key = toKeyRecord(res.rows[0]);
+    await this.logEvent({
+      keyId: key.id,
+      keyLabel: key.label,
+      kind: "updated",
+      actor,
+      ok: true,
+    });
+    return key;
+  }
+
+  async unbindMember(memberId: string): Promise<void> {
+    const trimmed = memberId.trim();
+    if (!trimmed) return;
+    await this.db.query("update mcp_keys set member_id = null where member_id = $1", [trimmed]);
   }
 
   async logEvent(input: {

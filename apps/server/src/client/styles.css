@@ -707,6 +707,78 @@ table.data-table td.title-cell {
   border-top: 1px solid var(--border);
 }
 
+.activity-panel {
+  margin-top: 1rem;
+  padding: 0.85rem 0.9rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+}
+
+.activity-timeline {
+  list-style: none;
+  margin: 0;
+  padding: 0 0 0 0.35rem;
+}
+
+.activity-item {
+  display: grid;
+  grid-template-columns: 12px 1fr;
+  gap: 0.65rem;
+  position: relative;
+  padding: 0 0 0.85rem 0.35rem;
+}
+
+.activity-item:not(:last-child)::before {
+  content: "";
+  position: absolute;
+  left: 9px;
+  top: 12px;
+  bottom: 0;
+  width: 1px;
+  background: var(--border);
+}
+
+.activity-dot {
+  width: 9px;
+  height: 9px;
+  margin-top: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.activity-body {
+  margin-top: 0.3rem;
+  white-space: pre-wrap;
+  color: var(--text-soft);
+  font-size: 0.86rem;
+}
+
+.group-card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 0.75rem;
+  margin-bottom: 12px;
+}
+
+.group-card .chip-x {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  padding: 0 0 0 0.25rem;
+  font-size: 0.9rem;
+}
+
+.linkish {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+
 .markdown-body {
   font-size: 0.88rem;
   color: var(--text-soft);
@@ -1020,6 +1092,16 @@ pre.code-block {
   table.data-table th:nth-child(9),
   table.data-table td:nth-child(9) {
     display: none;
+  }
+  table.delivery-table th,
+  table.delivery-table td {
+    display: table-cell;
+  }
+  table.delivery-table th:last-child,
+  table.delivery-table td:last-child {
+    position: sticky;
+    right: 0;
+    background: var(--surface);
   }
   .acting-as span { display: none; }
   .mobile-meta {

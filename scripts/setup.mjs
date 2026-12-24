@@ -301,10 +301,13 @@ async function main() {
       }
 
       const keyStore = new coreMod.ApiKeyStore(db);
+      const bindTarget = createdBot?.handle || label.trim();
+      const boundMember = bindTarget ? await notesStore.findMember(bindTarget) : null;
       const { key, token } = await keyStore.createKey({
         label: label.trim() || "default-agent",
         note: "Minted via pnpm run setup",
         createdBy: "setup-cli",
+        memberId: boundMember?.id ?? null,
       });
 
       const mcpUrl = `${effectiveBaseUrl}/mcp`;

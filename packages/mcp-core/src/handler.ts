@@ -110,7 +110,12 @@ export function createMcpHttpHandler(options: McpHandlerOptions) {
     if (token.startsWith("omcp_")) {
       const key = await options.keyStore.verifyToken(token);
       if (key) {
-        return { kind: "api_key", id: key.id, label: key.label };
+        return {
+          kind: "api_key",
+          id: key.id,
+          label: key.label,
+          ...(key.memberId ? { memberId: key.memberId } : {}),
+        };
       }
       return null;
     }

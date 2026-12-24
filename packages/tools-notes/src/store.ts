@@ -13,8 +13,10 @@ import {
   toActorRef,
   toMemberSummary,
 } from "./directory.js";
+import { parseActivityKind, parseJsonObject } from "./activity.js";
 import { normalizeTags, slugify, todayKey } from "./match.js";
 import type {
+  ActivityKind,
   ActorRef,
   AssignmentGroup,
   BoardExportPayload,
@@ -30,16 +32,24 @@ import type {
   NotePriority,
   NoteStatus,
   ProjectRecord,
+  RecordActivity,
   RoutingEvent,
+  WebhookDelivery,
+  WebhookTargetType,
 } from "./types.js";
 import { ASSIGNEE_ROUTING_EVENTS, WATCH_ROUTING_EVENTS } from "./types.js";
 import {
   decryptHookBearer,
+  deliverWithRetry,
   dispatchMemberWebhooks,
   dispatchNoteWebhooks,
   encryptHookBearer,
   normalizeHookUrl,
   postMemberWebhook,
+  postWebhookJson,
+  sanitizeWebhookPayload,
+  type DeliveryLogger,
+  type WebhookRetryOptions,
   type WebhookTarget,
 } from "./webhooks.js";
 
@@ -108,6 +118,44 @@ type MemberRow = {
   webhook_events: string;
   created_at: string | Date;
   updated_at: string | Date;
+};
+
+type DeliveryRow = {
+  id: string;
+  target_type: string;
+  target_id: string;
+  target_name: string;
+  target_url: string;
+  event: string;
+  record_id: string;
+  http_status: number | null;
+  latency_ms: number;
+  ok: boolean;
+  error_message: string;
+  attempt_count: number;
+  payload_json: string;
+  created_at: string | Date;
+  last_attempt_at: string | Date;
+};
+
+type ActivityRow = {
+  id: string;
+  record_id: string;
+  kind: string;
+  actor_id: string;
+  actor_name: string;
+  actor_handle: string;
+  summary: string;
+  body: string;
+  metadata_json: string;
+  created_at: string | Date;
+};
+
+type GroupMemberRow = {
+  id: string;
+  group_id: string;
+  member_id: string;
+  created_at: string | Date;
 };
 
 function iso(value: string | Date | null | undefined): string {
@@ -207,7 +255,7 @@ function toProject(row: ProjectRow): ProjectRecord {
   };
 }
 
-function toGroup(row: GroupRow): AssignmentGroup {
+function toGroup(row: GroupRow, members: MemberSummary[] = []): AssignmentGroup {
   return {
     id: row.id,
     name: row.name,
@@ -215,8 +263,46 @@ function toGroup(row: GroupRow): AssignmentGroup {
     description: row.description ?? "",
     webhookUrl: row.webhook_url ?? "",
     hasWebhookBearer: Boolean(row.webhook_bearer_enc),
+    members,
     createdAt: iso(row.created_at),
     updatedAt: iso(row.updated_at),
+  };
+}
+
+function toDelivery(row: DeliveryRow): WebhookDelivery {
+  const targetType: WebhookTargetType =
+    row.target_type === "member" || row.target_type === "group" ? row.target_type : "global";
+  return {
+    id: row.id,
+    targetType,
+    targetId: row.target_id ?? "",
+    targetName: row.target_name ?? "",
+    targetUrl: row.target_url ?? "",
+    event: row.event ?? "",
+    recordId: row.record_id ?? "",
+    httpStatus: row.http_status ?? null,
+    latencyMs: Number(row.latency_ms ?? 0),
+    ok: Boolean(row.ok),
+    errorMessage: row.error_message ?? "",
+    attemptCount: Number(row.attempt_count ?? 1),
+    payloadJson: row.payload_json ?? "{}",
+    createdAt: iso(row.created_at),
+    lastAttemptAt: iso(row.last_attempt_at),
+  };
+}
+
+function toActivity(row: ActivityRow): RecordActivity {
+  return {
+    id: row.id,
+    recordId: row.record_id,
+    kind: parseActivityKind(row.kind),
+    actorId: row.actor_id ?? "",
+    actorName: row.actor_name ?? "",
+    actorHandle: row.actor_handle ?? "",
+    summary: row.summary ?? "",
+    body: row.body ?? "",
+    metadata: parseJsonObject(row.metadata_json),
+    createdAt: iso(row.created_at),
   };
 }
 
@@ -255,6 +341,7 @@ export interface NotesStoreOptions {
   hookSecret?: string;
   globalWebhookUrl?: string;
   environment?: "preview" | "production";
+  webhookRetry?: WebhookRetryOptions;
 }
 
 export interface NoteWriteInput extends MutationActorInput {
@@ -306,6 +393,7 @@ export class NotesStore {
   private readonly hookSecret?: string;
   private readonly globalWebhookUrl: string;
   private readonly environment: "preview" | "production";
+  private readonly webhookRetry?: WebhookRetryOptions;
   private pendingNotify: Promise<void> = Promise.resolve();
 
   constructor(
@@ -320,6 +408,14 @@ export class NotesStore {
       (process.env.VERCEL_ENV === "production" || process.env.NODE_ENV === "production"
         ? "production"
         : "preview");
+    this.webhookRetry = options.webhookRetry;
+  }
+
+  private deliveryLogger(): DeliveryLogger {
+    return {
+      begin: (input) => this.beginDelivery(input),
+      recordAttempt: (id, result, attemptCount) => this.recordDeliveryAttempt(id, result, attemptCount),
+    };
   }
 
   private async memberMap(): Promise<Map<string, DirectoryMember>> {
@@ -511,6 +607,8 @@ export class NotesStore {
     const existing = await this.findMember(idOrHandle);
     if (!existing) return null;
     await this.db.query("delete from directory_members where id = $1", [existing.id]);
+    await this.db.query("delete from group_members where member_id = $1", [existing.id]);
+    await this.db.query("update mcp_keys set member_id = null where member_id = $1", [existing.id]).catch(() => undefined);
     await this.db.query("update board_notes set caller_id = '' where caller_id = $1", [existing.id]);
     await this.db.query("update board_notes set assigned_to_id = '' where assigned_to_id = $1", [existing.id]);
     const notes = await this.db.query<{ id: string; watch_list: string }>(
@@ -551,15 +649,30 @@ export class NotesStore {
       return { ok: false, latencyMs: 0, text: "This member has no webhook URL configured." };
     }
     const recipient = toActorRef(decrypted.member)!;
-    return postMemberWebhook(decrypted.member.webhookUrl, decrypted.secret, {
-      event: "test",
+    const payload = {
+      event: "test" as const,
       timestamp: new Date().toISOString(),
       actor: actor ?? null,
       recipient,
       record: null,
       test: true,
       source: "open-mcp",
+    };
+    const deliveryId = await this.beginDelivery({
+      targetType: "member",
+      targetId: decrypted.member.id,
+      targetName: decrypted.member.name,
+      targetUrl: decrypted.member.webhookUrl,
+      event: "test",
+      recordId: "",
+      payload,
     });
+    const result = await deliverWithRetry(
+      () => postMemberWebhook(decrypted.member.webhookUrl, decrypted.secret, payload),
+      this.webhookRetry,
+      (attemptResult, attempt) => this.recordDeliveryAttempt(deliveryId, attemptResult, attempt),
+    );
+    return result;
   }
 
   async ensureOwnerMember(input: { name?: string; handle?: string; role?: string } = {}): Promise<DirectoryMember> {
@@ -626,6 +739,47 @@ export class NotesStore {
     return toProject(res.rows[0]);
   }
 
+  async updateProject(
+    idOrName: string,
+    input: { name?: string; description?: string },
+  ): Promise<ProjectRecord> {
+    const trimmed = idOrName.trim();
+    if (!trimmed) throw new Error("Project id is required");
+    const slug = slugify(trimmed);
+    const existingRes = await this.db.query<ProjectRow>(
+      "select * from projects where id = $1 or slug = $2 or lower(name) = lower($1) limit 1",
+      [trimmed, slug],
+    );
+    const existing = existingRes.rows[0];
+    if (!existing) throw new Error(`Project not found: ${idOrName}`);
+
+    const nextName = input.name !== undefined ? input.name.trim().slice(0, 80) : existing.name;
+    if (!nextName) throw new Error("Project name cannot be empty");
+    const nextSlug = slugify(nextName);
+    if (!nextSlug) throw new Error("Project name must contain letters or numbers");
+    if (nextSlug !== existing.slug) {
+      const clash = await this.findProject(nextName);
+      if (clash && clash.id !== existing.id) throw new Error(`Project "${nextName}" already exists`);
+    }
+    const nextDesc =
+      input.description !== undefined ? input.description.trim().slice(0, 400) : existing.description;
+
+    const res = await this.db.query<ProjectRow>(
+      `update projects
+       set name = $2, slug = $3, description = $4, updated_at = now()
+       where id = $1
+       returning *`,
+      [existing.id, nextName, nextSlug, nextDesc],
+    );
+    if (existing.name !== nextName) {
+      await this.db.query("update board_notes set project = $2, updated_at = now() where lower(project) = lower($1)", [
+        existing.name,
+        nextName,
+      ]);
+    }
+    return toProject(res.rows[0]);
+  }
+
   async archiveProject(idOrName: string): Promise<ProjectRecord | null> {
     const trimmed = idOrName.trim();
     if (!trimmed) return null;
@@ -655,7 +809,99 @@ export class NotesStore {
     const res = await this.db.query<GroupRow>(
       "select * from assignment_groups order by lower(name) asc",
     );
-    return res.rows.map(toGroup);
+    const memberMap = await this.memberMap();
+    const roster = await this.db.query<GroupMemberRow>("select * from group_members order by created_at asc");
+    const byGroup = new Map<string, MemberSummary[]>();
+    for (const row of roster.rows) {
+      const member = toMemberSummary(memberMap.get(row.member_id) ?? null);
+      if (!member) continue;
+      const list = byGroup.get(row.group_id) ?? [];
+      list.push(member);
+      byGroup.set(row.group_id, list);
+    }
+    return res.rows.map((row) => toGroup(row, byGroup.get(row.id) ?? []));
+  }
+
+  async listGroupMembers(idOrName: string): Promise<MemberSummary[]> {
+    const group = await this.findGroup(idOrName);
+    if (!group) throw new Error(`Assignment group not found: ${idOrName}`);
+    const memberMap = await this.memberMap();
+    const res = await this.db.query<GroupMemberRow>(
+      "select * from group_members where group_id = $1 order by created_at asc",
+      [group.id],
+    );
+    return res.rows
+      .map((row) => toMemberSummary(memberMap.get(row.member_id) ?? null))
+      .filter((item): item is MemberSummary => Boolean(item));
+  }
+
+  async addGroupMember(idOrName: string, memberIdOrHandle: string): Promise<MemberSummary[]> {
+    const group = await this.findGroup(idOrName);
+    if (!group) throw new Error(`Assignment group not found: ${idOrName}`);
+    const member = await this.findMember(memberIdOrHandle);
+    if (!member) throw new Error(`Directory member not found: ${memberIdOrHandle}`);
+    await this.db.query(
+      `insert into group_members (id, group_id, member_id)
+       values ($1, $2, $3)
+       on conflict (group_id, member_id) do nothing`,
+      [randomUUID(), group.id, member.id],
+    );
+    return this.listGroupMembers(group.id);
+  }
+
+  async removeGroupMember(idOrName: string, memberIdOrHandle: string): Promise<MemberSummary[]> {
+    const group = await this.findGroup(idOrName);
+    if (!group) throw new Error(`Assignment group not found: ${idOrName}`);
+    const member = await this.findMember(memberIdOrHandle);
+    if (!member) throw new Error(`Directory member not found: ${memberIdOrHandle}`);
+    await this.db.query("delete from group_members where group_id = $1 and member_id = $2", [group.id, member.id]);
+    return this.listGroupMembers(group.id);
+  }
+
+  async listGroupIdsForMember(memberId: string): Promise<string[]> {
+    const trimmed = memberId.trim();
+    if (!trimmed) return [];
+    const res = await this.db.query<{ group_id: string }>(
+      "select group_id from group_members where member_id = $1",
+      [trimmed],
+    );
+    return res.rows.map((row) => row.group_id);
+  }
+
+  async testGroupWebhook(
+    idOrName: string,
+    actor?: ActorRef | null,
+  ): Promise<{ ok: boolean; status?: number; latencyMs: number; text: string }> {
+    const group = await this.findGroup(idOrName);
+    if (!group) return { ok: false, latencyMs: 0, text: "Assignment group not found." };
+    if (!group.webhook_url) return { ok: false, latencyMs: 0, text: "This group has no webhook URL configured." };
+    let bearer = "";
+    try {
+      bearer = decryptHookBearer(group.webhook_bearer_enc, this.hookSecret);
+    } catch {
+      return { ok: false, latencyMs: 0, text: "Group webhook secret could not be decrypted." };
+    }
+    const payload = {
+      test: true,
+      source: "open-mcp",
+      event: "test",
+      group: group.name,
+      actor: actor ?? null,
+    };
+    const deliveryId = await this.beginDelivery({
+      targetType: "group",
+      targetId: group.id,
+      targetName: group.name,
+      targetUrl: group.webhook_url,
+      event: "test",
+      recordId: "",
+      payload,
+    });
+    return deliverWithRetry(
+      () => postWebhookJson(group.webhook_url, bearer, JSON.stringify(payload), 8000),
+      this.webhookRetry,
+      (result, attempt) => this.recordDeliveryAttempt(deliveryId, result, attempt),
+    );
   }
 
   async findGroup(idOrNameOrSlug: string): Promise<GroupRow | null> {
@@ -757,6 +1003,7 @@ export class NotesStore {
     const existing = await this.findGroup(idOrName);
     if (!existing) return null;
     await this.db.query("delete from assignment_groups where id = $1", [existing.id]);
+    await this.db.query("delete from group_members where group_id = $1", [existing.id]);
     await this.db.query("update board_notes set group_id = '' where group_id = $1", [existing.id]);
     return toGroup(existing);
   }
@@ -854,7 +1101,13 @@ export class NotesStore {
     const targets: WebhookTarget[] = [];
 
     if (this.globalWebhookUrl) {
-      targets.push({ url: this.globalWebhookUrl, bearer: "" });
+      targets.push({
+        url: this.globalWebhookUrl,
+        bearer: "",
+        targetType: "global",
+        targetId: "env",
+        targetName: "OPEN_MCP_WEBHOOK_URL",
+      });
     }
 
     try {
@@ -865,6 +1118,9 @@ export class NotesStore {
           targets.push({
             url: hook.url,
             bearer: decryptHookBearer(hook.bearer_enc, this.hookSecret),
+            targetType: "global",
+            targetId: hook.id,
+            targetName: hook.name,
           });
         } catch {
           // Skip hooks with undecryptable secrets
@@ -878,6 +1134,9 @@ export class NotesStore {
             targets.push({
               url: group.webhook_url,
               bearer: decryptHookBearer(group.webhook_bearer_enc, this.hookSecret),
+              targetType: "group",
+              targetId: group.id,
+              targetName: group.name,
             });
           } catch {
             // Skip group webhook with undecryptable secret
@@ -885,7 +1144,7 @@ export class NotesStore {
         }
       }
 
-      await dispatchNoteWebhooks(notice, targets);
+      await dispatchNoteWebhooks(notice, targets, this.deliveryLogger(), this.webhookRetry);
     } catch {
       // Never fail a note write because a webhook failed
     }
@@ -918,8 +1177,18 @@ export class NotesStore {
       if (input.note.callerId) recipientIds.add(input.note.callerId);
       for (const id of input.note.watchList) recipientIds.add(id);
     }
+    if (ASSIGNEE_ROUTING_EVENTS.includes(input.event) && input.note.groupId) {
+      const roster = await this.listGroupMembers(input.note.groupId).catch(() => []);
+      for (const member of roster) recipientIds.add(member.id);
+    }
 
-    const deliveries: { url: string; bearer: string; payload: Parameters<typeof postMemberWebhook>[2] }[] = [];
+    const deliveries: {
+      url: string;
+      bearer: string;
+      payload: Parameters<typeof postMemberWebhook>[2];
+      targetId: string;
+      targetName: string;
+    }[] = [];
     for (const memberId of recipientIds) {
       if (input.actor?.id && input.actor.id === memberId) continue;
       const decrypted = await this.getDecryptedMemberSecret(memberId);
@@ -928,6 +1197,8 @@ export class NotesStore {
       deliveries.push({
         url: decrypted.member.webhookUrl,
         bearer: decrypted.secret,
+        targetId: decrypted.member.id,
+        targetName: decrypted.member.name,
         payload: {
           event: input.event,
           timestamp: new Date().toISOString(),
@@ -939,7 +1210,7 @@ export class NotesStore {
         },
       });
     }
-    await dispatchMemberWebhooks(deliveries);
+    await dispatchMemberWebhooks(deliveries, this.deliveryLogger(), this.webhookRetry);
   }
 
   private fireRouting(input: {
@@ -1104,6 +1375,14 @@ export class NotesStore {
       ],
     );
     const note = await this.hydrate(res.rows[0]);
+    await this.recordActivity({
+      recordId: note.id,
+      kind: "created",
+      actor,
+      summary: `Created ${note.kind} "${note.title || "Untitled"}"`,
+      body: note.body.slice(0, 2000),
+      metadata: { status: note.status, assigned_to_id: note.assignedToId, group_id: note.groupId },
+    });
     this.fireRouting({
       event: "created",
       note,
@@ -1195,6 +1474,20 @@ export class NotesStore {
     const blocked = note.status === "blocked" && existing.status !== "blocked";
     const statusChanged = note.status !== existing.status;
     const bodyChanged = body !== existing.body;
+    const priorityChanged = note.priority !== existing.priority;
+    const watchChanged = serializeWatchList(note.watchList) !== serializeWatchList(existing.watchList);
+    await this.recordNoteUpdateActivities({
+      existing,
+      note,
+      actor,
+      patch,
+      assignedChanged,
+      reopened,
+      statusChanged,
+      priorityChanged,
+      watchChanged,
+      bodyChanged,
+    });
 
     let event: RoutingEvent = "status_changed";
     if (reopened) event = "reopened";
@@ -1245,8 +1538,7 @@ export class NotesStore {
     if (!existing) throw new Error(`Note not found: ${id}`);
     const addition = text.trim();
     if (!addition) throw new Error("Text to append is required");
-    const body = existing.body.trim() ? `${existing.body.trimEnd()}\n\n${addition}` : addition;
-    return this.updateNote(id, { body, comment: addition, ...actor });
+    return this.updateNote(id, { comment: addition, ...actor });
   }
 
   async openDailyNote(day?: string, source = ""): Promise<{ note: BoardNote; created: boolean }> {
@@ -1271,22 +1563,375 @@ export class NotesStore {
     return { note, created: true };
   }
 
-  async trashNote(id: string): Promise<BoardNote> {
+  async trashNote(id: string, actorInput?: MutationActorInput): Promise<BoardNote> {
     const res = await this.db.query<NoteRow>(
       "update board_notes set trashed_at = now(), updated_at = now() where id = $1 returning *",
       [id],
     );
     if (!res.rows[0]) throw new Error(`Note not found: ${id}`);
-    return this.hydrate(res.rows[0]);
+    const note = await this.hydrate(res.rows[0]);
+    const actor = actorInput ? await this.resolveActor(actorInput) : null;
+    await this.recordActivity({
+      recordId: note.id,
+      kind: "archived",
+      actor,
+      summary: `Archived "${note.title || "Untitled"}"`,
+    });
+    return note;
   }
 
-  async restoreNote(id: string): Promise<BoardNote> {
+  async restoreNote(id: string, actorInput?: MutationActorInput): Promise<BoardNote> {
     const res = await this.db.query<NoteRow>(
       "update board_notes set trashed_at = null, updated_at = now() where id = $1 returning *",
       [id],
     );
     if (!res.rows[0]) throw new Error(`Note not found: ${id}`);
-    return this.hydrate(res.rows[0]);
+    const note = await this.hydrate(res.rows[0]);
+    const actor = actorInput ? await this.resolveActor(actorInput) : null;
+    await this.recordActivity({
+      recordId: note.id,
+      kind: "restored",
+      actor,
+      summary: `Restored "${note.title || "Untitled"}"`,
+    });
+    return note;
+  }
+
+  async addWatcher(id: string, memberIdOrHandle: string, actor?: MutationActorInput): Promise<BoardNote> {
+    const existing = await this.getNoteById(id);
+    if (!existing) throw new Error(`Note not found: ${id}`);
+    const member = await this.findMember(memberIdOrHandle);
+    if (!member) throw new Error(`Directory member not found: ${memberIdOrHandle}`);
+    if (existing.watchList.includes(member.id)) return existing;
+    return this.updateNote(id, { watchList: [...existing.watchList, member.id], ...actor });
+  }
+
+  async removeWatcher(id: string, memberIdOrHandle: string, actor?: MutationActorInput): Promise<BoardNote> {
+    const existing = await this.getNoteById(id);
+    if (!existing) throw new Error(`Note not found: ${id}`);
+    const member = await this.findMember(memberIdOrHandle);
+    const targetId = member?.id ?? memberIdOrHandle.trim();
+    return this.updateNote(id, {
+      watchList: existing.watchList.filter((item) => item !== targetId),
+      ...actor,
+    });
+  }
+
+  async addComment(
+    id: string,
+    text: string,
+    actor?: MutationActorInput,
+    kind: "comment" | "work_note" = "comment",
+  ): Promise<BoardNote> {
+    const note = await this.appendToNote(id, text, actor);
+    return note;
+  }
+
+  async listActivity(recordId: string): Promise<RecordActivity[]> {
+    const note = await this.getNoteById(recordId);
+    if (!note) throw new Error(`Note not found: ${recordId}`);
+    const res = await this.db.query<ActivityRow>(
+      "select * from record_activities where record_id = $1 order by created_at asc, id asc",
+      [recordId],
+    );
+    if (res.rows.length > 0) return res.rows.map(toActivity);
+    return [
+      {
+        id: `legacy-${note.id}`,
+        recordId: note.id,
+        kind: "created",
+        actorId: note.callerId,
+        actorName: note.caller?.name || note.source || "Unknown",
+        actorHandle: note.caller?.handle || "",
+        summary: `Created ${note.kind} "${note.title || "Untitled"}"`,
+        body: "",
+        metadata: { legacy: true },
+        createdAt: note.createdAt,
+      },
+    ];
+  }
+
+  async listDeliveries(filters: {
+    ok?: boolean;
+    targetType?: string;
+    targetId?: string;
+    event?: string;
+    recordId?: string;
+    limit?: number;
+  } = {}): Promise<WebhookDelivery[]> {
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (filters.ok !== undefined) {
+      params.push(filters.ok);
+      clauses.push(`ok = $${params.length}`);
+    }
+    if (filters.targetType?.trim()) {
+      params.push(filters.targetType.trim());
+      clauses.push(`target_type = $${params.length}`);
+    }
+    if (filters.targetId?.trim()) {
+      params.push(filters.targetId.trim());
+      clauses.push(`target_id = $${params.length}`);
+    }
+    if (filters.event?.trim()) {
+      params.push(filters.event.trim());
+      clauses.push(`event = $${params.length}`);
+    }
+    if (filters.recordId?.trim()) {
+      params.push(filters.recordId.trim());
+      clauses.push(`record_id = $${params.length}`);
+    }
+    const limit = Math.min(Math.max(filters.limit ?? 100, 1), 500);
+    params.push(limit);
+    const where = clauses.length ? `where ${clauses.join(" and ")}` : "";
+    const res = await this.db.query<DeliveryRow>(
+      `select * from webhook_deliveries ${where} order by created_at desc limit $${params.length}`,
+      params,
+    );
+    return res.rows.map(toDelivery);
+  }
+
+  async getDelivery(id: string): Promise<WebhookDelivery | null> {
+    const res = await this.db.query<DeliveryRow>("select * from webhook_deliveries where id = $1 limit 1", [id]);
+    return res.rows[0] ? toDelivery(res.rows[0]) : null;
+  }
+
+  async retryDelivery(id: string): Promise<WebhookDelivery> {
+    const existing = await this.getDelivery(id);
+    if (!existing) throw new Error(`Webhook delivery not found: ${id}`);
+    const resolved = await this.resolveDeliveryTarget(existing);
+    if (!resolved) throw new Error("Webhook target is no longer available for retry.");
+    const payload = existing.payloadJson || "{}";
+    const result = await deliverWithRetry(
+      () => postWebhookJson(resolved.url, resolved.bearer, payload, 8000),
+      { maxAttempts: 1, retryBaseMs: 0 },
+      (attemptResult) =>
+        this.recordDeliveryAttempt(existing.id, attemptResult, existing.attemptCount + 1),
+    );
+    void result;
+    const updated = await this.getDelivery(id);
+    if (!updated) throw new Error(`Webhook delivery not found: ${id}`);
+    return updated;
+  }
+
+  async testGlobalWebhook(id: string): Promise<{ ok: boolean; status?: number; latencyMs: number; text: string }> {
+    const hook = await this.getDecryptedHook(id);
+    if (!hook) return { ok: false, latencyMs: 0, text: "Webhook not found." };
+    const listed = await this.listHooks();
+    const record = listed.find((item) => item.id === id);
+    const payload = { test: true, source: "open-mcp" };
+    const deliveryId = await this.beginDelivery({
+      targetType: "global",
+      targetId: id,
+      targetName: record?.name ?? "global",
+      targetUrl: hook.url,
+      event: "test",
+      recordId: "",
+      payload,
+    });
+    return deliverWithRetry(
+      () => postWebhookJson(hook.url, hook.bearer, JSON.stringify(payload), 8000),
+      this.webhookRetry,
+      (result, attempt) => this.recordDeliveryAttempt(deliveryId, result, attempt),
+    );
+  }
+
+  private async beginDelivery(input: {
+    targetType: WebhookTargetType;
+    targetId: string;
+    targetName: string;
+    targetUrl: string;
+    event: string;
+    recordId: string;
+    payload: unknown;
+  }): Promise<string> {
+    const id = randomUUID();
+    await this.db.query(
+      `insert into webhook_deliveries
+         (id, target_type, target_id, target_name, target_url, event, record_id, payload_json, attempt_count, ok)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, 0, false)`,
+      [
+        id,
+        input.targetType,
+        input.targetId.slice(0, 120),
+        input.targetName.slice(0, 120),
+        input.targetUrl.slice(0, 500),
+        input.event.slice(0, 40),
+        input.recordId.slice(0, 120),
+        sanitizeWebhookPayload(input.payload).slice(0, 20_000),
+      ],
+    );
+    return id;
+  }
+
+  private async recordDeliveryAttempt(
+    id: string,
+    result: { ok: boolean; status?: number; latencyMs: number; text: string },
+    attemptCount: number,
+  ): Promise<void> {
+    await this.db.query(
+      `update webhook_deliveries
+       set http_status = $2, latency_ms = $3, ok = $4, error_message = $5,
+           attempt_count = $6, last_attempt_at = now()
+       where id = $1`,
+      [
+        id,
+        result.status ?? null,
+        result.latencyMs,
+        result.ok,
+        result.ok ? "" : result.text.slice(0, 400),
+        attemptCount,
+      ],
+    );
+  }
+
+  private async resolveDeliveryTarget(
+    delivery: WebhookDelivery,
+  ): Promise<{ url: string; bearer: string } | null> {
+    if (delivery.targetType === "member" && delivery.targetId) {
+      const decrypted = await this.getDecryptedMemberSecret(delivery.targetId);
+      if (!decrypted?.member.webhookUrl) return null;
+      return { url: decrypted.member.webhookUrl, bearer: decrypted.secret };
+    }
+    if (delivery.targetType === "group" && delivery.targetId) {
+      const group = await this.findGroup(delivery.targetId);
+      if (!group?.webhook_url) return null;
+      try {
+        return { url: group.webhook_url, bearer: decryptHookBearer(group.webhook_bearer_enc, this.hookSecret) };
+      } catch {
+        return null;
+      }
+    }
+    if (delivery.targetType === "global" && delivery.targetId && delivery.targetId !== "env") {
+      return this.getDecryptedHook(delivery.targetId);
+    }
+    if (delivery.targetUrl) return { url: delivery.targetUrl, bearer: "" };
+    return null;
+  }
+
+  private async recordActivity(input: {
+    recordId: string;
+    kind: ActivityKind;
+    actor: ActorRef | null;
+    summary: string;
+    body?: string;
+    metadata?: Record<string, unknown>;
+  }): Promise<void> {
+    await this.db.query(
+      `insert into record_activities
+         (id, record_id, kind, actor_id, actor_name, actor_handle, summary, body, metadata_json)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+      [
+        randomUUID(),
+        input.recordId,
+        input.kind,
+        input.actor?.id ?? "",
+        (input.actor?.name ?? "").slice(0, 80),
+        (input.actor?.handle ?? "").slice(0, 80),
+        input.summary.slice(0, 400),
+        (input.body ?? "").slice(0, 8000),
+        JSON.stringify(input.metadata ?? {}),
+      ],
+    );
+  }
+
+  private async recordNoteUpdateActivities(input: {
+    existing: BoardNote;
+    note: BoardNote;
+    actor: ActorRef | null;
+    patch: NotePatchInput;
+    assignedChanged: boolean;
+    reopened: boolean;
+    statusChanged: boolean;
+    priorityChanged: boolean;
+    watchChanged: boolean;
+    bodyChanged: boolean;
+  }): Promise<void> {
+    const { existing, note, actor } = input;
+    if (input.reopened) {
+      await this.recordActivity({
+        recordId: note.id,
+        kind: "reopened",
+        actor,
+        summary: `Reopened "${note.title || "Untitled"}"`,
+        metadata: { from: existing.status, to: note.status },
+      });
+    } else if (input.statusChanged) {
+      await this.recordActivity({
+        recordId: note.id,
+        kind: "status_changed",
+        actor,
+        summary: `Status changed from ${existing.status || "open"} to ${note.status || "open"}`,
+        metadata: { from: existing.status, to: note.status },
+      });
+    }
+    if (input.priorityChanged) {
+      await this.recordActivity({
+        recordId: note.id,
+        kind: "priority_changed",
+        actor,
+        summary: `Priority changed from ${existing.priority} to ${note.priority}`,
+        metadata: { from: existing.priority, to: note.priority },
+      });
+    }
+    if (input.assignedChanged) {
+      await this.recordActivity({
+        recordId: note.id,
+        kind: existing.assignedToId ? "reassigned" : "assigned",
+        actor,
+        summary: existing.assignedToId
+          ? `Reassigned from ${existing.assignedTo?.name || "unassigned"} to ${note.assignedTo?.name || "unassigned"}`
+          : `Assigned to ${note.assignedTo?.name || "unassigned"}`,
+        metadata: { from: existing.assignedToId, to: note.assignedToId },
+      });
+    }
+    if (input.watchChanged) {
+      await this.recordActivity({
+        recordId: note.id,
+        kind: "watcher_changed",
+        actor,
+        summary: "Watch List updated",
+        metadata: { from: existing.watchList, to: note.watchList },
+      });
+    }
+    if (input.patch.comment?.trim()) {
+      await this.recordActivity({
+        recordId: note.id,
+        kind: "comment",
+        actor,
+        summary: "Comment added",
+        body: input.patch.comment.trim(),
+      });
+    } else if (input.bodyChanged) {
+      await this.recordActivity({
+        recordId: note.id,
+        kind: "work_note",
+        actor,
+        summary: "Work note updated",
+        body: note.body.slice(-2000),
+      });
+    } else if (
+      !input.statusChanged &&
+      !input.priorityChanged &&
+      !input.assignedChanged &&
+      !input.watchChanged &&
+      !input.reopened
+    ) {
+      const changed =
+        note.title !== existing.title ||
+        note.project !== existing.project ||
+        note.audience !== existing.audience ||
+        note.kind !== existing.kind ||
+        note.callerId !== existing.callerId;
+      if (changed) {
+        await this.recordActivity({
+          recordId: note.id,
+          kind: "updated",
+          actor,
+          summary: `Updated "${note.title || "Untitled"}"`,
+        });
+      }
+    }
   }
 
   async exportBoard(): Promise<BoardExportPayload> {
