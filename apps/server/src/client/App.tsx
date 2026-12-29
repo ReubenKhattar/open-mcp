@@ -192,6 +192,10 @@ export function App() {
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        if (mobileOpen) {
+          setMobileOpen(false);
+          return;
+        }
         if (showNew) {
           setShowNew(false);
           return;
@@ -215,7 +219,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [showNew, selectedId, selectedIds.length]);
+  }, [mobileOpen, showNew, selectedId, selectedIds.length]);
 
   async function handleLogin(e: React.FormEvent) {
     e.preventDefault();
