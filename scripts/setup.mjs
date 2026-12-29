@@ -266,10 +266,11 @@ async function main() {
       pgliteDataDir: resolvedDataDir,
     });
 
+    let notesStore = null;
     try {
       await coreMod.runMigrations(db, [...coreMod.CORE_MIGRATIONS, ...notesMod.NOTES_MIGRATIONS]);
 
-      const notesStore = new notesMod.NotesStore(db, { hookSecret: effectiveHookKey });
+      notesStore = new notesMod.NotesStore(db, { hookSecret: effectiveHookKey });
       const ownerMember = await notesStore.ensureOwnerMember({
         name: owner.trim() || "Owner",
         handle: ownerHandle.trim() || undefined,
@@ -339,6 +340,8 @@ async function main() {
         console.log(`Assignment group: ${createdGroup.name} (${createdGroup.status})`);
       }
       console.log("Next            : onboard bots in Directory, then assign records with caller / assigned_to.");
+      console.log("Webhooks        : optional HMAC signing secrets, label subscriptions, delivery ids, and a persistent retry queue.");
+      console.log("LAN HTTP        : off by default. Set OPEN_MCP_ALLOW_LAN_HTTP=true only for trusted loopback/LAN/Docker targets.");
       console.log("Board UI        : Light/Dark/System theme, live SSE refresh, due dates, and parent/subtask links.");
       console.log(`Server port     : ${fileEnv.PORT || port}`);
       console.log(`Health check    : ${effectiveBaseUrl}/api/health`);
@@ -353,6 +356,7 @@ async function main() {
       console.log("  pnpm dev          # watch mode");
       console.log("============================================================\n");
     } finally {
+      await notesStore.close?.();
       await db.close();
     }
   } finally {

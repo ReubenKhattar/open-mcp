@@ -78,6 +78,7 @@ export async function createOpenMcpApp(
     defaultProject: config.defaultProject,
     hookSecret: config.hookSecret,
     globalWebhookUrl: config.globalWebhookUrl,
+    allowLanHttp: config.allowLanHttp,
     onChange: (event) => bus.emit(event.type, event.recordId),
   });
   if ((await notesStore.listMembers()).length === 0) {
@@ -355,6 +356,18 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
     await next();
   });
   app.use("/api/webhooks", async (c, next) => {
+    if (!isAdminAuthorized(c)) return c.json({ error: "Unauthorized" }, 401);
+    await next();
+  });
+  app.use("/api/changes", async (c, next) => {
+    if (!isAdminAuthorized(c)) return c.json({ error: "Unauthorized" }, 401);
+    await next();
+  });
+  app.use("/api/settings*", async (c, next) => {
+    if (!isAdminAuthorized(c)) return c.json({ error: "Unauthorized" }, 401);
+    await next();
+  });
+  app.use("/api/settings", async (c, next) => {
     if (!isAdminAuthorized(c)) return c.json({ error: "Unauthorized" }, 401);
     await next();
   });
@@ -700,6 +713,7 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
   app.post("/api/directory", async (c) => {
     try {
       const body = (await c.req.json()) as Record<string, unknown>;
+      notesStore.lastGeneratedSigningSecret = "";
       const member = await notesStore.createMember({
         name: String(body.name ?? ""),
         handle: body.handle ? String(body.handle) : undefined,
@@ -707,6 +721,9 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
         role: body.role ? String(body.role) : undefined,
         webhookUrl: body.webhookUrl ? String(body.webhookUrl) : body.webhook_url ? String(body.webhook_url) : undefined,
         webhookSecret: body.webhookSecret ? String(body.webhookSecret) : body.webhook_secret ? String(body.webhook_secret) : undefined,
+        webhookSigningSecret: body.webhookSigningSecret ? String(body.webhookSigningSecret) : body.webhook_signing_secret ? String(body.webhook_signing_secret) : undefined,
+        generateSigningSecret: body.generateSigningSecret === true || body.generate_signing_secret === true,
+        webhookLabels: Array.isArray(body.webhookLabels) ? body.webhookLabels.map(String) : Array.isArray(body.webhook_labels) ? body.webhook_labels.map(String) : undefined,
         webhookEvents: Array.isArray(body.webhookEvents)
           ? body.webhookEvents.map(String)
           : Array.isArray(body.webhook_events)
@@ -714,7 +731,9 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
             : undefined,
         upsert: body.upsert !== false,
       });
-      return c.json({ member }, 201);
+      const signingSecret = notesStore.lastGeneratedSigningSecret || undefined;
+      notesStore.lastGeneratedSigningSecret = "";
+      return c.json({ member, ...(signingSecret ? { signingSecret } : {}) }, 201);
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : "Failed to save directory member" }, 400);
     }
@@ -723,6 +742,7 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
   app.patch("/api/directory/:id", async (c) => {
     try {
       const body = (await c.req.json()) as Record<string, unknown>;
+      notesStore.lastGeneratedSigningSecret = "";
       const member = await notesStore.updateMember(c.req.param("id"), {
         ...(body.name !== undefined ? { name: String(body.name) } : {}),
         ...(body.handle !== undefined ? { handle: String(body.handle) } : {}),
@@ -734,11 +754,20 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
         ...(body.webhookSecret !== undefined || body.webhook_secret !== undefined
           ? { webhookSecret: String(body.webhookSecret ?? body.webhook_secret ?? "") }
           : {}),
+        ...(body.webhookSigningSecret !== undefined || body.webhook_signing_secret !== undefined
+          ? { webhookSigningSecret: String(body.webhookSigningSecret ?? body.webhook_signing_secret ?? "") }
+          : {}),
+        ...(body.generateSigningSecret === true || body.generate_signing_secret === true ? { generateSigningSecret: true } : {}),
+        ...(body.webhookLabels !== undefined || body.webhook_labels !== undefined
+          ? { webhookLabels: Array.isArray(body.webhookLabels) ? body.webhookLabels.map(String) : Array.isArray(body.webhook_labels) ? body.webhook_labels.map(String) : [] }
+          : {}),
         ...(body.webhookEvents !== undefined || body.webhook_events !== undefined
           ? { webhookEvents: Array.isArray(body.webhookEvents) ? body.webhookEvents.map(String) : Array.isArray(body.webhook_events) ? body.webhook_events.map(String) : [] }
           : {}),
       });
-      return c.json({ member });
+      const signingSecret = notesStore.lastGeneratedSigningSecret || undefined;
+      notesStore.lastGeneratedSigningSecret = "";
+      return c.json({ member, ...(signingSecret ? { signingSecret } : {}) });
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : "Failed to update directory member" }, 400);
     }
@@ -794,14 +823,23 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
         description?: string;
         webhookUrl?: string;
         webhookBearer?: string;
+        webhookSigningSecret?: string;
+        generateSigningSecret?: boolean;
+        webhookLabels?: string[];
       };
+      notesStore.lastGeneratedSigningSecret = "";
       const group = await notesStore.createGroup({
         name: body.name ?? "",
         description: body.description,
         webhookUrl: body.webhookUrl,
         webhookBearer: body.webhookBearer,
+        webhookSigningSecret: body.webhookSigningSecret,
+        generateSigningSecret: body.generateSigningSecret === true,
+        webhookLabels: Array.isArray(body.webhookLabels) ? body.webhookLabels.map(String) : undefined,
       });
-      return c.json({ group }, 201);
+      const signingSecret = notesStore.lastGeneratedSigningSecret || undefined;
+      notesStore.lastGeneratedSigningSecret = "";
+      return c.json({ group, ...(signingSecret ? { signingSecret } : {}) }, 201);
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : "Failed to create group" }, 400);
     }
@@ -814,9 +852,15 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
         description?: string;
         webhookUrl?: string | null;
         webhookBearer?: string | null;
+        webhookSigningSecret?: string | null;
+        generateSigningSecret?: boolean;
+        webhookLabels?: string[];
       };
+      notesStore.lastGeneratedSigningSecret = "";
       const group = await notesStore.updateGroup(c.req.param("id"), body);
-      return c.json({ group });
+      const signingSecret = notesStore.lastGeneratedSigningSecret || undefined;
+      notesStore.lastGeneratedSigningSecret = "";
+      return c.json({ group, ...(signingSecret ? { signingSecret } : {}) });
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : "Failed to update group" }, 400);
     }
@@ -981,16 +1025,25 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
         name?: string;
         url?: string;
         bearer?: string;
+        signingSecret?: string;
+        generateSigningSecret?: boolean;
+        webhookLabels?: string[];
         environment?: "preview" | "production" | "all";
       };
+      notesStore.lastGeneratedSigningSecret = "";
       const hook = await notesStore.saveHook({
         id: body.id,
         name: body.name ?? "",
         url: body.url ?? "",
         bearer: body.bearer,
+        signingSecret: body.signingSecret,
+        generateSigningSecret: body.generateSigningSecret === true,
+        webhookLabels: Array.isArray(body.webhookLabels) ? body.webhookLabels.map(String) : undefined,
         environment: body.environment ?? "all",
       });
-      return c.json({ hook }, 201);
+      const signingSecret = notesStore.lastGeneratedSigningSecret || undefined;
+      notesStore.lastGeneratedSigningSecret = "";
+      return c.json({ hook, ...(signingSecret ? { signingSecret } : {}) }, 201);
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : "Failed to save webhook" }, 400);
     }
@@ -1010,10 +1063,19 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
   });
 
   app.get("/api/webhooks/deliveries", async (c) => {
-    const okRaw = c.req.query("ok") ?? c.req.query("status");
+    const okRaw = c.req.query("ok");
+    const statusRaw = (c.req.query("status") || "").trim();
     const ok = okRaw === "true" || okRaw === "ok" ? true : okRaw === "false" || okRaw === "failed" ? false : undefined;
+    const status = ["pending", "retrying", "delivered", "dead"].includes(statusRaw)
+      ? statusRaw
+      : statusRaw === "ok"
+        ? "delivered"
+        : statusRaw === "failed"
+          ? "dead"
+          : undefined;
     const deliveries = await notesStore.listDeliveries({
-      ok,
+      ok: status ? undefined : ok ?? (statusRaw === "ok" ? true : statusRaw === "failed" ? false : undefined),
+      status,
       targetType: c.req.query("target_type") || c.req.query("targetType") || undefined,
       targetId: c.req.query("target_id") || c.req.query("targetId") || undefined,
       event: c.req.query("event") || undefined,
@@ -1029,6 +1091,56 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
       return c.json({ delivery });
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : "Retry failed" }, 400);
+    }
+  });
+
+  app.post("/api/webhooks/deliveries/replay-failed", async (c) => {
+    try {
+      const body = (await c.req.json().catch(() => ({}))) as { targetId?: string; target_id?: string };
+      const deliveries = await notesStore.replayFailedDeliveries(body.targetId || body.target_id || c.req.query("target_id") || undefined);
+      return c.json({ deliveries });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Replay failed" }, 400);
+    }
+  });
+
+  app.get("/api/changes", async (c) => {
+    try {
+      const result = await notesStore.listChanges({
+        cursor: c.req.query("cursor") || undefined,
+        assignedTo: c.req.query("assigned_to") || c.req.query("assignedTo") || undefined,
+        label: c.req.query("label") || c.req.query("tag") || undefined,
+        group: c.req.query("group") || c.req.query("group_id") || undefined,
+        limit: c.req.query("limit") ? Number(c.req.query("limit")) : 50,
+      });
+      return c.json(result);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Failed to list changes" }, 400);
+    }
+  });
+
+  app.get("/api/settings", async (c) => c.json({ settings: await notesStore.getSettings() }));
+
+  app.patch("/api/settings", async (c) => {
+    try {
+      const body = (await c.req.json()) as Record<string, unknown>;
+      const settings = await notesStore.updateSettings({
+        ...(body.allowLanHttp !== undefined || body.allow_lan_http !== undefined
+          ? { allowLanHttp: Boolean(body.allowLanHttp ?? body.allow_lan_http) }
+          : {}),
+        ...(body.webhookMaxAttempts !== undefined || body.webhook_max_attempts !== undefined
+          ? { webhookMaxAttempts: Number(body.webhookMaxAttempts ?? body.webhook_max_attempts) }
+          : {}),
+        ...(body.webhookRetryMs !== undefined || body.webhook_retry_ms !== undefined
+          ? { webhookRetryMs: Number(body.webhookRetryMs ?? body.webhook_retry_ms) }
+          : {}),
+        ...(body.webhookMaxAgeMs !== undefined || body.webhook_max_age_ms !== undefined
+          ? { webhookMaxAgeMs: Number(body.webhookMaxAgeMs ?? body.webhook_max_age_ms) }
+          : {}),
+      });
+      return c.json({ settings });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Failed to update settings" }, 400);
     }
   });
 
@@ -1079,6 +1191,7 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
     bus,
     async close() {
       if (sweepTimer) clearInterval(sweepTimer);
+      await notesStore.close();
       await db.close();
     },
   };

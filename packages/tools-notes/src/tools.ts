@@ -7,6 +7,7 @@ import {
   type McpToolResult,
 } from "@open-mcp/core";
 import { parseWatchList, parseWebhookEvents } from "./directory.js";
+import { parseLabelList } from "./labels.js";
 import { alreadyShipped, namesPerson, normalizeTags, slugify, titleScore } from "./match.js";
 import type { NotesStore } from "./store.js";
 import type { BoardNote, MutationActorInput } from "./types.js";
@@ -959,18 +960,29 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           description: str,
           webhook_url: str,
           webhook_bearer: str,
+          webhook_signing_secret: { ...str, description: "Optional HMAC signing secret. Stored encrypted; never echoed back." },
+          generate_signing_secret: { type: "boolean", description: "Generate a signing secret and return it once." },
+          webhook_labels: { type: "array", items: str, description: "Record labels/tags this group webhook should receive." },
         },
         ["name"],
       ),
       async handler(args): Promise<McpToolResult> {
+        store.lastGeneratedSigningSecret = "";
         const group = await store.createGroup({
           name: need(args, "name", 80),
           description: optional(args, "description", 400),
           webhookUrl: optional(args, "webhook_url", 500),
           webhookBearer: optional(args, "webhook_bearer", 500),
+          webhookSigningSecret: optional(args, "webhook_signing_secret", 500) || undefined,
+          generateSigningSecret: args.generate_signing_secret === true,
+          webhookLabels: args.webhook_labels !== undefined ? parseLabelList(args.webhook_labels) : undefined,
         });
+        const shown = store.lastGeneratedSigningSecret
+          ? ` signing_secret (shown once): ${store.lastGeneratedSigningSecret}`
+          : "";
+        store.lastGeneratedSigningSecret = "";
         return {
-          text: `Created assignment group "${group.name}" (id: ${group.id}, slug: ${group.slug}).`,
+          text: `Created assignment group "${group.name}" (id: ${group.id}, slug: ${group.slug}).${shown}`,
           target: group.id,
         };
       },
@@ -987,16 +999,23 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           description: str,
           webhook_url: str,
           webhook_bearer: str,
+          webhook_signing_secret: str,
+          generate_signing_secret: { type: "boolean" },
+          webhook_labels: { type: "array", items: str },
         },
         ["id"],
       ),
       async handler(args): Promise<McpToolResult> {
         const id = need(args, "id", 120);
+        store.lastGeneratedSigningSecret = "";
         const updated = await store.updateGroup(id, {
           ...(args.name !== undefined ? { name: cut(args.name, 80) } : {}),
           ...(args.description !== undefined ? { description: cut(args.description, 400) } : {}),
           ...(args.webhook_url !== undefined ? { webhookUrl: cut(args.webhook_url, 500) } : {}),
           ...(args.webhook_bearer !== undefined ? { webhookBearer: cut(args.webhook_bearer, 500) } : {}),
+          ...(args.webhook_signing_secret !== undefined ? { webhookSigningSecret: cut(args.webhook_signing_secret, 500) } : {}),
+          ...(args.generate_signing_secret === true ? { generateSigningSecret: true } : {}),
+          ...(args.webhook_labels !== undefined ? { webhookLabels: parseLabelList(args.webhook_labels) } : {}),
         });
         return {
           text: `Updated assignment group "${updated.name}" (id: ${updated.id}, slug: ${updated.slug}).`,
@@ -1058,7 +1077,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     {
       name: "list_directory",
       description:
-        "List Directory users and bots with handle, role, and webhook status. Secrets are never returned; has_webhook_secret indicates whether a Bearer secret is stored.",
+        "List Directory users and bots with handle, role, webhook status, and label subscriptions. Secrets are never returned; has_webhook_secret and has_webhook_signing_secret indicate stored credentials.",
       inputSchema: schema({
         kind: { ...str, description: "Optional filter: user or bot." },
       }),
@@ -1072,8 +1091,10 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
             .map((m) => {
               const hook = m.webhookUrl ? `webhook: ${m.webhookUrl}` : "webhook: none";
               const secret = m.hasWebhookSecret ? "secret: set" : "secret: none";
+              const signing = m.hasWebhookSigningSecret ? "signing: set" : "signing: none";
+              const labels = m.webhookLabels.length ? ` | labels: ${m.webhookLabels.join(",")}` : "";
               const role = m.role ? ` | ${m.role}` : "";
-              return `- ${m.name} (@${m.handle}) [${m.kind}]${role} | ${hook} | ${secret} | id: ${m.id}`;
+              return `- ${m.name} (@${m.handle}) [${m.kind}]${role} | ${hook} | ${secret} | ${signing}${labels} | id: ${m.id}`;
             })
             .join("\n"),
         };
@@ -1084,7 +1105,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     {
       name: "create_directory_member",
       description:
-        "Onboard a Directory user or bot in one step: name, handle, kind, role, webhook URL, Bearer secret, and event preferences. Upserts when the handle already exists. Secrets are encrypted at rest and never returned.",
+        "Onboard a Directory user or bot in one step: name, handle, kind, role, webhook URL, Bearer secret, optional HMAC signing secret, label subscriptions, and event preferences. Upserts when the handle already exists. Secrets are encrypted at rest and never returned except a generated signing secret shown once.",
       inputSchema: schema(
         {
           name: str,
@@ -1093,12 +1114,16 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           role: str,
           webhook_url: str,
           webhook_secret: { ...str, description: "Optional Bearer secret. Stored encrypted; never echoed back." },
+          webhook_signing_secret: { ...str, description: "Optional HMAC-SHA256 signing secret. Stored encrypted; never echoed back." },
+          generate_signing_secret: { type: "boolean", description: "Generate a signing secret and return it once in the tool result." },
+          webhook_labels: { type: "array", items: str, description: "Record labels/tags this member should receive, e.g. for:local-agent." },
           webhook_events: { type: "array", items: str },
           upsert: { type: "boolean" },
         },
         ["name"],
       ),
       async handler(args): Promise<McpToolResult> {
+        store.lastGeneratedSigningSecret = "";
         const member = await store.createMember({
           name: need(args, "name", 80),
           handle: optional(args, "handle", 64) || undefined,
@@ -1106,11 +1131,18 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           role: optional(args, "role", 80),
           webhookUrl: optional(args, "webhook_url", 500) || undefined,
           webhookSecret: optional(args, "webhook_secret", 500) || undefined,
+          webhookSigningSecret: optional(args, "webhook_signing_secret", 500) || undefined,
+          generateSigningSecret: args.generate_signing_secret === true,
+          webhookLabels: args.webhook_labels !== undefined ? parseLabelList(args.webhook_labels) : undefined,
           webhookEvents: args.webhook_events !== undefined ? parseWebhookEvents(args.webhook_events) : undefined,
           upsert: args.upsert !== false,
         });
+        const shown = store.lastGeneratedSigningSecret
+          ? ` signing_secret (shown once): ${store.lastGeneratedSigningSecret}`
+          : "";
+        store.lastGeneratedSigningSecret = "";
         return {
-          text: `Directory member ready: ${member.name} (@${member.handle}, ${member.kind}${member.role ? `, ${member.role}` : ""}). webhook: ${member.webhookUrl || "none"}; has_webhook_secret: ${member.hasWebhookSecret}.`,
+          text: `Directory member ready: ${member.name} (@${member.handle}, ${member.kind}${member.role ? `, ${member.role}` : ""}). webhook: ${member.webhookUrl || "none"}; has_webhook_secret: ${member.hasWebhookSecret}; has_webhook_signing_secret: ${member.hasWebhookSigningSecret}.${shown}`,
           target: member.id,
         };
       },
@@ -1119,7 +1151,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     // 34. update_directory_member
     {
       name: "update_directory_member",
-      description: "Update a Directory member's name, handle, kind, role, webhook URL, secret, or event preferences. Secrets are never returned.",
+      description: "Update a Directory member's name, handle, kind, role, webhook URL, Bearer secret, signing secret, label subscriptions, or event preferences. Secrets are never returned except a generated signing secret shown once.",
       inputSchema: schema(
         {
           id: { ...str, description: "Member id, handle, or name." },
@@ -1129,11 +1161,15 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           role: str,
           webhook_url: str,
           webhook_secret: str,
+          webhook_signing_secret: str,
+          generate_signing_secret: { type: "boolean" },
+          webhook_labels: { type: "array", items: str },
           webhook_events: { type: "array", items: str },
         },
         ["id"],
       ),
       async handler(args): Promise<McpToolResult> {
+        store.lastGeneratedSigningSecret = "";
         const updated = await store.updateMember(need(args, "id", 120), {
           ...(args.name !== undefined ? { name: cut(args.name, 80) } : {}),
           ...(args.handle !== undefined ? { handle: cut(args.handle, 64) } : {}),
@@ -1141,10 +1177,17 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           ...(args.role !== undefined ? { role: cut(args.role, 80) } : {}),
           ...(args.webhook_url !== undefined ? { webhookUrl: cut(args.webhook_url, 500) } : {}),
           ...(args.webhook_secret !== undefined ? { webhookSecret: cut(args.webhook_secret, 500) } : {}),
+          ...(args.webhook_signing_secret !== undefined ? { webhookSigningSecret: cut(args.webhook_signing_secret, 500) } : {}),
+          ...(args.generate_signing_secret === true ? { generateSigningSecret: true } : {}),
+          ...(args.webhook_labels !== undefined ? { webhookLabels: parseLabelList(args.webhook_labels) } : {}),
           ...(args.webhook_events !== undefined ? { webhookEvents: parseWebhookEvents(args.webhook_events) } : {}),
         });
+        const shown = store.lastGeneratedSigningSecret
+          ? ` signing_secret (shown once): ${store.lastGeneratedSigningSecret}`
+          : "";
+        store.lastGeneratedSigningSecret = "";
         return {
-          text: `Updated Directory member ${updated.name} (@${updated.handle}). has_webhook_secret: ${updated.hasWebhookSecret}.`,
+          text: `Updated Directory member ${updated.name} (@${updated.handle}). has_webhook_secret: ${updated.hasWebhookSecret}; has_webhook_signing_secret: ${updated.hasWebhookSigningSecret}.${shown}`,
           target: updated.id,
         };
       },
@@ -1189,9 +1232,10 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     {
       name: "list_webhook_deliveries",
       description:
-        "List recent webhook delivery attempts with status, HTTP code, latency, and error details. Filter by ok, target_type, target_id, event, or record_id. Secrets and Authorization headers are never stored or returned.",
+        "List recent webhook delivery attempts with queue status, HTTP code, latency, delivery id, event id, and error details. Filter by ok, status, target_type, target_id, event, or record_id. Secrets and Authorization headers are never stored or returned.",
       inputSchema: schema({
         ok: { type: "boolean", description: "Filter by success (true) or failure (false)." },
+        status: { ...str, description: "pending, retrying, delivered, or dead." },
         target_type: { ...str, description: "member, group, or global." },
         target_id: str,
         event: str,
@@ -1202,6 +1246,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
         const ok = args.ok === true ? true : args.ok === false ? false : undefined;
         const deliveries = await store.listDeliveries({
           ok,
+          status: optional(args, "status", 20) || undefined,
           targetType: optional(args, "target_type", 20) || undefined,
           targetId: optional(args, "target_id", 120) || undefined,
           event: optional(args, "event", 40) || undefined,
@@ -1212,10 +1257,10 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
         return {
           text: deliveries
             .map((d) => {
-              const status = d.ok ? "ok" : "failed";
               const http = d.httpStatus ?? "n/a";
               const err = d.errorMessage ? ` | ${d.errorMessage}` : "";
-              return `- ${d.id} [${status}] ${d.targetType}:${d.targetName || d.targetId} ${d.event} HTTP ${http} ${d.latencyMs}ms attempts=${d.attemptCount}${err}`;
+              const next = d.nextAttemptAt ? ` next=${d.nextAttemptAt}` : "";
+              return `- ${d.id} [${d.status}] event_id=${d.eventId || "n/a"} ${d.targetType}:${d.targetName || d.targetId} ${d.event} HTTP ${http} ${d.latencyMs}ms attempts=${d.attemptCount}${next}${err}`;
             })
             .join("\n"),
         };
@@ -1229,8 +1274,55 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
       async handler(args): Promise<McpToolResult> {
         const updated = await store.retryDelivery(need(args, "id", 120));
         return {
-          text: `Retried delivery ${updated.id}: ${updated.ok ? "ok" : "failed"} HTTP ${updated.httpStatus ?? "n/a"} attempts=${updated.attemptCount}${updated.errorMessage ? ` (${updated.errorMessage})` : ""}`,
+          text: `Retried delivery ${updated.id}: ${updated.status} HTTP ${updated.httpStatus ?? "n/a"} attempts=${updated.attemptCount}${updated.errorMessage ? ` (${updated.errorMessage})` : ""}`,
           target: updated.id,
+        };
+      },
+    },
+
+    {
+      name: "replay_failed_webhook_deliveries",
+      description:
+        "Replay dead/failed webhook deliveries. Optionally limit to one target_id. Delivery ids stay stable so receivers can drop duplicates. At-least-once delivery.",
+      inputSchema: schema({
+        target_id: { ...str, description: "Optional Directory member, group, or global webhook id." },
+      }),
+      async handler(args): Promise<McpToolResult> {
+        const replayed = await store.replayFailedDeliveries(optional(args, "target_id", 120) || undefined);
+        if (replayed.length === 0) return { text: "No dead webhook deliveries to replay." };
+        return {
+          text: replayed
+            .map((d) => `- ${d.id} [${d.status}] ${d.targetType}:${d.targetName || d.targetId} attempts=${d.attemptCount}`)
+            .join("\n"),
+        };
+      },
+    },
+
+    {
+      name: "list_changes",
+      description:
+        "Poll Board records changed since an opaque cursor. Filter by assigned_to, label/tag, and optional group. Returns next_cursor. The cursor is sequence-based so same-millisecond writes are not missed.",
+      inputSchema: schema({
+        cursor: { ...str, description: "Opaque cursor from a previous next_cursor. Omit to start from the beginning of the change log." },
+        assigned_to: { ...str, description: "Directory member id, handle, or name." },
+        label: { ...str, description: "Record label/tag such as for:local-agent." },
+        group: { ...str, description: "Optional assignment group id, name, or slug." },
+        limit: { type: "number" },
+      }),
+      async handler(args): Promise<McpToolResult> {
+        const result = await store.listChanges({
+          cursor: optional(args, "cursor", 200) || undefined,
+          assignedTo: optional(args, "assigned_to", 120) || undefined,
+          label: optional(args, "label", 48) || undefined,
+          group: optional(args, "group", 120) || undefined,
+          limit: typeof args.limit === "number" ? args.limit : 50,
+        });
+        const lines = result.changes.map(
+          (change) =>
+            `- seq=${change.seq} ${change.changeKind} ${change.recordId} "${change.title}" status=${change.status || "open"} assigned_to=${change.assignedToId || "none"} tags=${change.tags.join(",") || "none"}`,
+        );
+        return {
+          text: `${lines.join("\n") || "No changes."}\nnext_cursor: ${result.next_cursor}`,
         };
       },
     },
@@ -1415,7 +1507,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
         if (hooks.length === 0) return { text: "No global firehose webhooks configured." };
         return {
           text: hooks
-            .map((h) => `- ${h.name} (${h.environment}) ${h.url} | has_bearer: ${h.hasBearer} | id: ${h.id}`)
+            .map((h) => `- ${h.name} (${h.environment}) ${h.url} | has_bearer: ${h.hasBearer} | has_signing_secret: ${h.hasSigningSecret} | labels: ${h.webhookLabels.join(",") || "none"} | id: ${h.id}`)
             .join("\n"),
         };
       },
@@ -1429,6 +1521,9 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           name: str,
           url: str,
           bearer: str,
+          signing_secret: str,
+          generate_signing_secret: { type: "boolean" },
+          webhook_labels: { type: "array", items: str },
           environment: { ...str, description: "all, preview, or production." },
           id: str,
         },
@@ -1437,15 +1532,23 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
       async handler(args): Promise<McpToolResult> {
         const envRaw = optional(args, "environment", 20);
         const environment = envRaw === "preview" || envRaw === "production" ? envRaw : "all";
+        store.lastGeneratedSigningSecret = "";
         const hook = await store.saveHook({
           id: optional(args, "id", 120) || undefined,
           name: need(args, "name", 80),
           url: need(args, "url", 500),
           bearer: optional(args, "bearer", 500) || undefined,
+          signingSecret: optional(args, "signing_secret", 500) || undefined,
+          generateSigningSecret: args.generate_signing_secret === true,
+          webhookLabels: args.webhook_labels !== undefined ? parseLabelList(args.webhook_labels) : undefined,
           environment,
         });
+        const shown = store.lastGeneratedSigningSecret
+          ? ` signing_secret (shown once): ${store.lastGeneratedSigningSecret}`
+          : "";
+        store.lastGeneratedSigningSecret = "";
         return {
-          text: `Global webhook "${hook.name}" saved (id: ${hook.id}, has_bearer: ${hook.hasBearer}).`,
+          text: `Global webhook "${hook.name}" saved (id: ${hook.id}, has_bearer: ${hook.hasBearer}, has_signing_secret: ${hook.hasSigningSecret}).${shown}`,
           target: hook.id,
         };
       },
@@ -1565,7 +1668,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     name: "notes",
     version: "0.2.0",
     description:
-      "Collaborative Board with Directory users/bots, caller/assigned_to/watch_list ownership, optional assignment groups and rosters, activity timeline, webhook delivery log, parent/subtask links, due dates, and webhook-first routing.",
+      "Collaborative Board with Directory users/bots, caller/assigned_to/watch_list ownership, optional assignment groups and rosters, activity timeline, signed webhook delivery queue, label routing, changed-since polling, parent/subtask links, due dates, and webhook-first routing.",
     tools,
   });
 }

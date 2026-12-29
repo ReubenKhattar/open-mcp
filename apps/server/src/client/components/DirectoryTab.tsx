@@ -4,6 +4,7 @@ import {
   apiFetch,
   deriveHandle,
   ROUTING_EVENTS,
+  type BoardSettings,
   type DirectoryMember,
   type MemberKind,
   type NoteHookRecord,
@@ -20,6 +21,9 @@ const EMPTY_FORM = {
   role: "",
   webhookUrl: "",
   webhookSecret: "",
+  webhookSigningSecret: "",
+  webhookLabels: "",
+  generateSigningSecret: false,
   webhookEvents: [...ROUTING_EVENTS] as RoutingEvent[],
 };
 
@@ -43,11 +47,16 @@ export function DirectoryTab({
   const [hookName, setHookName] = useState("");
   const [hookUrl, setHookUrl] = useState("");
   const [hookBearer, setHookBearer] = useState("");
+  const [hookSigningSecret, setHookSigningSecret] = useState("");
+  const [hookLabels, setHookLabels] = useState("");
   const [showFirehose, setShowFirehose] = useState(false);
   const [deliveries, setDeliveries] = useState<WebhookDelivery[]>([]);
   const [deliveryStatus, setDeliveryStatus] = useState("");
   const [deliveryTarget, setDeliveryTarget] = useState("");
   const [deliveryEvent, setDeliveryEvent] = useState("");
+  const [shownSecret, setShownSecret] = useState("");
+  const [settings, setSettings] = useState<BoardSettings | null>(null);
+  const [replayTarget, setReplayTarget] = useState("");
 
   const users = useMemo(() => members.filter((m) => m.kind === "user"), [members]);
   const bots = useMemo(() => members.filter((m) => m.kind === "bot"), [members]);
@@ -74,8 +83,18 @@ export function DirectoryTab({
     }
   }
 
+  async function loadSettings() {
+    try {
+      const data = await apiFetch<{ settings: BoardSettings }>("/api/settings");
+      setSettings(data.settings);
+    } catch {
+      // Settings should not block Directory.
+    }
+  }
+
   useEffect(() => {
     void loadHooks();
+    void loadSettings();
   }, []);
 
   useEffect(() => {
@@ -92,6 +111,9 @@ export function DirectoryTab({
       role: member.role,
       webhookUrl: member.webhookUrl,
       webhookSecret: "",
+      webhookSigningSecret: "",
+      webhookLabels: member.webhookLabels.join(", "),
+      generateSigningSecret: false,
       webhookEvents: member.webhookEvents.length ? member.webhookEvents : [...ROUTING_EVENTS],
     });
   }
@@ -113,14 +135,19 @@ export function DirectoryTab({
         role: form.role,
         webhookUrl: form.webhookUrl,
         webhookSecret: form.webhookSecret || undefined,
+        webhookSigningSecret: form.webhookSigningSecret || undefined,
+        generateSigningSecret: form.generateSigningSecret || undefined,
+        webhookLabels: form.webhookLabels.split(",").map((item) => item.trim()).filter(Boolean),
         webhookEvents: form.webhookEvents,
         upsert: true,
       };
       if (editingId) {
-        await apiFetch(`/api/directory/${editingId}`, { method: "PATCH", body: JSON.stringify(payload) });
+        const saved = await apiFetch<{ member: DirectoryMember; signingSecret?: string }>(`/api/directory/${editingId}`, { method: "PATCH", body: JSON.stringify(payload) });
+        if (saved.signingSecret) setShownSecret(saved.signingSecret);
         setNotice(`Updated ${form.name}. They are selectable as Caller, Assigned To, and Watch List immediately.`);
       } else {
-        await apiFetch("/api/directory", { method: "POST", body: JSON.stringify(payload) });
+        const saved = await apiFetch<{ member: DirectoryMember; signingSecret?: string }>("/api/directory", { method: "POST", body: JSON.stringify(payload) });
+        if (saved.signingSecret) setShownSecret(saved.signingSecret);
         setNotice(`Onboarded ${form.name}. They now appear in Caller, Assigned To, Watch List, and Acting as.`);
       }
       resetForm();
@@ -167,11 +194,20 @@ export function DirectoryTab({
     try {
       await apiFetch("/api/hooks", {
         method: "POST",
-        body: JSON.stringify({ name: hookName, url: hookUrl, bearer: hookBearer || undefined, environment: "all" }),
+        body: JSON.stringify({
+          name: hookName,
+          url: hookUrl,
+          bearer: hookBearer || undefined,
+          signingSecret: hookSigningSecret || undefined,
+          webhookLabels: hookLabels.split(",").map((item) => item.trim()).filter(Boolean),
+          environment: "all",
+        }),
       });
       setHookName("");
       setHookUrl("");
       setHookBearer("");
+      setHookSigningSecret("");
+      setHookLabels("");
       await loadHooks();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to save global webhook");
@@ -206,6 +242,8 @@ export function DirectoryTab({
             {member.webhookUrl ? "Webhook ready" : "No webhook"}
           </span>
           <span className="pill">{member.hasWebhookSecret ? "Secret set" : "No secret"}</span>
+          <span className="pill">{member.hasWebhookSigningSecret ? "Signing set" : "No signing"}</span>
+          {member.webhookLabels.map((label) => <span key={label} className="pill accent">{label}</span>)}
         </div>
         {member.webhookUrl && <div className="muted" style={{ marginTop: 6, wordBreak: "break-all" }}>{member.webhookUrl}</div>}
         {ping[member.id] && <div className="muted" style={{ marginTop: 6 }}>{ping[member.id]}</div>}
@@ -229,11 +267,18 @@ export function DirectoryTab({
       <div className="page-head">
         <div>
           <h2>Directory</h2>
-          <p>Onboard users and bots in one step: identity, role, webhook URL, Bearer secret, and event preferences.</p>
+          <p>Onboard users and bots in one step: identity, role, webhook URL, Bearer secret, optional HMAC signing secret, label subscriptions, and event preferences.</p>
         </div>
       </div>
       {error && <div className="error-banner">{error}</div>}
       {notice && <div className="success-banner">{notice}</div>}
+      {shownSecret && (
+        <div className="success-banner">
+          <strong>Copy this signing secret now (shown once):</strong>
+          <pre className="code-block">{shownSecret}</pre>
+          <button type="button" className="secondary sm" onClick={() => setShownSecret("")}>Dismiss</button>
+        </div>
+      )}
 
       <div className="card">
         <h2>{editingId ? "Edit member" : "Add user or bot"}</h2>
@@ -287,6 +332,20 @@ export function DirectoryTab({
               <input type="password" value={form.webhookSecret} onChange={(e) => setForm((prev) => ({ ...prev, webhookSecret: e.target.value }))} placeholder={editingId ? "Leave blank to keep current secret" : "Optional"} />
             </div>
           </div>
+          <div className="row">
+            <div className="field">
+              <label>HMAC signing secret</label>
+              <input type="password" value={form.webhookSigningSecret} onChange={(e) => setForm((prev) => ({ ...prev, webhookSigningSecret: e.target.value }))} placeholder={editingId ? "Leave blank to keep current signing secret" : "Optional"} />
+            </div>
+            <div className="field" style={{ flex: 2 }}>
+              <label>Label subscriptions</label>
+              <input value={form.webhookLabels} onChange={(e) => setForm((prev) => ({ ...prev, webhookLabels: e.target.value }))} placeholder="for:local-agent, for:cloud-agent" />
+            </div>
+          </div>
+          <label className="row" style={{ gap: 8, marginBottom: 12 }}>
+            <input type="checkbox" checked={form.generateSigningSecret} onChange={(e) => setForm((prev) => ({ ...prev, generateSigningSecret: e.target.checked }))} />
+            Generate a signing secret and show it once
+          </label>
           <div className="field">
             <label>Event preferences</label>
             <div className="watch-picker">
@@ -341,13 +400,21 @@ export function DirectoryTab({
               <label>Bearer secret</label>
               <input type="password" value={hookBearer} onChange={(e) => setHookBearer(e.target.value)} />
             </div>
+            <div className="field">
+              <label>Signing secret</label>
+              <input type="password" value={hookSigningSecret} onChange={(e) => setHookSigningSecret(e.target.value)} />
+            </div>
+            <div className="field">
+              <label>Labels</label>
+              <input value={hookLabels} onChange={(e) => setHookLabels(e.target.value)} placeholder="for:local-agent" />
+            </div>
           </div>
           <button type="submit">Save firehose webhook</button>
         </form>
         <ul className="plain-list">
           {hooks.map((hook) => (
             <li key={hook.id} className="row space-between">
-              <span>{hook.name} · {hook.url}</span>
+              <span>{hook.name} · {hook.url}{hook.hasSigningSecret ? " · signing set" : ""}{hook.webhookLabels.length ? ` · ${hook.webhookLabels.join(", ")}` : ""}</span>
               <button type="button" className="danger sm" onClick={() => void apiFetch(`/api/hooks/${hook.id}`, { method: "DELETE" }).then(loadHooks)}>Delete</button>
             </li>
           ))}
@@ -364,6 +431,10 @@ export function DirectoryTab({
         <div className="row" style={{ padding: "0 1rem 0.75rem" }}>
           <select aria-label="Filter deliveries by status" value={deliveryStatus} onChange={(e) => setDeliveryStatus(e.target.value)}>
             <option value="">All statuses</option>
+            <option value="pending">Pending</option>
+            <option value="retrying">Retrying</option>
+            <option value="delivered">Delivered</option>
+            <option value="dead">Dead</option>
             <option value="ok">Succeeded</option>
             <option value="failed">Failed</option>
           </select>
@@ -380,6 +451,21 @@ export function DirectoryTab({
             ))}
           </select>
           <button type="button" className="secondary sm" onClick={() => void loadDeliveries()}>Refresh</button>
+          <input aria-label="Replay failed deliveries for target id" value={replayTarget} onChange={(e) => setReplayTarget(e.target.value)} placeholder="Target id for replay all failed" />
+          <button
+            type="button"
+            className="secondary sm"
+            onClick={() => {
+              void apiFetch("/api/webhooks/deliveries/replay-failed", {
+                method: "POST",
+                body: JSON.stringify({ targetId: replayTarget || undefined }),
+              })
+                .then(() => loadDeliveries())
+                .catch((err) => setError(err instanceof Error ? err.message : "Replay failed"));
+            }}
+          >
+            Replay all failed
+          </button>
         </div>
         <div className="table-wrap">
           <table className="data-table delivery-table">
@@ -388,10 +474,10 @@ export function DirectoryTab({
                 <th>Status</th>
                 <th>Target</th>
                 <th>Event</th>
+                <th>Delivery</th>
                 <th>HTTP</th>
-                <th>Latency</th>
                 <th>Attempts</th>
-                <th>Error</th>
+                <th>Next / Error</th>
                 <th />
               </tr>
             </thead>
@@ -400,18 +486,21 @@ export function DirectoryTab({
                 <tr><td colSpan={8} className="muted">No webhook deliveries recorded yet.</td></tr>
               ) : deliveries.map((d) => (
                 <tr key={d.id}>
-                  <td><span className={`pill ${d.ok ? "ok" : "danger"}`}>{d.ok ? "ok" : "failed"}</span></td>
+                  <td><span className={`pill ${d.status === "delivered" ? "ok" : d.status === "retrying" || d.status === "pending" ? "warn" : "danger"}`}>{d.status}</span></td>
                   <td>
                     <strong>{d.targetName || d.targetId || d.targetType}</strong>
                     <div className="muted">{d.targetType} · {d.targetUrl}</div>
                   </td>
                   <td>{d.event}</td>
-                  <td>{d.httpStatus ?? "—"}</td>
-                  <td>{d.latencyMs}ms</td>
-                  <td>{d.attemptCount}</td>
-                  <td className="muted">{d.errorMessage || "—"}</td>
                   <td>
-                    {!d.ok && (
+                    <div className="muted">{d.id}</div>
+                    <div className="muted">event {d.eventId || "—"}</div>
+                  </td>
+                  <td>{d.httpStatus ?? "—"}</td>
+                  <td>{d.attemptCount}</td>
+                  <td className="muted">{d.nextAttemptAt ? `next ${d.nextAttemptAt}` : d.errorMessage || d.deadReason || "—"}</td>
+                  <td>
+                    {d.status !== "delivered" && (
                       <button
                         type="button"
                         className="secondary sm"
@@ -421,7 +510,7 @@ export function DirectoryTab({
                             .catch((err) => setError(err instanceof Error ? err.message : "Retry failed"));
                         }}
                       >
-                        Retry
+                        Replay
                       </button>
                     )}
                   </td>
@@ -430,6 +519,29 @@ export function DirectoryTab({
             </tbody>
           </table>
         </div>
+      </div>
+
+      <div className="card" style={{ marginTop: 16 }}>
+        <h2>LAN webhook settings</h2>
+        <p className="muted">
+          Plain HTTP is allowed for loopback by default. Enable LAN HTTP only on a trusted network so Board can reach Docker or LAN receivers at private addresses, <code>.local</code>, or <code>host.docker.internal</code>. Public hosts still require HTTPS. This setting is off unless you opt in.
+        </p>
+        <label className="row" style={{ gap: 8 }}>
+          <input
+            type="checkbox"
+            checked={Boolean(settings?.allowLanHttp)}
+            onChange={(e) => {
+              const allowLanHttp = e.target.checked;
+              void apiFetch<{ settings: BoardSettings }>("/api/settings", {
+                method: "PATCH",
+                body: JSON.stringify({ allowLanHttp }),
+              })
+                .then((data) => setSettings(data.settings))
+                .catch((err) => setError(err instanceof Error ? err.message : "Failed to update settings"));
+            }}
+          />
+          Allow plain HTTP webhooks to LAN / Docker / .local targets
+        </label>
       </div>
     </div>
   );

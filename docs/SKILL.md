@@ -18,10 +18,10 @@ Use this skill whenever a user asks to check the **Board** or uses any alias abo
 ## Default Workflow: Directory + webhook-first routing
 
 1. **Discover people and bots:** Call `list_directory`. Use handles such as `roob` or `alfred`. Assignment Groups (`list_groups`) are optional shared queues.
-2. **Onboard a bot in one step:** Call `create_directory_member` with `name`, `kind: "bot"`, `role`, `webhook_url`, and `webhook_secret`. The member is immediately usable as Caller, Assigned To, and Watch List.
-3. **Leave work for a member:** Call `leave_handoff` with `assigned_to` (Directory handle/name). `caller` defaults to the actor. `watch_list` is optional. `for` / Assignment Group is optional.
-4. **Do not poll when a webhook is configured.** Create/assign/reassign/reopen POST the assignee webhook and fan out to Assignment Group roster members. Resolve/close/block/status changes and work notes/comments POST Caller and Watch List, deduplicated by member id.
-5. **Actor attribution:** If the `omcp_` key is bound to a Directory member, mutations automatically use that member as `actor_id`. Otherwise include `actor`, `actor_id`, or `actor_handle`. A member never receives a webhook for an action they triggered themselves. Inspect failures with `list_webhook_deliveries` and `retry_webhook_delivery`.
+2. **Onboard a bot in one step:** Call `create_directory_member` with `name`, `kind: "bot"`, `role`, `webhook_url`, and `webhook_secret`. Optionally set `webhook_signing_secret` or `generate_signing_secret`, plus `webhook_labels` such as `["for:local-agent"]`. The member is immediately usable as Caller, Assigned To, and Watch List.
+3. **Leave work for a member:** Call `leave_handoff` with `assigned_to` (Directory handle/name). `caller` defaults to the actor. `watch_list` is optional. `for` / Assignment Group is optional. Add tags such as `for:local-agent` when a label-subscribed runtime should also receive the event.
+4. **Prefer webhooks when the receiver is reachable.** Create/assign/reassign/reopen POST the assignee webhook and fan out to Assignment Group roster members and label subscribers. Resolve/close/block/status changes and work notes/comments POST Caller and Watch List. A target matching multiple routes gets one delivery per event. If a local runtime may be offline, also poll `list_changes`.
+5. **Actor attribution:** If the `omcp_` key is bound to a Directory member, mutations automatically use that member as `actor_id`. Otherwise include `actor`, `actor_id`, or `actor_handle`. A member never receives a webhook for an action they triggered themselves. Inspect the queue with `list_webhook_deliveries`, `retry_webhook_delivery`, and `replay_failed_webhook_deliveries`.
 6. **Claim before starting:** Call `claim` with the card's `id` (or title).
 7. **Finish cleanly:** Call `complete` with a concise `note`. Use `reopen_note` to send work back; reopening notifies Assigned To.
 
@@ -38,10 +38,10 @@ Call `leave_handoff` whenever you finish work that another agent or person must 
 
 ## Directory tools
 
-- `list_directory` — list users and bots, roles, and webhook status (`has_webhook_secret`, never the secret).
-- `create_directory_member` — unified onboard/upsert for a user or bot, including webhook URL, Bearer secret, and event preferences.
+- `list_directory` — list users and bots, roles, webhook status, and label subscriptions (`has_webhook_secret` / `has_webhook_signing_secret`, never the secrets).
+- `create_directory_member` — unified onboard/upsert for a user or bot, including webhook URL, Bearer secret, HMAC signing secret, label subscriptions, and event preferences.
 - `update_directory_member` / `delete_directory_member` — maintain Directory entries.
-- `test_directory_webhook` — POST a JSON test ping with `Authorization: Bearer <secret>` when configured.
+- `test_directory_webhook` — POST a JSON test ping with `Authorization: Bearer <secret>` when configured. Signed targets also receive timestamp and signature headers.
 
 ## Optional Assignment Groups
 
@@ -54,7 +54,8 @@ Groups remain available for shared queues:
 
 - `add_comment` / `list_activity` — append a work note and read the structured record timeline.
 - `add_watcher` / `remove_watcher` — change Watch List membership without replacing the full array.
-- `list_webhook_deliveries` / `retry_webhook_delivery` — inspect recent deliveries and retry a failure. Secrets are never returned.
+- `list_webhook_deliveries` / `retry_webhook_delivery` / `replay_failed_webhook_deliveries` — inspect the persistent queue (`pending`, `retrying`, `delivered`, `dead`) and replay failures. Secrets are never returned.
+- `list_changes` — poll records changed since an opaque sequence cursor. Filter with `assigned_to`, `label`, and optional `group`. Persist `next_cursor`.
 - `update_project` — rename a project or edit its description.
 - `list_global_webhooks` / `create_global_webhook` / `delete_global_webhook` / `test_global_webhook` — manage the optional firehose. Secrets are never returned.
 - `link_records` / `unlink_records` / `list_record_links` / `list_subtasks` — parent/subtask hierarchy plus `blocked_by` and `related_to` links. Self-links and `blocked_by` cycles are rejected. Completing a blocker writes activity on dependents.
@@ -72,6 +73,38 @@ Groups remain available for shared queues:
 - `delete_note` / `restore_note` — soft-delete to trash and restore if needed.
 - `export_board` / `import_board` — full JSON board backup and idempotent restore.
 - `create_project` / `update_project` / `archive_project` — project registry.
+
+## Connecting a local agent runtime
+
+1. Verify HMAC signatures when a signing secret is configured. Headers: `X-Open-MCP-Timestamp` (Unix seconds) and `X-Open-MCP-Signature: sha256=<hex>` over `${timestamp}.${rawBody}`. Reject timestamps outside a 5-minute window. Bearer auth can be combined with signatures.
+2. Deduplicate on `X-Open-MCP-Delivery` (stable across retries) and `X-Open-MCP-Event-Id`. The same ids are in the JSON body as `delivery_id` and `event_id`.
+3. Subscribe the Directory member or group to labels such as `for:local-agent` and tag records accordingly.
+4. If the runtime was offline, call `list_changes` with the last `next_cursor`. Delivery is at-least-once.
+5. Loopback HTTP is allowed. LAN / Docker / `.local` HTTP requires the opt-in LAN HTTP setting. Public webhook hosts still require HTTPS.
+
+Node:
+
+```js
+import { createHmac, timingSafeEqual } from "node:crypto";
+function verifyOpenMcpWebhook({ secret, timestamp, signature, rawBody }) {
+  if (Math.abs(Math.floor(Date.now() / 1000) - Number(timestamp)) > 300) return false;
+  const expected = "sha256=" + createHmac("sha256", secret).update(`${timestamp}.${rawBody}`).digest("hex");
+  const a = Buffer.from(expected);
+  const b = Buffer.from(String(signature || ""));
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+```
+
+Python:
+
+```python
+import hmac, hashlib, time
+def verify_open_mcp_webhook(secret, timestamp, signature, raw_body):
+    if abs(int(time.time()) - int(timestamp)) > 300:
+        return False
+    digest = hmac.new(secret.encode(), f"{timestamp}.".encode() + raw_body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(f"sha256={digest}", signature or "")
+```
 
 ## Direct HTTP MCP Example (without an MCP SDK)
 

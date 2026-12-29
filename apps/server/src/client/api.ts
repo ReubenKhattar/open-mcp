@@ -43,6 +43,8 @@ export interface MemberSummary {
 export interface DirectoryMember extends MemberSummary {
   webhookUrl: string;
   hasWebhookSecret: boolean;
+  hasWebhookSigningSecret: boolean;
+  webhookLabels: string[];
   webhookEvents: RoutingEvent[];
   createdAt: string;
   updatedAt: string;
@@ -109,6 +111,8 @@ export interface AssignmentGroup {
   description: string;
   webhookUrl: string;
   hasWebhookBearer: boolean;
+  hasWebhookSigningSecret: boolean;
+  webhookLabels: string[];
   members: MemberSummary[];
   createdAt: string;
   updatedAt: string;
@@ -142,6 +146,7 @@ export interface RecordActivity {
 
 export interface WebhookDelivery {
   id: string;
+  eventId: string;
   targetType: "member" | "group" | "global";
   targetId: string;
   targetName: string;
@@ -151,11 +156,22 @@ export interface WebhookDelivery {
   httpStatus: number | null;
   latencyMs: number;
   ok: boolean;
+  status: "pending" | "retrying" | "delivered" | "dead";
   errorMessage: string;
+  deadReason: string;
   attemptCount: number;
   payloadJson: string;
+  route: string;
+  nextAttemptAt: string;
   createdAt: string;
   lastAttemptAt: string;
+}
+
+export interface BoardSettings {
+  allowLanHttp: boolean;
+  webhookMaxAttempts: number;
+  webhookRetryMs: number;
+  webhookMaxAgeMs: number;
 }
 
 export interface KeyAuditEvent {
@@ -177,6 +193,8 @@ export interface NoteHookRecord {
   name: string;
   url: string;
   hasBearer: boolean;
+  hasSigningSecret: boolean;
+  webhookLabels: string[];
   updatedAt: string;
 }
 

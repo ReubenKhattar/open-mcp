@@ -19,10 +19,10 @@ export function normalizeTags(value: unknown): string[] {
       .trim()
       .toLowerCase()
       .replace(/\s+/g, "-")
-      .replace(/[^a-z0-9-]/g, "")
-      .slice(0, 24);
+      .replace(/[^a-z0-9:_-]/g, "")
+      .slice(0, 48);
     if (tag && !out.includes(tag)) out.push(tag);
-    if (out.length >= 8) break;
+    if (out.length >= 16) break;
   }
   return out;
 }
