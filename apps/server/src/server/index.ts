@@ -1,7 +1,7 @@
 import { mkdirSync, writeFileSync, unlinkSync } from "node:fs";
 import { serve } from "@hono/node-server";
 import { resolveStateDir, serverLockPath } from "@open-mcp/core";
-import { createOpenMcpApp } from "./app.js";
+import { createOpenMcpApp, type OpenMcpAppInstance } from "./app.js";
 import { assertSafeBind, listenLogLines, loadConfig } from "./config.js";
 
 const config = loadConfig();
@@ -14,9 +14,19 @@ try {
 
 const stateDir = resolveStateDir({ databaseUrl: config.databaseUrl, pgliteDataDir: config.pgliteDataDir });
 mkdirSync(stateDir, { recursive: true });
-writeFileSync(serverLockPath(stateDir), `${process.pid}\n`);
 
-const instance = await createOpenMcpApp(config);
+let instance: OpenMcpAppInstance;
+try {
+  instance = await createOpenMcpApp(config);
+} catch (err) {
+  const message = err instanceof Error ? err.stack ?? err.message : JSON.stringify(err);
+  console.error(`[open-mcp] Failed to start: ${message}`);
+  process.exit(1);
+}
+
+// Write the lock after PGlite opens. A lock file in a fresh data directory
+// makes the embedded database abort before it can initialize.
+writeFileSync(serverLockPath(stateDir), `${process.pid}\n`);
 
 const server = serve(
   {

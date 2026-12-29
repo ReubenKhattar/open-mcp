@@ -1,4 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { existsSync, unlinkSync } from "node:fs";
+import { join } from "node:path";
 import { PGlite, type Transaction } from "@electric-sql/pglite";
 import pg from "pg";
 
@@ -26,6 +28,14 @@ export interface CreateDbOptions {
 }
 
 const txStorage = new AsyncLocalStorage<DbClient>();
+
+function clearUninitializedPgliteLock(dataDir: string): void {
+  // PGlite treats a non-empty directory that is not a database as fatal.
+  // A leftover server.lock from a crashed first start must not block open.
+  if (existsSync(join(dataDir, "PG_VERSION"))) return;
+  const lockPath = join(dataDir, "server.lock");
+  if (existsSync(lockPath)) unlinkSync(lockPath);
+}
 
 function wrapTransactionClient(
   driver: DbClient["driver"],
@@ -108,6 +118,7 @@ export async function createDbClient(options: CreateDbOptions = {}): Promise<DbC
   }
 
   const dataDir = options.pgliteDataDir?.trim();
+  if (dataDir && dataDir !== "memory://") clearUninitializedPgliteLock(dataDir);
   const pglite = dataDir && dataDir !== "memory://" ? new PGlite(dataDir) : new PGlite();
   await pglite.waitReady;
 

@@ -1,4 +1,4 @@
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -25,6 +25,14 @@ describe("pglite transactions", () => {
     });
     const rows = await db.query<{ id: string }>("select id from tx_items order by id");
     expect(rows.rows.map((row) => row.id)).toEqual(["a", "b"]);
+  });
+
+  it("opens a fresh data directory that still has a leftover server.lock", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "omcp-lock-"));
+    writeFileSync(join(dataDir, "server.lock"), "1\n");
+    const locked = await createDbClient({ pgliteDataDir: dataDir });
+    await locked.query("select 1 as ok");
+    await locked.close();
   });
 
   it("keeps a concurrent write out of an open transaction", async () => {
