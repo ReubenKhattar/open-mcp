@@ -1,4 +1,4 @@
-import { defineConfig } from "@playwright/test";
+import { defineConfig, devices } from "@playwright/test";
 
 const port = Number(process.env.E2E_PORT || 3460);
 
@@ -13,6 +13,22 @@ export default defineConfig({
     screenshot: "off",
     trace: "off",
   },
+  projects: [
+    {
+      name: "desktop",
+      testIgnore: /mobile-nav\.spec\.ts/,
+      use: { viewport: { width: 1440, height: 900 } },
+    },
+    {
+      name: "iphone",
+      testMatch: /mobile-nav\.spec\.ts/,
+      use: {
+        ...devices["iPhone 13"],
+        browserName: "chromium",
+        defaultBrowserType: "chromium",
+      },
+    },
+  ],
   webServer: {
     command: "node dist/server/index.js",
     url: `http://127.0.0.1:${port}/api/health`,
