@@ -25,6 +25,9 @@ export function GroupsProjectsTab({
   const [gDesc, setGDesc] = useState("");
   const [gUrl, setGUrl] = useState("");
   const [gBearer, setGBearer] = useState("");
+  const [gSigning, setGSigning] = useState("");
+  const [gLabels, setGLabels] = useState("");
+  const [shownSecret, setShownSecret] = useState("");
   const [pName, setPName] = useState("");
   const [pDesc, setPDesc] = useState("");
   const [addMember, setAddMember] = useState<Record<string, string>>({});
@@ -47,19 +50,24 @@ export function GroupsProjectsTab({
     setError("");
     setNotice("");
     try {
-      await apiFetch("/api/groups", {
+      const saved = await apiFetch<{ signingSecret?: string }>("/api/groups", {
         method: "POST",
         body: JSON.stringify({
           name: gName,
           description: gDesc,
           webhookUrl: gUrl || undefined,
           webhookBearer: gBearer || undefined,
+          webhookSigningSecret: gSigning || undefined,
+          webhookLabels: gLabels.split(",").map((item) => item.trim()).filter(Boolean),
         }),
       });
+      if (saved.signingSecret) setShownSecret(saved.signingSecret);
       setGName("");
       setGDesc("");
       setGUrl("");
       setGBearer("");
+      setGSigning("");
+      setGLabels("");
       setNotice("Assignment group created.");
       await onReload();
     } catch (err) {
@@ -172,6 +180,13 @@ export function GroupsProjectsTab({
       </div>
       {error && <div className="error-banner">{error}</div>}
       {notice && <div className="success-banner">{notice}</div>}
+      {shownSecret && (
+        <div className="success-banner">
+          <strong>Copy this signing secret now (shown once):</strong>
+          <pre className="code-block">{shownSecret}</pre>
+          <button type="button" className="secondary sm" onClick={() => setShownSecret("")}>Dismiss</button>
+        </div>
+      )}
 
       <div className="grid-2">
         <div className="card">
@@ -192,6 +207,14 @@ export function GroupsProjectsTab({
             <div className="field">
               <label>Webhook Bearer (optional)</label>
               <input type="password" value={gBearer} onChange={(e) => setGBearer(e.target.value)} />
+            </div>
+            <div className="field">
+              <label>HMAC signing secret (optional)</label>
+              <input type="password" value={gSigning} onChange={(e) => setGSigning(e.target.value)} />
+            </div>
+            <div className="field">
+              <label>Label subscriptions (optional)</label>
+              <input value={gLabels} onChange={(e) => setGLabels(e.target.value)} placeholder="for:local-agent" />
             </div>
             <button type="submit"><Plus size={14} /> Add Group</button>
           </form>
@@ -227,7 +250,7 @@ export function GroupsProjectsTab({
                 <span className="pill accent">{countForGroup(g.name)}</span>
               </div>
               <div className="muted">{g.description || g.slug}</div>
-              <div className="muted" style={{ marginTop: 6 }}>{g.webhookUrl || "No group webhook"}</div>
+              <div className="muted" style={{ marginTop: 6 }}>{g.webhookUrl || "No group webhook"}{g.hasWebhookSigningSecret ? " · signing set" : ""}{g.webhookLabels?.length ? ` · ${g.webhookLabels.join(", ")}` : ""}</div>
               {ping[g.id] && <div className="muted" style={{ marginTop: 4 }}>{ping[g.id]}</div>}
               <div className="row" style={{ marginTop: 10 }}>
                 {roster.length === 0 ? <span className="muted">No members yet</span> : roster.map((member) => (

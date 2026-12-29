@@ -1,5 +1,17 @@
 import { isSealedSecret, openSecret, sealSecret } from "@open-mcp/core";
 import type { MemberWebhookPayload, NoteNotice } from "./types.js";
+import {
+  webhookSignatureHeaders,
+  WEBHOOK_DELIVERY_HEADER,
+  WEBHOOK_EVENT_ID_HEADER,
+} from "./signing.js";
+import {
+  assertSafeWebhookDestination,
+  envAllowsLanHttp,
+  normalizeWebhookUrl,
+  webhookUrlError,
+  type WebhookUrlPolicy,
+} from "./webhook-url.js";
 
 const DEV_FALLBACK_HOOK_KEY = "open-mcp-local-dev-hook-encryption-key";
 
@@ -25,30 +37,21 @@ export function decryptHookBearer(stored: string, explicitKey?: string): string 
   return openSecret(stored, resolveHookSecret(explicitKey));
 }
 
-export function normalizeHookUrl(raw: string): string | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  let url: URL;
-  try {
-    url = new URL(trimmed);
-  } catch {
-    return null;
-  }
-  const isLocal = url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "::1";
-  if (url.protocol !== "https:" && !(url.protocol === "http:" && isLocal)) {
-    return null;
-  }
-  if (url.username || url.password) return null;
-  url.hash = "";
-  if (url.pathname.length > 1 && url.pathname.endsWith("/")) {
-    url.pathname = url.pathname.slice(0, -1);
-  }
-  return url.toString();
+export function defaultWebhookUrlPolicy(overrides: WebhookUrlPolicy = {}): WebhookUrlPolicy {
+  return {
+    allowLanHttp: overrides.allowLanHttp ?? envAllowsLanHttp(),
+    grandfatherStoredLanHttp: overrides.grandfatherStoredLanHttp,
+  };
+}
+
+export function normalizeHookUrl(raw: string, policy?: WebhookUrlPolicy): string | null {
+  return normalizeWebhookUrl(raw, defaultWebhookUrlPolicy(policy));
 }
 
 export interface WebhookTarget {
   url: string;
   bearer: string;
+  signingSecret?: string;
   targetType?: "member" | "group" | "global";
   targetId?: string;
   targetName?: string;
@@ -58,11 +61,13 @@ export function deduplicateTargets(targets: WebhookTarget[]): WebhookTarget[] {
   const out: WebhookTarget[] = [];
   const seen = new Map<string, number>();
   for (const target of targets) {
-    const url = normalizeHookUrl(target.url);
+    const url = normalizeHookUrl(target.url, { grandfatherStoredLanHttp: true });
     if (!url) continue;
     const bearer = target.bearer.trim();
-    const idx = seen.get(url);
+    const key = `${target.targetType ?? "global"}:${target.targetId ?? url}`;
+    const idx = seen.get(key) ?? seen.get(url);
     if (idx === undefined) {
+      seen.set(key, out.length);
       seen.set(url, out.length);
       out.push({ ...target, url, bearer });
     } else if (!out[idx].bearer && bearer) {
@@ -72,7 +77,7 @@ export function deduplicateTargets(targets: WebhookTarget[]): WebhookTarget[] {
   return out;
 }
 
-const SECRET_KEY = /^(authorization|bearer|secret|token|password|webhook_secret|webhooksecret|webhook_bearer|webhookbearer)$/i;
+const SECRET_KEY = /^(authorization|bearer|secret|token|password|webhook_secret|webhooksecret|webhook_bearer|webhookbearer|signing_secret|signingsecret|webhook_signing_secret|webhooksigningsecret)$/i;
 
 export function sanitizeWebhookPayload(payload: unknown): string {
   const walk = (value: unknown): unknown => {
@@ -105,20 +110,37 @@ export interface WebhookAttemptResult {
 export interface WebhookRetryOptions {
   maxAttempts?: number;
   retryBaseMs?: number;
+  maxAgeMs?: number;
 }
 
 export function resolveWebhookRetryOptions(explicit?: WebhookRetryOptions): Required<WebhookRetryOptions> {
   const envAttempts = Number(process.env.OPEN_MCP_WEBHOOK_MAX_ATTEMPTS ?? "");
   const envBase = Number(process.env.OPEN_MCP_WEBHOOK_RETRY_MS ?? "");
-  const maxAttempts = Math.min(Math.max(explicit?.maxAttempts ?? (Number.isFinite(envAttempts) && envAttempts > 0 ? envAttempts : 3), 1), 8);
-  const retryBaseMs = Math.max(explicit?.retryBaseMs ?? (Number.isFinite(envBase) && envBase >= 0 ? envBase : 150), 0);
-  return { maxAttempts, retryBaseMs };
+  const envAge = Number(process.env.OPEN_MCP_WEBHOOK_MAX_AGE_MS ?? "");
+  const maxAttempts = Math.min(
+    Math.max(explicit?.maxAttempts ?? (Number.isFinite(envAttempts) && envAttempts > 0 ? envAttempts : 8), 1),
+    32,
+  );
+  const retryBaseMs = Math.max(explicit?.retryBaseMs ?? (Number.isFinite(envBase) && envBase >= 0 ? envBase : 500), 0);
+  const maxAgeMs = Math.max(
+    explicit?.maxAgeMs ?? (Number.isFinite(envAge) && envAge > 0 ? envAge : 24 * 60 * 60 * 1000),
+    1000,
+  );
+  return { maxAttempts, retryBaseMs, maxAgeMs };
 }
 
 export function shouldRetryWebhook(result: WebhookAttemptResult): boolean {
   if (result.ok) return false;
+  if (result.status === 429) return true;
   if (result.status !== undefined && result.status >= 400 && result.status < 500) return false;
   return true;
+}
+
+export function backoffWithJitter(attempt: number, retryBaseMs: number): number {
+  const exp = Math.max(retryBaseMs, 0) * 2 ** Math.max(attempt - 1, 0);
+  const capped = Math.min(exp, 15 * 60 * 1000);
+  const jitter = capped * 0.25 * Math.random();
+  return Math.round(capped + jitter);
 }
 
 function sleep(ms: number): Promise<void> {
@@ -126,14 +148,38 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function postJson(url: string, bearer: string, body: string, timeoutMs = 4000): Promise<Response> {
-  const headers: Record<string, string> = { "content-type": "application/json" };
-  if (bearer) headers.authorization = `Bearer ${bearer}`;
-  return fetch(url, {
+export interface WebhookSendOptions {
+  bearer?: string;
+  signingSecret?: string;
+  deliveryId?: string;
+  eventId?: string;
+  event?: string;
+  timeoutMs?: number;
+  urlPolicy?: WebhookUrlPolicy;
+}
+
+async function postJson(url: string, body: string, options: WebhookSendOptions = {}): Promise<Response> {
+  const safeUrl = await assertSafeWebhookDestination(url, defaultWebhookUrlPolicy({
+    ...options.urlPolicy,
+    grandfatherStoredLanHttp: options.urlPolicy?.grandfatherStoredLanHttp ?? true,
+  }));
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    ...webhookSignatureHeaders({
+      deliveryId: options.deliveryId || "unknown",
+      eventId: options.eventId || "unknown",
+      event: options.event || "",
+      rawBody: body,
+      signingSecret: options.signingSecret,
+    }),
+  };
+  if (options.bearer) headers.authorization = `Bearer ${options.bearer}`;
+  return fetch(safeUrl, {
     method: "POST",
     headers,
     body,
-    signal: AbortSignal.timeout(timeoutMs),
+    signal: AbortSignal.timeout(options.timeoutMs ?? 4000),
+    redirect: "manual",
   });
 }
 
@@ -142,10 +188,11 @@ export async function postWebhookJson(
   bearer: string,
   body: string,
   timeoutMs = 8000,
+  extra: Omit<WebhookSendOptions, "bearer" | "timeoutMs"> = {},
 ): Promise<WebhookAttemptResult> {
   const started = Date.now();
   try {
-    const res = await postJson(url, bearer, body, timeoutMs);
+    const res = await postJson(url, body, { ...extra, bearer, timeoutMs });
     const latencyMs = Date.now() - started;
     return {
       ok: res.ok,
@@ -176,7 +223,7 @@ export async function deliverWithRetry(
     attemptCount = attempt;
     await onAttempt?.(last, attempt);
     if (last.ok || !shouldRetryWebhook(last) || attempt === maxAttempts) break;
-    await sleep(retryBaseMs * 2 ** (attempt - 1));
+    await sleep(backoffWithJitter(attempt, retryBaseMs));
   }
   return { ...last, attemptCount };
 }
@@ -189,12 +236,23 @@ export interface DeliveryLogInput {
   event: string;
   recordId: string;
   payload: unknown;
+  eventId?: string;
 }
 
 export type DeliveryLogger = {
   begin(input: DeliveryLogInput): Promise<string>;
   recordAttempt(id: string, result: WebhookAttemptResult, attemptCount: number): Promise<void>;
 };
+
+function withDeliveryIds(payload: unknown, deliveryId: string, eventId: string): Record<string, unknown> {
+  const base: Record<string, unknown> =
+    payload && typeof payload === "object" && !Array.isArray(payload)
+      ? { ...(payload as Record<string, unknown>) }
+      : { value: payload };
+  base.delivery_id = deliveryId;
+  base.event_id = eventId;
+  return base;
+}
 
 export async function dispatchNoteWebhooks(
   notice: NoteNotice,
@@ -204,17 +262,17 @@ export async function dispatchNoteWebhooks(
 ): Promise<void> {
   const deduped = deduplicateTargets(targets);
   if (deduped.length === 0) return;
-  const payload = {
-    id: notice.id,
-    event: notice.event,
-    title: notice.title,
-    status: notice.status,
-    for: notice.for,
-    project: notice.project,
-  };
-  const body = JSON.stringify(payload);
+  const eventId = notice.id;
   await Promise.all(
     deduped.map(async (target) => {
+      const payload = {
+        id: notice.id,
+        event: notice.event,
+        title: notice.title,
+        status: notice.status,
+        for: notice.for,
+        project: notice.project,
+      };
       const deliveryId = logger
         ? await logger.begin({
             targetType: target.targetType ?? "global",
@@ -224,10 +282,19 @@ export async function dispatchNoteWebhooks(
             event: notice.event,
             recordId: notice.id,
             payload,
+            eventId,
           })
         : "";
+      const bodyPayload = withDeliveryIds(payload, deliveryId || "none", eventId);
+      const body = JSON.stringify(bodyPayload);
       await deliverWithRetry(
-        () => postWebhookJson(target.url, target.bearer, body, 4000),
+        () =>
+          postWebhookJson(target.url, target.bearer, body, 4000, {
+            signingSecret: target.signingSecret,
+            deliveryId: deliveryId || undefined,
+            eventId,
+            event: notice.event,
+          }),
         retry,
         async (result, attempt) => {
           if (logger && deliveryId) await logger.recordAttempt(deliveryId, result, attempt);
@@ -237,13 +304,21 @@ export async function dispatchNoteWebhooks(
   );
 }
 
-export async function testWebhookEndpoint(url: string, bearer: string): Promise<{ ok: boolean; status?: number; text: string }> {
-  const normalized = normalizeHookUrl(url);
+export async function testWebhookEndpoint(
+  url: string,
+  bearer: string,
+  extra: Omit<WebhookSendOptions, "bearer"> = {},
+): Promise<{ ok: boolean; status?: number; text: string }> {
+  const policy = defaultWebhookUrlPolicy(extra.urlPolicy);
+  const normalized = normalizeHookUrl(url, policy);
   if (!normalized) {
-    return { ok: false, text: "Invalid webhook URL (must be https:// or localhost http://)." };
+    return { ok: false, text: webhookUrlError(policy) };
   }
   try {
-    const res = await postJson(normalized, bearer, JSON.stringify({ test: true, source: "open-mcp" }));
+    const res = await postJson(normalized, JSON.stringify({ test: true, source: "open-mcp" }), {
+      ...extra,
+      bearer,
+    });
     return {
       ok: res.ok,
       status: res.status,
@@ -261,18 +336,30 @@ export async function postMemberWebhook(
   url: string,
   bearer: string,
   payload: MemberWebhookPayload,
+  extra: Omit<WebhookSendOptions, "bearer"> = {},
 ): Promise<{ ok: boolean; status?: number; latencyMs: number; text: string }> {
-  return postWebhookJson(url, bearer, JSON.stringify(payload), 8000);
+  return postWebhookJson(url, bearer, JSON.stringify(payload), extra.timeoutMs ?? 8000, extra);
 }
 
 export async function dispatchMemberWebhooks(
-  deliveries: { url: string; bearer: string; payload: MemberWebhookPayload; targetId?: string; targetName?: string }[],
+  deliveries: {
+    url: string;
+    bearer: string;
+    signingSecret?: string;
+    payload: MemberWebhookPayload;
+    targetId?: string;
+    targetName?: string;
+  }[],
   logger?: DeliveryLogger,
   retry?: WebhookRetryOptions,
 ): Promise<void> {
   if (deliveries.length === 0) return;
   await Promise.all(
     deliveries.map(async (item) => {
+      const eventId =
+        typeof item.payload.record?.id === "string" && item.payload.record.id
+          ? `${item.payload.event}:${item.payload.record.id}:${item.payload.timestamp}`
+          : item.payload.timestamp;
       const deliveryId = logger
         ? await logger.begin({
             targetType: "member",
@@ -282,10 +369,22 @@ export async function dispatchMemberWebhooks(
             event: item.payload.event,
             recordId: typeof item.payload.record?.id === "string" ? item.payload.record.id : "",
             payload: item.payload,
+            eventId,
           })
         : "";
+      const payload = {
+        ...item.payload,
+        delivery_id: deliveryId || "none",
+        event_id: eventId,
+      };
       await deliverWithRetry(
-        () => postMemberWebhook(item.url, item.bearer, item.payload),
+        () =>
+          postMemberWebhook(item.url, item.bearer, payload, {
+            signingSecret: item.signingSecret,
+            deliveryId: deliveryId || undefined,
+            eventId,
+            event: item.payload.event,
+          }),
         retry,
         async (result, attempt) => {
           if (logger && deliveryId) await logger.recordAttempt(deliveryId, result, attempt);
@@ -294,3 +393,5 @@ export async function dispatchMemberWebhooks(
     }),
   );
 }
+
+export { WEBHOOK_DELIVERY_HEADER, WEBHOOK_EVENT_ID_HEADER, webhookUrlError };

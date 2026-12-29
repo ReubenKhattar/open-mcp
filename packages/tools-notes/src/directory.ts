@@ -7,6 +7,7 @@ import {
   type MemberSummary,
   type RoutingEvent,
 } from "./types.js";
+import { normalizeWebhookUrl } from "./webhook-url.js";
 
 export const DEFAULT_WEBHOOK_EVENTS: RoutingEvent[] = [...ROUTING_EVENTS];
 
@@ -103,20 +104,6 @@ export function memberMatchesQuery(member: DirectoryMember, query: string): bool
   );
 }
 
-export function normalizeMemberWebhookUrl(raw: string): string | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  let url: URL;
-  try {
-    url = new URL(trimmed);
-  } catch {
-    return null;
-  }
-  if (url.protocol !== "https:" && url.protocol !== "http:") return null;
-  if (url.username || url.password) return null;
-  url.hash = "";
-  if (url.pathname.length > 1 && url.pathname.endsWith("/")) {
-    url.pathname = url.pathname.slice(0, -1);
-  }
-  return url.toString();
+export function normalizeMemberWebhookUrl(raw: string, allowLanHttp = false): string | null {
+  return normalizeWebhookUrl(raw, { allowLanHttp, grandfatherStoredLanHttp: true });
 }

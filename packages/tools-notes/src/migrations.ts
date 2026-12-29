@@ -186,4 +186,56 @@ export const NOTES_MIGRATIONS: DbMigration[] = [
       create index if not exists record_links_to_idx on record_links (to_id, kind);
     `,
   },
+  {
+    id: "notes_0006_reliable_queue",
+    sql: `
+      alter table directory_members add column if not exists webhook_signing_secret_encrypted text not null default '';
+      alter table directory_members add column if not exists webhook_labels text not null default '[]';
+
+      alter table assignment_groups add column if not exists webhook_signing_secret_enc text not null default '';
+      alter table assignment_groups add column if not exists webhook_labels text not null default '[]';
+
+      alter table note_hooks add column if not exists signing_secret_enc text not null default '';
+      alter table note_hooks add column if not exists webhook_labels text not null default '[]';
+
+      alter table webhook_deliveries add column if not exists event_id text not null default '';
+      alter table webhook_deliveries add column if not exists status text not null default 'pending';
+      alter table webhook_deliveries add column if not exists next_attempt_at timestamptz;
+      alter table webhook_deliveries add column if not exists dead_reason text not null default '';
+      alter table webhook_deliveries add column if not exists route text not null default '';
+
+      update webhook_deliveries
+         set status = case when ok then 'delivered' else 'dead' end,
+             dead_reason = case when ok then '' else coalesce(nullif(error_message, ''), 'failed') end
+       where coalesce(status, 'pending') = 'pending'
+         and attempt_count > 0;
+
+      create index if not exists webhook_deliveries_status_idx on webhook_deliveries (status, next_attempt_at);
+      create index if not exists webhook_deliveries_event_id_idx on webhook_deliveries (event_id);
+
+      create table if not exists board_change_log (
+        seq bigserial primary key,
+        record_id text not null,
+        change_kind text not null default 'updated',
+        assigned_to_id text not null default '',
+        group_id text not null default '',
+        tags text not null default '',
+        audience text not null default '',
+        title text not null default '',
+        status text not null default '',
+        trashed boolean not null default false,
+        changed_at timestamptz not null default now()
+      );
+
+      create index if not exists board_change_log_record_idx on board_change_log (record_id, seq);
+      create index if not exists board_change_log_assigned_idx on board_change_log (assigned_to_id, seq);
+      create index if not exists board_change_log_group_idx on board_change_log (group_id, seq);
+
+      create table if not exists board_settings (
+        key text primary key,
+        value text not null default '',
+        updated_at timestamptz not null default now()
+      );
+    `,
+  },
 ];

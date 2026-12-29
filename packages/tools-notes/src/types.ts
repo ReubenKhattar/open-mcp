@@ -45,6 +45,8 @@ export interface DirectoryMember {
   role: string;
   webhookUrl: string;
   hasWebhookSecret: boolean;
+  hasWebhookSigningSecret: boolean;
+  webhookLabels: string[];
   webhookEvents: RoutingEvent[];
   createdAt: string;
   updatedAt: string;
@@ -153,6 +155,8 @@ export interface AssignmentGroup {
   description: string;
   webhookUrl: string;
   hasWebhookBearer: boolean;
+  hasWebhookSigningSecret: boolean;
+  webhookLabels: string[];
   members: MemberSummary[];
   createdAt: string;
   updatedAt: string;
@@ -196,9 +200,11 @@ export interface RecordActivity {
 }
 
 export type WebhookTargetType = "member" | "group" | "global";
+export type WebhookDeliveryStatus = "pending" | "retrying" | "delivered" | "dead";
 
 export interface WebhookDelivery {
   id: string;
+  eventId: string;
   targetType: WebhookTargetType;
   targetId: string;
   targetName: string;
@@ -208,11 +214,36 @@ export interface WebhookDelivery {
   httpStatus: number | null;
   latencyMs: number;
   ok: boolean;
+  status: WebhookDeliveryStatus;
   errorMessage: string;
+  deadReason: string;
   attemptCount: number;
   payloadJson: string;
+  route: string;
+  nextAttemptAt: string;
   createdAt: string;
   lastAttemptAt: string;
+}
+
+export interface BoardChange {
+  seq: number;
+  recordId: string;
+  changeKind: string;
+  assignedToId: string;
+  groupId: string;
+  tags: string[];
+  audience: string;
+  title: string;
+  status: string;
+  trashed: boolean;
+  changedAt: string;
+}
+
+export interface BoardSettings {
+  allowLanHttp: boolean;
+  webhookMaxAttempts: number;
+  webhookRetryMs: number;
+  webhookMaxAgeMs: number;
 }
 
 export interface NoteHookRecord {
@@ -221,6 +252,8 @@ export interface NoteHookRecord {
   name: string;
   url: string;
   hasBearer: boolean;
+  hasSigningSecret: boolean;
+  webhookLabels: string[];
   updatedAt: string;
 }
 
@@ -243,6 +276,8 @@ export interface MemberWebhookPayload {
   changes?: Record<string, unknown>;
   test?: boolean;
   source?: string;
+  delivery_id?: string;
+  event_id?: string;
 }
 
 export interface ExportedBoardNote {

@@ -4,7 +4,6 @@ import {
   deriveHandleFromName,
   memberMatchesQuery,
   normalizeHandle,
-  normalizeMemberWebhookUrl,
   parseMemberKind,
   parseWatchList,
   parseWebhookEvents,
@@ -14,14 +13,18 @@ import {
   toMemberSummary,
 } from "./directory.js";
 import { parseActivityKind, parseJsonObject } from "./activity.js";
+import { labelsIntersect, parseLabelList, recordLabels, serializeLabelList } from "./labels.js";
 import { normalizeTags, slugify, todayKey } from "./match.js";
 import { isOverdue, isSlaBreached, parseIsoTimestamp } from "./schedule.js";
+import { generateSigningSecret } from "./signing.js";
 import type {
   ActivityKind,
   ActorRef,
   AssignmentGroup,
+  BoardChange,
   BoardExportPayload,
   BoardNote,
+  BoardSettings,
   ChangeEvent,
   ChangeTopic,
   DirectoryMember,
@@ -41,23 +44,24 @@ import type {
   RecordLinkKind,
   RoutingEvent,
   WebhookDelivery,
+  WebhookDeliveryStatus,
   WebhookTargetType,
 } from "./types.js";
 import { ASSIGNEE_ROUTING_EVENTS, WATCH_ROUTING_EVENTS } from "./types.js";
 import {
+  backoffWithJitter,
   decryptHookBearer,
-  deliverWithRetry,
-  dispatchMemberWebhooks,
-  dispatchNoteWebhooks,
+  defaultWebhookUrlPolicy,
   encryptHookBearer,
   normalizeHookUrl,
-  postMemberWebhook,
   postWebhookJson,
+  resolveWebhookRetryOptions,
   sanitizeWebhookPayload,
-  type DeliveryLogger,
+  shouldRetryWebhook,
+  webhookUrlError,
   type WebhookRetryOptions,
-  type WebhookTarget,
 } from "./webhooks.js";
+import { envAllowsLanHttp, type WebhookUrlPolicy } from "./webhook-url.js";
 
 type NoteRow = {
   id: string;
@@ -113,6 +117,8 @@ type GroupRow = {
   description: string;
   webhook_url: string;
   webhook_bearer_enc: string;
+  webhook_signing_secret_enc?: string;
+  webhook_labels?: string;
   created_at: string | Date;
   updated_at: string | Date;
 };
@@ -123,6 +129,8 @@ type HookRow = {
   name: string;
   url: string;
   bearer_enc: string;
+  signing_secret_enc?: string;
+  webhook_labels?: string;
   updated_at: string | Date;
 };
 
@@ -134,6 +142,8 @@ type MemberRow = {
   role: string;
   webhook_url: string;
   webhook_secret_encrypted: string;
+  webhook_signing_secret_encrypted?: string;
+  webhook_labels?: string;
   webhook_events: string;
   created_at: string | Date;
   updated_at: string | Date;
@@ -141,6 +151,7 @@ type MemberRow = {
 
 type DeliveryRow = {
   id: string;
+  event_id?: string;
   target_type: string;
   target_id: string;
   target_name: string;
@@ -150,11 +161,29 @@ type DeliveryRow = {
   http_status: number | null;
   latency_ms: number;
   ok: boolean;
+  status?: string;
   error_message: string;
+  dead_reason?: string;
   attempt_count: number;
   payload_json: string;
+  route?: string;
+  next_attempt_at?: string | Date | null;
   created_at: string | Date;
   last_attempt_at: string | Date;
+};
+
+type ChangeRow = {
+  seq: number | string;
+  record_id: string;
+  change_kind: string;
+  assigned_to_id: string;
+  group_id: string;
+  tags: string;
+  audience: string;
+  title: string;
+  status: string;
+  trashed: boolean;
+  changed_at: string | Date;
 };
 
 type ActivityRow = {
@@ -216,6 +245,8 @@ function toMember(row: MemberRow): DirectoryMember {
     role: row.role ?? "",
     webhookUrl: row.webhook_url ?? "",
     hasWebhookSecret: Boolean(row.webhook_secret_encrypted),
+    hasWebhookSigningSecret: Boolean(row.webhook_signing_secret_encrypted),
+    webhookLabels: parseLabelList(row.webhook_labels ?? "[]"),
     webhookEvents: parseWebhookEvents(row.webhook_events),
     createdAt: iso(row.created_at),
     updatedAt: iso(row.updated_at),
@@ -307,17 +338,27 @@ function toGroup(row: GroupRow, members: MemberSummary[] = []): AssignmentGroup 
     description: row.description ?? "",
     webhookUrl: row.webhook_url ?? "",
     hasWebhookBearer: Boolean(row.webhook_bearer_enc),
+    hasWebhookSigningSecret: Boolean(row.webhook_signing_secret_enc),
+    webhookLabels: parseLabelList(row.webhook_labels ?? "[]"),
     members,
     createdAt: iso(row.created_at),
     updatedAt: iso(row.updated_at),
   };
 }
 
+function parseDeliveryStatus(value: unknown, ok: boolean): WebhookDeliveryStatus {
+  const raw = String(value ?? "").trim().toLowerCase();
+  if (raw === "pending" || raw === "retrying" || raw === "delivered" || raw === "dead") return raw;
+  return ok ? "delivered" : "dead";
+}
+
 function toDelivery(row: DeliveryRow): WebhookDelivery {
   const targetType: WebhookTargetType =
     row.target_type === "member" || row.target_type === "group" ? row.target_type : "global";
+  const ok = Boolean(row.ok);
   return {
     id: row.id,
+    eventId: row.event_id ?? "",
     targetType,
     targetId: row.target_id ?? "",
     targetName: row.target_name ?? "",
@@ -326,13 +367,51 @@ function toDelivery(row: DeliveryRow): WebhookDelivery {
     recordId: row.record_id ?? "",
     httpStatus: row.http_status ?? null,
     latencyMs: Number(row.latency_ms ?? 0),
-    ok: Boolean(row.ok),
+    ok,
+    status: parseDeliveryStatus(row.status, ok),
     errorMessage: row.error_message ?? "",
+    deadReason: row.dead_reason ?? "",
     attemptCount: Number(row.attempt_count ?? 1),
     payloadJson: row.payload_json ?? "{}",
+    route: row.route ?? "",
+    nextAttemptAt: row.next_attempt_at ? iso(row.next_attempt_at) : "",
     createdAt: iso(row.created_at),
     lastAttemptAt: iso(row.last_attempt_at),
   };
+}
+
+function toChange(row: ChangeRow): BoardChange {
+  return {
+    seq: Number(row.seq),
+    recordId: row.record_id,
+    changeKind: row.change_kind ?? "updated",
+    assignedToId: row.assigned_to_id ?? "",
+    groupId: row.group_id ?? "",
+    tags: normalizeTags(row.tags),
+    audience: row.audience ?? "",
+    title: row.title ?? "",
+    status: row.status ?? "",
+    trashed: Boolean(row.trashed),
+    changedAt: iso(row.changed_at),
+  };
+}
+
+function encodeCursor(seq: number): string {
+  return Buffer.from(`v1:${seq}`, "utf8").toString("base64url");
+}
+
+function decodeCursor(cursor: string | undefined): number {
+  const raw = String(cursor ?? "").trim();
+  if (!raw) return 0;
+  if (/^\d+$/.test(raw)) return Number(raw);
+  try {
+    const decoded = Buffer.from(raw, "base64url").toString("utf8");
+    const match = /^v1:(\d+)$/.exec(decoded);
+    if (match) return Number(match[1]);
+  } catch {
+    // Fall through.
+  }
+  throw new Error("Invalid changes cursor");
 }
 
 function toActivity(row: ActivityRow): RecordActivity {
@@ -359,6 +438,8 @@ function toHook(row: HookRow): NoteHookRecord {
     name: row.name,
     url: row.url,
     hasBearer: Boolean(row.bearer_enc),
+    hasSigningSecret: Boolean(row.signing_secret_enc),
+    webhookLabels: parseLabelList(row.webhook_labels ?? "[]"),
     updatedAt: iso(row.updated_at),
   };
 }
@@ -389,6 +470,8 @@ export interface NotesStoreOptions {
   globalWebhookUrl?: string;
   environment?: "preview" | "production";
   webhookRetry?: WebhookRetryOptions;
+  allowLanHttp?: boolean;
+  startQueueWorker?: boolean;
   onChange?: (event: ChangeEvent) => void;
 }
 
@@ -452,8 +535,15 @@ export class NotesStore {
   private readonly globalWebhookUrl: string;
   private readonly environment: "preview" | "production";
   private readonly webhookRetry?: WebhookRetryOptions;
+  private readonly allowLanHttpOption?: boolean;
   private readonly onChange?: (event: ChangeEvent) => void;
   private pendingNotify: Promise<void> = Promise.resolve();
+  private queueTimer: ReturnType<typeof setInterval> | undefined;
+  private queueRunning = false;
+  private readonly inFlight = new Set<string>();
+  private closed = false;
+  private settingsCache: BoardSettings | null = null;
+  lastGeneratedSigningSecret = "";
 
   constructor(
     private readonly db: DbClient,
@@ -468,7 +558,27 @@ export class NotesStore {
         ? "production"
         : "preview");
     this.webhookRetry = options.webhookRetry;
+    this.allowLanHttpOption = options.allowLanHttp;
     this.onChange = options.onChange;
+    if (options.startQueueWorker !== false) this.startQueueWorker();
+  }
+
+  startQueueWorker(): void {
+    if (this.queueTimer || this.closed) return;
+    this.queueTimer = setInterval(() => {
+      void this.processDueDeliveries().catch(() => undefined);
+    }, 250);
+    if (typeof this.queueTimer === "object" && "unref" in this.queueTimer) this.queueTimer.unref();
+    void this.processDueDeliveries().catch(() => undefined);
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    if (this.queueTimer) {
+      clearInterval(this.queueTimer);
+      this.queueTimer = undefined;
+    }
+    await this.pendingNotify.catch(() => undefined);
   }
 
   emitChange(type: ChangeTopic, recordId?: string): void {
@@ -479,11 +589,28 @@ export class NotesStore {
     });
   }
 
-  private deliveryLogger(): DeliveryLogger {
-    return {
-      begin: (input) => this.beginDelivery(input),
-      recordAttempt: (id, result, attemptCount) => this.recordDeliveryAttempt(id, result, attemptCount),
-    };
+  private async urlPolicy(grandfatherStoredLanHttp = false): Promise<WebhookUrlPolicy> {
+    const settings = await this.getSettings();
+    return defaultWebhookUrlPolicy({
+      allowLanHttp: settings.allowLanHttp,
+      grandfatherStoredLanHttp,
+    });
+  }
+
+  private async normalizeTargetUrl(raw: string): Promise<string> {
+    const policy = await this.urlPolicy(false);
+    const normalized = normalizeHookUrl(raw, policy);
+    if (!normalized) throw new Error(webhookUrlError(policy));
+    return normalized;
+  }
+
+  private async retryOptions(): Promise<Required<WebhookRetryOptions>> {
+    const settings = await this.getSettings();
+    return resolveWebhookRetryOptions({
+      maxAttempts: this.webhookRetry?.maxAttempts ?? settings.webhookMaxAttempts,
+      retryBaseMs: this.webhookRetry?.retryBaseMs ?? settings.webhookRetryMs,
+      maxAgeMs: this.webhookRetry?.maxAgeMs ?? settings.webhookMaxAgeMs,
+    });
   }
 
   private async memberMap(): Promise<Map<string, DirectoryMember>> {
@@ -603,6 +730,9 @@ export class NotesStore {
     role?: string;
     webhookUrl?: string;
     webhookSecret?: string;
+    webhookSigningSecret?: string;
+    generateSigningSecret?: boolean;
+    webhookLabels?: string[] | string;
     webhookEvents?: string[] | string;
     upsert?: boolean;
   }): Promise<DirectoryMember> {
@@ -615,13 +745,16 @@ export class NotesStore {
 
     let webhookUrl = "";
     if (input.webhookUrl?.trim()) {
-      const normalized = normalizeMemberWebhookUrl(input.webhookUrl);
-      if (!normalized) throw new Error("Invalid webhook URL (must be http:// or https://)");
-      webhookUrl = normalized;
+      webhookUrl = await this.normalizeTargetUrl(input.webhookUrl);
     }
     const secretEnc = input.webhookSecret?.trim()
       ? encryptHookBearer(input.webhookSecret, this.hookSecret)
       : "";
+    const signingPlain = input.generateSigningSecret
+      ? generateSigningSecret()
+      : input.webhookSigningSecret?.trim() || "";
+    const signingEnc = signingPlain ? encryptHookBearer(signingPlain, this.hookSecret) : "";
+    const labels = serializeLabelList(input.webhookLabels ?? []);
     const events = serializeWebhookEvents(
       input.webhookEvents !== undefined ? parseWebhookEvents(input.webhookEvents) : undefined,
     );
@@ -636,19 +769,23 @@ export class NotesStore {
         role,
         webhookUrl: input.webhookUrl !== undefined ? webhookUrl : undefined,
         webhookSecret: input.webhookSecret,
+        webhookSigningSecret: input.webhookSigningSecret,
+        generateSigningSecret: input.generateSigningSecret,
+        webhookLabels: input.webhookLabels,
         webhookEvents: input.webhookEvents,
       });
     }
 
     const res = await this.db.query<MemberRow>(
       `insert into directory_members
-         (id, name, handle, kind, role, webhook_url, webhook_secret_encrypted, webhook_events)
-       values ($1, $2, $3, $4, $5, $6, $7, $8)
+         (id, name, handle, kind, role, webhook_url, webhook_secret_encrypted, webhook_signing_secret_encrypted, webhook_labels, webhook_events)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
        returning *`,
-      [randomUUID(), name, handle, kind, role, webhookUrl, secretEnc, events],
+      [randomUUID(), name, handle, kind, role, webhookUrl, secretEnc, signingEnc, labels, events],
     );
     const member = toMember(res.rows[0]);
     this.emitChange("directory", member.id);
+    if (signingPlain) this.lastGeneratedSigningSecret = signingPlain;
     return member;
   }
 
@@ -661,6 +798,9 @@ export class NotesStore {
       role?: string;
       webhookUrl?: string | null;
       webhookSecret?: string | null;
+      webhookSigningSecret?: string | null;
+      generateSigningSecret?: boolean;
+      webhookLabels?: string[] | string;
       webhookEvents?: string[] | string;
     },
   ): Promise<DirectoryMember> {
@@ -693,9 +833,7 @@ export class NotesStore {
       if (!input.webhookUrl || !String(input.webhookUrl).trim()) {
         nextUrl = "";
       } else {
-        const normalized = normalizeMemberWebhookUrl(String(input.webhookUrl));
-        if (!normalized) throw new Error("Invalid webhook URL (must be http:// or https://)");
-        nextUrl = normalized;
+        nextUrl = await this.normalizeTargetUrl(String(input.webhookUrl));
       }
     }
 
@@ -706,6 +844,21 @@ export class NotesStore {
         : "";
     }
 
+    let nextSigning = existing.webhook_signing_secret_encrypted ?? "";
+    let generated = "";
+    if (input.generateSigningSecret) {
+      generated = generateSigningSecret();
+      nextSigning = encryptHookBearer(generated, this.hookSecret);
+    } else if (input.webhookSigningSecret !== undefined) {
+      nextSigning = input.webhookSigningSecret && String(input.webhookSigningSecret).trim()
+        ? encryptHookBearer(String(input.webhookSigningSecret), this.hookSecret)
+        : "";
+    }
+
+    const nextLabels = input.webhookLabels !== undefined
+      ? serializeLabelList(input.webhookLabels)
+      : existing.webhook_labels ?? "[]";
+
     const nextEvents = input.webhookEvents !== undefined
       ? serializeWebhookEvents(parseWebhookEvents(input.webhookEvents))
       : existing.webhook_events;
@@ -713,11 +866,13 @@ export class NotesStore {
     const res = await this.db.query<MemberRow>(
       `update directory_members
        set name = $2, handle = $3, kind = $4, role = $5, webhook_url = $6,
-           webhook_secret_encrypted = $7, webhook_events = $8, updated_at = now()
+           webhook_secret_encrypted = $7, webhook_signing_secret_encrypted = $8,
+           webhook_labels = $9, webhook_events = $10, updated_at = now()
        where id = $1
        returning *`,
-      [existing.id, nextName, nextHandle, nextKind, nextRole, nextUrl, nextSecret, nextEvents],
+      [existing.id, nextName, nextHandle, nextKind, nextRole, nextUrl, nextSecret, nextSigning, nextLabels, nextEvents],
     );
+    if (generated) this.lastGeneratedSigningSecret = generated;
     const member = toMember(res.rows[0]);
     this.emitChange("directory", member.id);
     return member;
@@ -747,7 +902,9 @@ export class NotesStore {
     return existing;
   }
 
-  async getDecryptedMemberSecret(idOrHandle: string): Promise<{ member: DirectoryMember; secret: string } | null> {
+  async getDecryptedMemberSecret(
+    idOrHandle: string,
+  ): Promise<{ member: DirectoryMember; secret: string; signingSecret: string } | null> {
     const member = await this.findMember(idOrHandle);
     if (!member) return null;
     const res = await this.db.query<MemberRow>("select * from directory_members where id = $1", [member.id]);
@@ -756,6 +913,7 @@ export class NotesStore {
     return {
       member,
       secret: decryptHookBearer(row.webhook_secret_encrypted, this.hookSecret),
+      signingSecret: decryptHookBearer(row.webhook_signing_secret_encrypted ?? "", this.hookSecret),
     };
   }
 
@@ -780,6 +938,7 @@ export class NotesStore {
       test: true,
       source: "open-mcp",
     };
+    const eventId = randomUUID();
     const deliveryId = await this.beginDelivery({
       targetType: "member",
       targetId: decrypted.member.id,
@@ -787,14 +946,20 @@ export class NotesStore {
       targetUrl: decrypted.member.webhookUrl,
       event: "test",
       recordId: "",
-      payload,
+      payload: { ...payload, event_id: eventId },
+      eventId,
+      route: "test",
     });
-    const result = await deliverWithRetry(
-      () => postMemberWebhook(decrypted.member.webhookUrl, decrypted.secret, payload),
-      this.webhookRetry,
-      (attemptResult, attempt) => this.recordDeliveryAttempt(deliveryId, attemptResult, attempt),
-    );
-    return result;
+    await this.processDelivery(deliveryId, { immediateRetries: true });
+    const updated = await this.getDelivery(deliveryId);
+    return {
+      ok: Boolean(updated?.ok),
+      status: updated?.httpStatus ?? undefined,
+      latencyMs: updated?.latencyMs ?? 0,
+      text: updated?.ok
+        ? `Webhook responded with HTTP ${updated.httpStatus} in ${updated.latencyMs}ms.`
+        : updated?.errorMessage || "Webhook request failed.",
+    };
   }
 
   async ensureOwnerMember(input: { name?: string; handle?: string; role?: string } = {}): Promise<DirectoryMember> {
@@ -1021,6 +1186,8 @@ export class NotesStore {
       group: group.name,
       actor: actor ?? null,
     };
+    void bearer;
+    const eventId = randomUUID();
     const deliveryId = await this.beginDelivery({
       targetType: "group",
       targetId: group.id,
@@ -1028,13 +1195,20 @@ export class NotesStore {
       targetUrl: group.webhook_url,
       event: "test",
       recordId: "",
-      payload,
+      payload: { ...payload, event_id: eventId },
+      eventId,
+      route: "test",
     });
-    return deliverWithRetry(
-      () => postWebhookJson(group.webhook_url, bearer, JSON.stringify(payload), 8000),
-      this.webhookRetry,
-      (result, attempt) => this.recordDeliveryAttempt(deliveryId, result, attempt),
-    );
+    await this.processDelivery(deliveryId, { immediateRetries: true });
+    const updated = await this.getDelivery(deliveryId);
+    return {
+      ok: Boolean(updated?.ok),
+      status: updated?.httpStatus ?? undefined,
+      latencyMs: updated?.latencyMs ?? 0,
+      text: updated?.ok
+        ? `Webhook responded with HTTP ${updated.httpStatus} in ${updated.latencyMs}ms.`
+        : updated?.errorMessage || "Webhook request failed.",
+    };
   }
 
   async findGroup(idOrNameOrSlug: string): Promise<GroupRow | null> {
@@ -1053,6 +1227,9 @@ export class NotesStore {
     description?: string;
     webhookUrl?: string;
     webhookBearer?: string;
+    webhookSigningSecret?: string;
+    generateSigningSecret?: boolean;
+    webhookLabels?: string[] | string;
   }): Promise<AssignmentGroup> {
     const name = input.name.trim().slice(0, 80);
     if (!name) throw new Error("Group name is required");
@@ -1062,13 +1239,16 @@ export class NotesStore {
 
     let webhookUrl = "";
     if (input.webhookUrl?.trim()) {
-      const normalized = normalizeHookUrl(input.webhookUrl);
-      if (!normalized) throw new Error("Invalid webhook URL (must be https:// or localhost http://)");
-      webhookUrl = normalized;
+      webhookUrl = await this.normalizeTargetUrl(input.webhookUrl);
     }
     const webhookBearerEnc = input.webhookBearer?.trim()
       ? encryptHookBearer(input.webhookBearer, this.hookSecret)
       : "";
+    const signingPlain = input.generateSigningSecret
+      ? generateSigningSecret()
+      : input.webhookSigningSecret?.trim() || "";
+    const signingEnc = signingPlain ? encryptHookBearer(signingPlain, this.hookSecret) : "";
+    const labels = serializeLabelList(input.webhookLabels ?? []);
 
     const existing = await this.findGroup(name);
     if (existing) {
@@ -1076,13 +1256,14 @@ export class NotesStore {
     }
 
     const res = await this.db.query<GroupRow>(
-      `insert into assignment_groups (id, name, slug, description, webhook_url, webhook_bearer_enc)
-       values ($1, $2, $3, $4, $5, $6)
+      `insert into assignment_groups (id, name, slug, description, webhook_url, webhook_bearer_enc, webhook_signing_secret_enc, webhook_labels)
+       values ($1, $2, $3, $4, $5, $6, $7, $8)
        returning *`,
-      [randomUUID(), name, slug, description, webhookUrl, webhookBearerEnc],
+      [randomUUID(), name, slug, description, webhookUrl, webhookBearerEnc, signingEnc, labels],
     );
     const group = toGroup(res.rows[0]);
     this.emitChange("groups", group.id);
+    if (signingPlain) this.lastGeneratedSigningSecret = signingPlain;
     return group;
   }
 
@@ -1093,6 +1274,9 @@ export class NotesStore {
       description?: string;
       webhookUrl?: string | null;
       webhookBearer?: string | null;
+      webhookSigningSecret?: string | null;
+      generateSigningSecret?: boolean;
+      webhookLabels?: string[] | string;
     },
   ): Promise<AssignmentGroup> {
     const existing = await this.findGroup(idOrName);
@@ -1111,9 +1295,7 @@ export class NotesStore {
       if (!input.webhookUrl || !input.webhookUrl.trim()) {
         nextUrl = "";
       } else {
-        const normalized = normalizeHookUrl(input.webhookUrl);
-        if (!normalized) throw new Error("Invalid webhook URL (must be https:// or localhost http://)");
-        nextUrl = normalized;
+        nextUrl = await this.normalizeTargetUrl(input.webhookUrl);
       }
     }
 
@@ -1124,12 +1306,27 @@ export class NotesStore {
         : "";
     }
 
+    let nextSigning = existing.webhook_signing_secret_enc ?? "";
+    if (input.generateSigningSecret) {
+      const generated = generateSigningSecret();
+      nextSigning = encryptHookBearer(generated, this.hookSecret);
+      this.lastGeneratedSigningSecret = generated;
+    } else if (input.webhookSigningSecret !== undefined) {
+      nextSigning = input.webhookSigningSecret && String(input.webhookSigningSecret).trim()
+        ? encryptHookBearer(String(input.webhookSigningSecret), this.hookSecret)
+        : "";
+    }
+    const nextLabels = input.webhookLabels !== undefined
+      ? serializeLabelList(input.webhookLabels)
+      : existing.webhook_labels ?? "[]";
+
     const res = await this.db.query<GroupRow>(
       `update assignment_groups
-       set name = $2, slug = $3, description = $4, webhook_url = $5, webhook_bearer_enc = $6, updated_at = now()
+       set name = $2, slug = $3, description = $4, webhook_url = $5, webhook_bearer_enc = $6,
+           webhook_signing_secret_enc = $7, webhook_labels = $8, updated_at = now()
        where id = $1
        returning *`,
-      [existing.id, nextName, nextSlug, nextDesc, nextUrl, nextBearerEnc],
+      [existing.id, nextName, nextSlug, nextDesc, nextUrl, nextBearerEnc, nextSigning, nextLabels],
     );
     const group = toGroup(res.rows[0]);
     this.emitChange("groups", group.id);
@@ -1183,13 +1380,18 @@ export class NotesStore {
     name: string;
     url: string;
     bearer?: string;
+    signingSecret?: string;
+    generateSigningSecret?: boolean;
+    webhookLabels?: string[] | string;
     environment?: "preview" | "production" | "all";
   }): Promise<NoteHookRecord> {
     const name = input.name.trim().slice(0, 80);
     if (!name) throw new Error("Webhook name is required");
-    const url = normalizeHookUrl(input.url);
-    if (!url) throw new Error("Invalid webhook URL (must be https:// or localhost http://)");
+    const url = await this.normalizeTargetUrl(input.url);
     const environment = input.environment ?? "all";
+    const signingPlain = input.generateSigningSecret
+      ? generateSigningSecret()
+      : input.signingSecret?.trim() || "";
 
     if (input.id) {
       const existing = await this.db.query<HookRow>("select * from note_hooks where id = $1", [input.id]);
@@ -1201,23 +1403,32 @@ export class NotesStore {
             ? encryptHookBearer(input.bearer, this.hookSecret)
             : ""
           : row.bearer_enc;
+      let signingEnc = row.signing_secret_enc ?? "";
+      if (input.generateSigningSecret || input.signingSecret !== undefined) {
+        signingEnc = signingPlain ? encryptHookBearer(signingPlain, this.hookSecret) : "";
+      }
+      const labels = input.webhookLabels !== undefined ? serializeLabelList(input.webhookLabels) : row.webhook_labels ?? "[]";
       const res = await this.db.query<HookRow>(
-        `update note_hooks set name = $2, url = $3, bearer_enc = $4, environment = $5, updated_at = now()
+        `update note_hooks set name = $2, url = $3, bearer_enc = $4, environment = $5,
+                signing_secret_enc = $6, webhook_labels = $7, updated_at = now()
          where id = $1 returning *`,
-        [input.id, name, url, bearerEnc, environment],
+        [input.id, name, url, bearerEnc, environment, signingEnc, labels],
       );
+      if (signingPlain) this.lastGeneratedSigningSecret = signingPlain;
       return toHook(res.rows[0]);
     }
 
     const bearerEnc = input.bearer?.trim()
       ? encryptHookBearer(input.bearer, this.hookSecret)
       : "";
+    const signingEnc = signingPlain ? encryptHookBearer(signingPlain, this.hookSecret) : "";
     const res = await this.db.query<HookRow>(
-      `insert into note_hooks (id, environment, name, url, bearer_enc)
-       values ($1, $2, $3, $4, $5)
+      `insert into note_hooks (id, environment, name, url, bearer_enc, signing_secret_enc, webhook_labels)
+       values ($1, $2, $3, $4, $5, $6, $7)
        returning *`,
-      [randomUUID(), environment, name, url, bearerEnc],
+      [randomUUID(), environment, name, url, bearerEnc, signingEnc, serializeLabelList(input.webhookLabels ?? [])],
     );
+    if (signingPlain) this.lastGeneratedSigningSecret = signingPlain;
     return toHook(res.rows[0]);
   }
 
@@ -1226,56 +1437,112 @@ export class NotesStore {
     return res.rowCount > 0;
   }
 
-  async getDecryptedHook(id: string): Promise<{ url: string; bearer: string } | null> {
+  async getDecryptedHook(id: string): Promise<{ url: string; bearer: string; signingSecret: string } | null> {
     const res = await this.db.query<HookRow>("select * from note_hooks where id = $1 limit 1", [id]);
     const row = res.rows[0];
     if (!row) return null;
     return {
       url: row.url,
       bearer: decryptHookBearer(row.bearer_enc, this.hookSecret),
+      signingSecret: decryptHookBearer(row.signing_secret_enc ?? "", this.hookSecret),
     };
   }
 
-  async notifyNoteChange(notice: NoteNotice): Promise<void> {
-    const targets: WebhookTarget[] = [];
+  async notifyNoteChange(notice: NoteNotice, eventId = randomUUID()): Promise<void> {
+    const seen = new Set<string>();
+    const enqueue = async (input: {
+      url: string;
+      targetType: WebhookTargetType;
+      targetId: string;
+      targetName: string;
+      route: string;
+      payload: unknown;
+    }) => {
+      const key = `${input.targetType}:${input.targetId || input.url}`;
+      if (seen.has(key) || !input.url) return;
+      seen.add(key);
+      const deliveryId = await this.beginDelivery({
+        targetType: input.targetType,
+        targetId: input.targetId,
+        targetName: input.targetName,
+        targetUrl: input.url,
+        event: notice.event,
+        recordId: notice.id,
+        payload: input.payload,
+        eventId,
+        route: input.route,
+      });
+      await this.processDelivery(deliveryId);
+    };
 
     if (this.globalWebhookUrl) {
-      targets.push({
+      await enqueue({
         url: this.globalWebhookUrl,
-        bearer: "",
         targetType: "global",
         targetId: "env",
         targetName: "OPEN_MCP_WEBHOOK_URL",
+        route: "global",
+        payload: {
+          id: notice.id,
+          event: notice.event,
+          title: notice.title,
+          status: notice.status,
+          for: notice.for,
+          project: notice.project,
+        },
       });
     }
 
     try {
+      const note = await this.getNoteById(notice.id);
+      const labels = recordLabels({ tags: note?.tags ?? [], audience: notice.for || note?.audience });
       const hooks = await this.db.query<HookRow>("select * from note_hooks");
       for (const hook of hooks.rows) {
         if (hook.environment !== "all" && hook.environment !== this.environment) continue;
+        const subscribed = parseLabelList(hook.webhook_labels ?? "[]");
+        const labelMatch = labelsIntersect(subscribed, labels);
         try {
-          targets.push({
-            url: hook.url,
-            bearer: decryptHookBearer(hook.bearer_enc, this.hookSecret),
-            targetType: "global",
-            targetId: hook.id,
-            targetName: hook.name,
-          });
+          decryptHookBearer(hook.bearer_enc, this.hookSecret);
         } catch {
-          // Skip hooks with undecryptable secrets
+          continue;
         }
+        await enqueue({
+          url: hook.url,
+          targetType: "global",
+          targetId: hook.id,
+          targetName: hook.name,
+          route: labelMatch ? "label" : "global",
+          payload: {
+            id: notice.id,
+            event: notice.event,
+            title: notice.title,
+            status: notice.status,
+            for: notice.for,
+            project: notice.project,
+            tags: note?.tags ?? [],
+          },
+        });
       }
 
       if (notice.for) {
         const group = await this.findGroup(notice.for);
         if (group?.webhook_url) {
           try {
-            targets.push({
+            decryptHookBearer(group.webhook_bearer_enc, this.hookSecret);
+            await enqueue({
               url: group.webhook_url,
-              bearer: decryptHookBearer(group.webhook_bearer_enc, this.hookSecret),
               targetType: "group",
               targetId: group.id,
               targetName: group.name,
+              route: "group",
+              payload: {
+                id: notice.id,
+                event: notice.event,
+                title: notice.title,
+                status: notice.status,
+                for: notice.for,
+                project: notice.project,
+              },
             });
           } catch {
             // Skip group webhook with undecryptable secret
@@ -1283,7 +1550,32 @@ export class NotesStore {
         }
       }
 
-      await dispatchNoteWebhooks(notice, targets, this.deliveryLogger(), this.webhookRetry);
+      const groups = await this.db.query<GroupRow>("select * from assignment_groups");
+      for (const group of groups.rows) {
+        if (!group.webhook_url) continue;
+        if (!labelsIntersect(parseLabelList(group.webhook_labels ?? "[]"), labels)) continue;
+        try {
+          decryptHookBearer(group.webhook_bearer_enc, this.hookSecret);
+          await enqueue({
+            url: group.webhook_url,
+            targetType: "group",
+            targetId: group.id,
+            targetName: group.name,
+            route: "label",
+            payload: {
+              id: notice.id,
+              event: notice.event,
+              title: notice.title,
+              status: notice.status,
+              for: notice.for,
+              project: notice.project,
+              tags: note?.tags ?? [],
+            },
+          });
+        } catch {
+          // Skip group webhook with undecryptable secret
+        }
+      }
     } catch {
       // Never fail a note write because a webhook failed
     }
@@ -1295,10 +1587,11 @@ export class NotesStore {
 
   async flushNotifications(): Promise<void> {
     await this.pendingNotify;
+    await this.drainDueDeliveries();
   }
 
-  private fireNotice(notice: NoteNotice): void {
-    this.enqueueNotify(() => this.notifyNoteChange(notice));
+  private fireNotice(notice: NoteNotice, eventId = randomUUID()): void {
+    this.enqueueNotify(() => this.notifyNoteChange(notice, eventId));
   }
 
   private async routeMemberWebhooks(input: {
@@ -1307,49 +1600,61 @@ export class NotesStore {
     actor: ActorRef | null;
     comment?: string;
     changes?: Record<string, unknown>;
+    eventId?: string;
   }): Promise<void> {
     const recipientIds = new Set<string>();
+    const routes = new Map<string, string>();
+    const mark = (id: string, route: string) => {
+      if (!id) return;
+      recipientIds.add(id);
+      if (!routes.has(id)) routes.set(id, route);
+    };
     if (ASSIGNEE_ROUTING_EVENTS.includes(input.event) && input.note.assignedToId) {
-      recipientIds.add(input.note.assignedToId);
+      mark(input.note.assignedToId, "assignee");
     }
     if (WATCH_ROUTING_EVENTS.includes(input.event)) {
-      if (input.note.callerId) recipientIds.add(input.note.callerId);
-      for (const id of input.note.watchList) recipientIds.add(id);
+      if (input.note.callerId) mark(input.note.callerId, "watch");
+      for (const id of input.note.watchList) mark(id, "watch");
     }
     if (ASSIGNEE_ROUTING_EVENTS.includes(input.event) && input.note.groupId) {
       const roster = await this.listGroupMembers(input.note.groupId).catch(() => []);
-      for (const member of roster) recipientIds.add(member.id);
+      for (const member of roster) mark(member.id, "group");
     }
 
-    const deliveries: {
-      url: string;
-      bearer: string;
-      payload: Parameters<typeof postMemberWebhook>[2];
-      targetId: string;
-      targetName: string;
-    }[] = [];
+    const labels = recordLabels({ tags: input.note.tags, audience: input.note.audience });
+    const members = await this.listMembers();
+    for (const member of members) {
+      if (labelsIntersect(member.webhookLabels, labels)) mark(member.id, "label");
+    }
+
+    const eventId = input.eventId || randomUUID();
     for (const memberId of recipientIds) {
       if (input.actor?.id && input.actor.id === memberId) continue;
       const decrypted = await this.getDecryptedMemberSecret(memberId);
       if (!decrypted?.member.webhookUrl) continue;
       if (input.event !== "escalated" && !decrypted.member.webhookEvents.includes(input.event)) continue;
-      deliveries.push({
-        url: decrypted.member.webhookUrl,
-        bearer: decrypted.secret,
+      const payload = {
+        event: input.event,
+        timestamp: new Date().toISOString(),
+        actor: input.actor,
+        recipient: toActorRef(decrypted.member)!,
+        record: recordSnapshot(input.note),
+        ...(input.comment ? { comment: input.comment } : {}),
+        ...(input.changes ? { changes: input.changes } : {}),
+      };
+      const deliveryId = await this.beginDelivery({
+        targetType: "member",
         targetId: decrypted.member.id,
         targetName: decrypted.member.name,
-        payload: {
-          event: input.event,
-          timestamp: new Date().toISOString(),
-          actor: input.actor,
-          recipient: toActorRef(decrypted.member)!,
-          record: recordSnapshot(input.note),
-          ...(input.comment ? { comment: input.comment } : {}),
-          ...(input.changes ? { changes: input.changes } : {}),
-        },
+        targetUrl: decrypted.member.webhookUrl,
+        event: input.event,
+        recordId: input.note.id,
+        payload,
+        eventId,
+        route: routes.get(memberId) ?? "assignee",
       });
+      await this.processDelivery(deliveryId);
     }
-    await dispatchMemberWebhooks(deliveries, this.deliveryLogger(), this.webhookRetry);
   }
 
   private fireRouting(input: {
@@ -1360,6 +1665,7 @@ export class NotesStore {
     changes?: Record<string, unknown>;
     noticeEvent?: NoteNotice["event"];
   }): void {
+    const eventId = randomUUID();
     this.fireNotice({
       id: input.note.id,
       event: input.noticeEvent ?? (input.note.status === "done" ? "done" : input.event === "created" ? "created" : "updated"),
@@ -1367,8 +1673,8 @@ export class NotesStore {
       status: input.note.status,
       for: input.note.audience,
       project: input.note.project,
-    });
-    this.enqueueNotify(() => this.routeMemberWebhooks(input));
+    }, eventId);
+    this.enqueueNotify(() => this.routeMemberWebhooks({ ...input, eventId }));
   }
 
   private async resolveWatchList(raw: string[] | string | undefined, fallback: string[] = []): Promise<string[]> {
@@ -1539,6 +1845,7 @@ export class NotesStore {
       }
     }
     note = (await this.getNoteById(note.id)) ?? note;
+    await this.recordChange(note, "created");
     this.fireRouting({
       event: "created",
       note,
@@ -1732,6 +2039,7 @@ export class NotesStore {
         project: note.project,
       });
     }
+    await this.recordChange(note, "updated");
     this.emitChange("board", note.id);
     this.emitChange("record_updated", note.id);
     return note;
@@ -1781,6 +2089,7 @@ export class NotesStore {
       actor,
       summary: `Archived "${note.title || "Untitled"}"`,
     });
+    await this.recordChange(note, "trashed");
     this.emitChange("board", note.id);
     this.emitChange("record_updated", note.id);
     return note;
@@ -1800,6 +2109,7 @@ export class NotesStore {
       actor,
       summary: `Restored "${note.title || "Untitled"}"`,
     });
+    await this.recordChange(note, "restored");
     this.emitChange("board", note.id);
     this.emitChange("record_updated", note.id);
     return note;
@@ -1861,6 +2171,7 @@ export class NotesStore {
 
   async listDeliveries(filters: {
     ok?: boolean;
+    status?: string;
     targetType?: string;
     targetId?: string;
     event?: string;
@@ -1872,6 +2183,10 @@ export class NotesStore {
     if (filters.ok !== undefined) {
       params.push(filters.ok);
       clauses.push(`ok = $${params.length}`);
+    }
+    if (filters.status?.trim()) {
+      params.push(filters.status.trim());
+      clauses.push(`status = $${params.length}`);
     }
     if (filters.targetType?.trim()) {
       params.push(filters.targetType.trim());
@@ -1907,19 +2222,29 @@ export class NotesStore {
   async retryDelivery(id: string): Promise<WebhookDelivery> {
     const existing = await this.getDelivery(id);
     if (!existing) throw new Error(`Webhook delivery not found: ${id}`);
-    const resolved = await this.resolveDeliveryTarget(existing);
-    if (!resolved) throw new Error("Webhook target is no longer available for retry.");
-    const payload = existing.payloadJson || "{}";
-    const result = await deliverWithRetry(
-      () => postWebhookJson(resolved.url, resolved.bearer, payload, 8000),
-      { maxAttempts: 1, retryBaseMs: 0 },
-      (attemptResult) =>
-        this.recordDeliveryAttempt(existing.id, attemptResult, existing.attemptCount + 1),
+    await this.db.query(
+      `update webhook_deliveries
+       set status = 'pending', next_attempt_at = now(), dead_reason = '', ok = false
+       where id = $1`,
+      [id],
     );
-    void result;
+    await this.processDelivery(id, { immediateRetries: true, force: true });
     const updated = await this.getDelivery(id);
     if (!updated) throw new Error(`Webhook delivery not found: ${id}`);
     return updated;
+  }
+
+  async replayFailedDeliveries(targetId?: string): Promise<WebhookDelivery[]> {
+    const deliveries = await this.listDeliveries({
+      status: "dead",
+      targetId: targetId?.trim() || undefined,
+      limit: 200,
+    });
+    const replayed: WebhookDelivery[] = [];
+    for (const delivery of deliveries) {
+      replayed.push(await this.retryDelivery(delivery.id));
+    }
+    return replayed;
   }
 
   async testGlobalWebhook(id: string): Promise<{ ok: boolean; status?: number; latencyMs: number; text: string }> {
@@ -1927,7 +2252,8 @@ export class NotesStore {
     if (!hook) return { ok: false, latencyMs: 0, text: "Webhook not found." };
     const listed = await this.listHooks();
     const record = listed.find((item) => item.id === id);
-    const payload = { test: true, source: "open-mcp" };
+    const eventId = randomUUID();
+    const payload = { test: true, source: "open-mcp", event_id: eventId };
     const deliveryId = await this.beginDelivery({
       targetType: "global",
       targetId: id,
@@ -1936,12 +2262,19 @@ export class NotesStore {
       event: "test",
       recordId: "",
       payload,
+      eventId,
+      route: "test",
     });
-    return deliverWithRetry(
-      () => postWebhookJson(hook.url, hook.bearer, JSON.stringify(payload), 8000),
-      this.webhookRetry,
-      (result, attempt) => this.recordDeliveryAttempt(deliveryId, result, attempt),
-    );
+    await this.processDelivery(deliveryId, { immediateRetries: true });
+    const updated = await this.getDelivery(deliveryId);
+    return {
+      ok: Boolean(updated?.ok),
+      status: updated?.httpStatus ?? undefined,
+      latencyMs: updated?.latencyMs ?? 0,
+      text: updated?.ok
+        ? `Webhook responded with HTTP ${updated.httpStatus} in ${updated.latencyMs}ms.`
+        : updated?.errorMessage || "Webhook request failed.",
+    };
   }
 
   private async beginDelivery(input: {
@@ -1952,21 +2285,31 @@ export class NotesStore {
     event: string;
     recordId: string;
     payload: unknown;
+    eventId?: string;
+    route?: string;
   }): Promise<string> {
     const id = randomUUID();
+    const eventId = input.eventId?.trim() || randomUUID();
+    const payload =
+      input.payload && typeof input.payload === "object" && !Array.isArray(input.payload)
+        ? { ...(input.payload as Record<string, unknown>), delivery_id: id, event_id: eventId }
+        : { value: input.payload, delivery_id: id, event_id: eventId };
     await this.db.query(
       `insert into webhook_deliveries
-         (id, target_type, target_id, target_name, target_url, event, record_id, payload_json, attempt_count, ok)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, 0, false)`,
+         (id, event_id, target_type, target_id, target_name, target_url, event, record_id, payload_json,
+          attempt_count, ok, status, route, next_attempt_at)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, 0, false, 'pending', $10, now())`,
       [
         id,
+        eventId.slice(0, 120),
         input.targetType,
         input.targetId.slice(0, 120),
         input.targetName.slice(0, 120),
         input.targetUrl.slice(0, 500),
         input.event.slice(0, 40),
         input.recordId.slice(0, 120),
-        sanitizeWebhookPayload(input.payload).slice(0, 20_000),
+        sanitizeWebhookPayload(payload).slice(0, 20_000),
+        (input.route ?? "").slice(0, 40),
       ],
     );
     this.emitChange("deliveries", input.recordId || undefined);
@@ -1977,11 +2320,15 @@ export class NotesStore {
     id: string,
     result: { ok: boolean; status?: number; latencyMs: number; text: string },
     attemptCount: number,
+    extra: { status: WebhookDeliveryStatus; nextAttemptAt?: string | null; deadReason?: string } = {
+      status: result.ok ? "delivered" : "dead",
+    },
   ): Promise<void> {
     await this.db.query(
       `update webhook_deliveries
        set http_status = $2, latency_ms = $3, ok = $4, error_message = $5,
-           attempt_count = $6, last_attempt_at = now()
+           attempt_count = $6, last_attempt_at = now(), status = $7,
+           next_attempt_at = $8, dead_reason = $9
        where id = $1`,
       [
         id,
@@ -1990,23 +2337,34 @@ export class NotesStore {
         result.ok,
         result.ok ? "" : result.text.slice(0, 400),
         attemptCount,
+        extra.status,
+        extra.nextAttemptAt ?? null,
+        extra.deadReason ?? "",
       ],
     );
   }
 
   private async resolveDeliveryTarget(
     delivery: WebhookDelivery,
-  ): Promise<{ url: string; bearer: string } | null> {
+  ): Promise<{ url: string; bearer: string; signingSecret: string } | null> {
     if (delivery.targetType === "member" && delivery.targetId) {
       const decrypted = await this.getDecryptedMemberSecret(delivery.targetId);
       if (!decrypted?.member.webhookUrl) return null;
-      return { url: decrypted.member.webhookUrl, bearer: decrypted.secret };
+      return {
+        url: decrypted.member.webhookUrl,
+        bearer: decrypted.secret,
+        signingSecret: decrypted.signingSecret,
+      };
     }
     if (delivery.targetType === "group" && delivery.targetId) {
       const group = await this.findGroup(delivery.targetId);
       if (!group?.webhook_url) return null;
       try {
-        return { url: group.webhook_url, bearer: decryptHookBearer(group.webhook_bearer_enc, this.hookSecret) };
+        return {
+          url: group.webhook_url,
+          bearer: decryptHookBearer(group.webhook_bearer_enc, this.hookSecret),
+          signingSecret: decryptHookBearer(group.webhook_signing_secret_enc ?? "", this.hookSecret),
+        };
       } catch {
         return null;
       }
@@ -2014,8 +2372,291 @@ export class NotesStore {
     if (delivery.targetType === "global" && delivery.targetId && delivery.targetId !== "env") {
       return this.getDecryptedHook(delivery.targetId);
     }
-    if (delivery.targetUrl) return { url: delivery.targetUrl, bearer: "" };
+    if (delivery.targetUrl) {
+      return {
+        url: delivery.targetUrl,
+        bearer: "",
+        signingSecret: process.env.OPEN_MCP_WEBHOOK_SIGNING_SECRET?.trim() || "",
+      };
+    }
     return null;
+  }
+
+  private payloadForSend(delivery: WebhookDelivery): string {
+    try {
+      const parsed = JSON.parse(delivery.payloadJson || "{}") as Record<string, unknown>;
+      parsed.delivery_id = delivery.id;
+      parsed.event_id = delivery.eventId || parsed.event_id || delivery.id;
+      return JSON.stringify(parsed);
+    } catch {
+      return JSON.stringify({ delivery_id: delivery.id, event_id: delivery.eventId || delivery.id });
+    }
+  }
+
+  async processDelivery(
+    id: string,
+    options: { immediateRetries?: boolean; force?: boolean } = {},
+  ): Promise<void> {
+    if (this.inFlight.has(id)) return;
+    this.inFlight.add(id);
+    try {
+      await this.processDeliveryLocked(id, options);
+    } finally {
+      this.inFlight.delete(id);
+    }
+  }
+
+  private async processDeliveryLocked(
+    id: string,
+    options: { immediateRetries?: boolean; force?: boolean } = {},
+  ): Promise<void> {
+    const delivery = await this.getDelivery(id);
+    if (!delivery) return;
+    if (!options.force && (delivery.status === "delivered" || delivery.status === "dead")) return;
+    if (!options.force && delivery.nextAttemptAt && Date.parse(delivery.nextAttemptAt) > Date.now() + 25) return;
+
+    if (!options.force) {
+      const earlier = await this.db.query<{ id: string }>(
+        `select id from webhook_deliveries
+         where target_type = $1 and target_id = $2 and id <> $3
+           and status in ('pending', 'retrying')
+           and created_at < $4
+         limit 1`,
+        [delivery.targetType, delivery.targetId, delivery.id, delivery.createdAt],
+      );
+      if (earlier.rows[0]) return;
+    }
+
+    const retry = await this.retryOptions();
+    const createdAt = Date.parse(delivery.createdAt) || Date.now();
+    if (!options.force && Date.now() - createdAt > retry.maxAgeMs) {
+      await this.recordDeliveryAttempt(
+        delivery.id,
+        { ok: false, latencyMs: 0, text: delivery.errorMessage || "Delivery expired before it could be sent." },
+        delivery.attemptCount,
+        { status: "dead", deadReason: "max_age" },
+      );
+      return;
+    }
+
+    const resolved = await this.resolveDeliveryTarget(delivery);
+    if (!resolved) {
+      await this.recordDeliveryAttempt(
+        delivery.id,
+        { ok: false, latencyMs: 0, text: "Webhook target is no longer available." },
+        delivery.attemptCount,
+        { status: "dead", deadReason: "target_unavailable" },
+      );
+      return;
+    }
+
+    const body = this.payloadForSend(delivery);
+    const result = await postWebhookJson(resolved.url, resolved.bearer, body, 8000, {
+      signingSecret: resolved.signingSecret,
+      deliveryId: delivery.id,
+      eventId: delivery.eventId || delivery.id,
+      event: delivery.event,
+      urlPolicy: { grandfatherStoredLanHttp: true, allowLanHttp: (await this.getSettings()).allowLanHttp },
+    });
+    const attemptCount = delivery.attemptCount + 1;
+    if (result.ok) {
+      await this.recordDeliveryAttempt(delivery.id, result, attemptCount, { status: "delivered" });
+      this.emitChange("deliveries", delivery.recordId || undefined);
+      return;
+    }
+
+    const retryable = shouldRetryWebhook(result);
+    const underAttempts = attemptCount < retry.maxAttempts;
+    const underAge = Date.now() - createdAt <= retry.maxAgeMs;
+    if (retryable && underAttempts && underAge) {
+      const delay = backoffWithJitter(attemptCount, retry.retryBaseMs);
+      const next = new Date(Date.now() + delay).toISOString();
+      await this.recordDeliveryAttempt(delivery.id, result, attemptCount, {
+        status: "retrying",
+        nextAttemptAt: next,
+      });
+      if (options.immediateRetries) {
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        await this.processDeliveryLocked(id, options);
+      }
+      this.emitChange("deliveries", delivery.recordId || undefined);
+      return;
+    }
+
+    await this.recordDeliveryAttempt(delivery.id, result, attemptCount, {
+      status: "dead",
+      deadReason: !retryable ? "client_error" : !underAttempts ? "max_attempts" : "max_age",
+    });
+    this.emitChange("deliveries", delivery.recordId || undefined);
+  }
+
+  async processDueDeliveries(): Promise<void> {
+    if (this.closed || this.queueRunning) return;
+    this.queueRunning = true;
+    try {
+      const res = await this.db.query<DeliveryRow>(
+        `select * from webhook_deliveries
+         where status in ('pending', 'retrying')
+           and (next_attempt_at is null or next_attempt_at <= now())
+         order by created_at asc
+         limit 40`,
+      );
+      for (const row of res.rows) {
+        await this.processDelivery(row.id);
+      }
+    } catch {
+      // Database may already be closed during shutdown.
+    } finally {
+      this.queueRunning = false;
+    }
+  }
+
+  async drainDueDeliveries(timeoutMs = 15_000): Promise<void> {
+    const started = Date.now();
+    while (Date.now() - started < timeoutMs) {
+      await this.processDueDeliveries();
+      const pending = await this.db.query<{ count: string | number }>(
+        `select count(*) as count from webhook_deliveries
+         where status in ('pending', 'retrying')
+           and (next_attempt_at is null or next_attempt_at <= now())`,
+      );
+      if (Number(pending.rows[0]?.count ?? 0) === 0) {
+        const waiting = await this.db.query<{ count: string | number }>(
+          `select count(*) as count from webhook_deliveries where status in ('pending', 'retrying')`,
+        );
+        if (Number(waiting.rows[0]?.count ?? 0) === 0) return;
+        const retry = await this.retryOptions();
+        if (retry.retryBaseMs > 50) return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  }
+
+  private async recordChange(note: BoardNote, changeKind: string): Promise<void> {
+    await this.db.query(
+      `insert into board_change_log
+         (record_id, change_kind, assigned_to_id, group_id, tags, audience, title, status, trashed)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+      [
+        note.id,
+        changeKind.slice(0, 40),
+        note.assignedToId,
+        note.groupId,
+        note.tags.join(","),
+        note.audience,
+        note.title.slice(0, 200),
+        note.status,
+        Boolean(note.trashedAt),
+      ],
+    );
+  }
+
+  async listChanges(input: {
+    cursor?: string;
+    assignedTo?: string;
+    label?: string;
+    group?: string;
+    limit?: number;
+  } = {}): Promise<{ changes: BoardChange[]; next_cursor: string }> {
+    const after = decodeCursor(input.cursor);
+    const limit = Math.min(Math.max(input.limit ?? 50, 1), 200);
+    let assignedToId = "";
+    if (input.assignedTo?.trim()) {
+      const member = await this.findMember(input.assignedTo.trim());
+      assignedToId = member?.id ?? input.assignedTo.trim();
+    }
+    let groupId = "";
+    if (input.group?.trim()) {
+      const group = await this.findGroup(input.group.trim());
+      groupId = group?.id ?? input.group.trim();
+    }
+    const label = input.label?.trim() ?? "";
+    const collected: BoardChange[] = [];
+    let scanAfter = after;
+    let lastSeq = after;
+    while (collected.length < limit) {
+      const params: unknown[] = [scanAfter];
+      const clauses = ["seq > $1"];
+      if (assignedToId) {
+        params.push(assignedToId);
+        clauses.push(`assigned_to_id = $${params.length}`);
+      }
+      if (groupId) {
+        params.push(groupId);
+        clauses.push(`group_id = $${params.length}`);
+      }
+      params.push(Math.max(limit * 3, 50));
+      const res = await this.db.query<ChangeRow>(
+        `select * from board_change_log where ${clauses.join(" and ")} order by seq asc limit $${params.length}`,
+        params,
+      );
+      if (res.rows.length === 0) break;
+      for (const row of res.rows) {
+        const change = toChange(row);
+        lastSeq = change.seq;
+        scanAfter = change.seq;
+        if (label) {
+          const labels = recordLabels({ tags: change.tags, audience: change.audience });
+          if (!labelsIntersect([label], labels) && !change.tags.includes(label) && change.audience !== label) {
+            continue;
+          }
+        }
+        collected.push(change);
+        if (collected.length >= limit) break;
+      }
+      if (res.rows.length < Math.max(limit * 3, 50)) break;
+    }
+    return { changes: collected, next_cursor: encodeCursor(collected.length ? collected[collected.length - 1].seq : lastSeq) };
+  }
+
+  async getSettings(): Promise<BoardSettings> {
+    if (this.settingsCache) return this.settingsCache;
+    const defaults = resolveWebhookRetryOptions(this.webhookRetry);
+    const settings: BoardSettings = {
+      allowLanHttp: this.allowLanHttpOption ?? envAllowsLanHttp(),
+      webhookMaxAttempts: defaults.maxAttempts,
+      webhookRetryMs: defaults.retryBaseMs,
+      webhookMaxAgeMs: defaults.maxAgeMs,
+    };
+    try {
+      const res = await this.db.query<{ key: string; value: string }>("select key, value from board_settings");
+      for (const row of res.rows) {
+        if (row.key === "allow_lan_http") settings.allowLanHttp = row.value === "true";
+        if (row.key === "webhook_max_attempts") settings.webhookMaxAttempts = Number(row.value) || settings.webhookMaxAttempts;
+        if (row.key === "webhook_retry_ms") settings.webhookRetryMs = Number(row.value) || settings.webhookRetryMs;
+        if (row.key === "webhook_max_age_ms") settings.webhookMaxAgeMs = Number(row.value) || settings.webhookMaxAgeMs;
+      }
+    } catch {
+      // Settings table may not exist on a partially migrated database.
+    }
+    this.settingsCache = settings;
+    return settings;
+  }
+
+  async updateSettings(patch: Partial<BoardSettings>): Promise<BoardSettings> {
+    const current = await this.getSettings();
+    const next: BoardSettings = {
+      allowLanHttp: patch.allowLanHttp ?? current.allowLanHttp,
+      webhookMaxAttempts: patch.webhookMaxAttempts ?? current.webhookMaxAttempts,
+      webhookRetryMs: patch.webhookRetryMs ?? current.webhookRetryMs,
+      webhookMaxAgeMs: patch.webhookMaxAgeMs ?? current.webhookMaxAgeMs,
+    };
+    const rows: [string, string][] = [
+      ["allow_lan_http", next.allowLanHttp ? "true" : "false"],
+      ["webhook_max_attempts", String(next.webhookMaxAttempts)],
+      ["webhook_retry_ms", String(next.webhookRetryMs)],
+      ["webhook_max_age_ms", String(next.webhookMaxAgeMs)],
+    ];
+    for (const [key, value] of rows) {
+      await this.db.query(
+        `insert into board_settings (key, value, updated_at) values ($1, $2, now())
+         on conflict (key) do update set value = excluded.value, updated_at = now()`,
+        [key, value],
+      );
+    }
+    this.settingsCache = next;
+    this.emitChange("board");
+    return next;
   }
 
   private async recordActivity(input: {

@@ -20,6 +20,7 @@ export interface ServerConfig {
   adminToken?: string;
   defaultProject: string;
   allowQueryToken: boolean;
+  allowLanHttp: boolean;
 }
 
 function loadDotEnvIfPresent(env: NodeJS.ProcessEnv): void {
@@ -114,5 +115,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     adminToken: env.ADMIN_TOKEN?.trim() || undefined,
     defaultProject: env.DEFAULT_PROJECT?.trim() || "Inbox",
     allowQueryToken: env.ALLOW_QUERY_TOKEN === "true",
+    allowLanHttp: ["1", "true", "yes", "on"].includes(String(env.OPEN_MCP_ALLOW_LAN_HTTP ?? "").trim().toLowerCase()),
   };
 }

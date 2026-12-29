@@ -204,8 +204,8 @@ test.describe("Board Directory workflow", () => {
       });
       await page.goto("/#directory");
       await expect(page.getByRole("heading", { name: "Webhook Delivery Log" })).toBeVisible();
-      await expect(page.getByRole("button", { name: "Retry" }).first()).toBeVisible({ timeout: 10000 });
-      await expect(page.locator(".data-table").filter({ hasText: "Latency" })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Replay" }).first()).toBeVisible({ timeout: 10000 });
+      await expect(page.locator(".data-table").filter({ hasText: "Attempts" })).toBeVisible();
 
       await page.goto("/#keys");
       await expect(page.getByRole("heading", { name: "API Keys & Connect" })).toBeVisible();

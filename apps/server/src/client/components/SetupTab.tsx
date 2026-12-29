@@ -158,7 +158,7 @@ export function SetupTab({
           <div>
             <h2>Welcome to {config.serverName} · {config.appName}</h2>
             <p className="muted" style={{ margin: "0 0 0.75rem", maxWidth: 720 }}>
-              This workspace uses a Directory of users and bots. Records default to Caller, Assigned To, and Watch List. When work is assigned or updated, the matching member webhook fires automatically — no polling required. Assignment Groups remain optional for shared queues.
+              This workspace uses a Directory of users and bots. Records default to Caller, Assigned To, and Watch List. When work is assigned or updated, the matching member webhook fires automatically. Label subscriptions and changed-since polling cover local runtimes that are offline for stretches. Assignment Groups remain optional for shared queues.
             </p>
             <div className="row">
               <span className="pill ok"><span className="status-dot" /> Server online</span>
@@ -228,7 +228,7 @@ export function SetupTab({
                 {members.some((m) => m.kind === "bot") && <span className="pill ok">{members.filter((m) => m.kind === "bot").length} bots</span>}
               </div>
               <p className="muted" style={{ marginTop: 0 }}>
-                One form captures name, handle, role, webhook URL, and Bearer secret. Saving immediately makes the bot selectable across the Board.
+                One form captures name, handle, role, webhook URL, and Bearer secret. After onboarding, add an HMAC signing secret and label subscriptions such as <code>for:local-agent</code> in Directory. LAN HTTP stays off until you enable it in Directory settings.
               </p>
               <form onSubmit={handleBot}>
                 <div className="field">
