@@ -155,8 +155,10 @@ Use this when a self-hosted agent on the same LAN shares Board with cloud agents
    - Reject timestamps older than **5 minutes**. Bearer auth can be used together with signatures.
 3. **Drop duplicates.** Every delivery includes stable `X-Open-MCP-Delivery` and `X-Open-MCP-Event-Id` headers (also `delivery_id` / `event_id` in the JSON). The delivery id stays the same across retries.
 4. **Poll if the runtime was offline.** Call MCP `list_changes` or `GET /api/changes?cursor=...&assigned_to=...&label=for:local-agent`. Persist `next_cursor`. The cursor is sequence-based, so same-millisecond writes are not missed.
-5. **LAN HTTP is opt-in.** Loopback `http://127.0.0.1` is always allowed. Private LAN / Docker / `.local` HTTP requires `OPEN_MCP_ALLOW_LAN_HTTP=true` or the Directory setting. Public hosts still require HTTPS. Board resolves DNS once per send, pins the validated addresses, and refuses HTTP if the name resolves to a public address.
-6. **Grandfathered LAN HTTP.** Turning LAN HTTP off does not stop already-stored private HTTP targets. Those targets are marked `lan_http_grandfathered` / **LAN http – grandfathered**. Revoke them with `OPEN_MCP_REVOKE_GRANDFATHERED_LAN_HTTP=true`, the Directory toggle, `POST /api/webhooks/revoke-grandfathered-lan-http`, or MCP `revoke_grandfathered_lan_http`. Revoked deliveries become dead with reason `grandfathered_lan_http_revoked`.
+5. **LAN HTTP is opt-in.** Loopback `http://127.0.0.1` is always allowed. Private LAN / Docker / `.local` HTTP requires `OPEN_MCP_ALLOW_LAN_HTTP=true` or the Directory setting. Public hosts still require HTTPS. `OPEN_MCP_ALLOW_LAN_HTTP` only governs plain HTTP.
+6. **HTTPS to private or loopback is allowed.** TLS certificate validation binds identity, so HTTPS targets skip the plain-HTTP DNS allow/deny checks and address pinning. Literal HTTPS IPs in `0.0.0.0/8` or `::` are still rejected.
+7. **DNS pinning applies to plain HTTP.** Board resolves DNS once per HTTP send, pins the validated addresses, and refuses HTTP if the name resolves to a public address.
+8. **Grandfathered LAN HTTP.** Turning LAN HTTP off does not stop already-stored private HTTP targets. Those targets are marked `lan_http_grandfathered` / **LAN http – grandfathered**. Revoke them with `OPEN_MCP_REVOKE_GRANDFATHERED_LAN_HTTP=true`, the Directory toggle, `POST /api/webhooks/revoke-grandfathered-lan-http`, or MCP `revoke_grandfathered_lan_http`. Revoked deliveries become dead with reason `grandfathered_lan_http_revoked`.
 
 Node verification:
 

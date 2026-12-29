@@ -526,7 +526,7 @@ export function DirectoryTab({
       <div className="card" style={{ marginTop: 16 }}>
         <h2>LAN webhook settings</h2>
         <p className="muted">
-          Plain HTTP is allowed for loopback by default. Enable LAN HTTP only on a trusted network so Board can reach Docker or LAN receivers at private addresses, <code>.local</code>, or <code>host.docker.internal</code>. Public hosts still require HTTPS. This setting is off unless you opt in.
+          Plain HTTP is allowed for loopback by default. Enable LAN HTTP only on a trusted network so Board can reach Docker or LAN receivers at private addresses, <code>.local</code>, or <code>host.docker.internal</code>. This setting only governs plain HTTP. HTTPS to private or loopback addresses is allowed because TLS binds identity. Public hosts still require HTTPS. Reserved addresses such as <code>0.0.0.0/8</code> and <code>::</code> are rejected.
         </p>
         <label className="row" style={{ gap: 8 }}>
           <input
