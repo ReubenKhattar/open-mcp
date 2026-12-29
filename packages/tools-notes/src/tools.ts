@@ -1093,8 +1093,9 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
               const secret = m.hasWebhookSecret ? "secret: set" : "secret: none";
               const signing = m.hasWebhookSigningSecret ? "signing: set" : "signing: none";
               const labels = m.webhookLabels.length ? ` | labels: ${m.webhookLabels.join(",")}` : "";
+              const grandfathered = m.lanHttpGrandfathered ? " | lan_http_grandfathered: true" : "";
               const role = m.role ? ` | ${m.role}` : "";
-              return `- ${m.name} (@${m.handle}) [${m.kind}]${role} | ${hook} | ${secret} | ${signing}${labels} | id: ${m.id}`;
+              return `- ${m.name} (@${m.handle}) [${m.kind}]${role} | ${hook} | ${secret} | ${signing}${labels}${grandfathered} | id: ${m.id}`;
             })
             .join("\n"),
         };
@@ -1260,7 +1261,8 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
               const http = d.httpStatus ?? "n/a";
               const err = d.errorMessage ? ` | ${d.errorMessage}` : "";
               const next = d.nextAttemptAt ? ` next=${d.nextAttemptAt}` : "";
-              return `- ${d.id} [${d.status}] event_id=${d.eventId || "n/a"} ${d.targetType}:${d.targetName || d.targetId} ${d.event} HTTP ${http} ${d.latencyMs}ms attempts=${d.attemptCount}${next}${err}`;
+              const grandfathered = d.lanHttpGrandfathered ? " lan_http_grandfathered=true" : "";
+              return `- ${d.id} [${d.status}] event_id=${d.eventId || "n/a"} ${d.targetType}:${d.targetName || d.targetId} ${d.event} HTTP ${http} ${d.latencyMs}ms attempts=${d.attemptCount}${next}${grandfathered}${err}`;
             })
             .join("\n"),
         };
@@ -1294,6 +1296,19 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           text: replayed
             .map((d) => `- ${d.id} [${d.status}] ${d.targetType}:${d.targetName || d.targetId} attempts=${d.attemptCount}`)
             .join("\n"),
+        };
+      },
+    },
+
+    {
+      name: "revoke_grandfathered_lan_http",
+      description:
+        "Stop delivering to grandfathered LAN HTTP webhook targets. Pending and retrying deliveries to those targets become dead with reason grandfathered_lan_http_revoked. Loopback HTTP and HTTPS targets are unchanged.",
+      inputSchema: schema({}),
+      async handler(): Promise<McpToolResult> {
+        const result = await store.revokeGrandfatheredLanHttp();
+        return {
+          text: `Revoked grandfathered LAN HTTP targets. dead_lettered=${result.deadLettered}. revoke_grandfathered_lan_http=${result.settings.revokeGrandfatheredLanHttp}.`,
         };
       },
     },

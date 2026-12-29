@@ -244,6 +244,7 @@ export function DirectoryTab({
           <span className="pill">{member.hasWebhookSecret ? "Secret set" : "No secret"}</span>
           <span className="pill">{member.hasWebhookSigningSecret ? "Signing set" : "No signing"}</span>
           {member.webhookLabels.map((label) => <span key={label} className="pill accent">{label}</span>)}
+          {member.lanHttpGrandfathered && <span className="pill warn">LAN http – grandfathered</span>}
         </div>
         {member.webhookUrl && <div className="muted" style={{ marginTop: 6, wordBreak: "break-all" }}>{member.webhookUrl}</div>}
         {ping[member.id] && <div className="muted" style={{ marginTop: 6 }}>{ping[member.id]}</div>}
@@ -414,7 +415,7 @@ export function DirectoryTab({
         <ul className="plain-list">
           {hooks.map((hook) => (
             <li key={hook.id} className="row space-between">
-              <span>{hook.name} · {hook.url}{hook.hasSigningSecret ? " · signing set" : ""}{hook.webhookLabels.length ? ` · ${hook.webhookLabels.join(", ")}` : ""}</span>
+              <span>{hook.name} · {hook.url}{hook.hasSigningSecret ? " · signing set" : ""}{hook.webhookLabels.length ? ` · ${hook.webhookLabels.join(", ")}` : ""}{hook.lanHttpGrandfathered ? " · LAN http – grandfathered" : ""}</span>
               <button type="button" className="danger sm" onClick={() => void apiFetch(`/api/hooks/${hook.id}`, { method: "DELETE" }).then(loadHooks)}>Delete</button>
             </li>
           ))}
@@ -490,6 +491,7 @@ export function DirectoryTab({
                   <td>
                     <strong>{d.targetName || d.targetId || d.targetType}</strong>
                     <div className="muted">{d.targetType} · {d.targetUrl}</div>
+                    {d.lanHttpGrandfathered && <span className="pill warn">LAN http – grandfathered</span>}
                   </td>
                   <td>{d.event}</td>
                   <td>
@@ -542,6 +544,44 @@ export function DirectoryTab({
           />
           Allow plain HTTP webhooks to LAN / Docker / .local targets
         </label>
+        <p className="muted" style={{ marginTop: 12 }}>
+          Turning LAN HTTP off does not stop already-stored private HTTP targets. Those stay marked <strong>LAN http – grandfathered</strong> until you revoke them.
+        </p>
+        <label className="row" style={{ gap: 8 }}>
+          <input
+            type="checkbox"
+            checked={Boolean(settings?.revokeGrandfatheredLanHttp)}
+            onChange={(e) => {
+              const revokeGrandfatheredLanHttp = e.target.checked;
+              void apiFetch<{ settings: BoardSettings }>("/api/settings", {
+                method: "PATCH",
+                body: JSON.stringify({ revokeGrandfatheredLanHttp }),
+              })
+                .then((data) => {
+                  setSettings(data.settings);
+                  return Promise.all([onReload(), loadHooks(), loadDeliveries()]);
+                })
+                .catch((err) => setError(err instanceof Error ? err.message : "Failed to update settings"));
+            }}
+          />
+          Revoke grandfathered LAN HTTP targets
+        </label>
+        <button
+          type="button"
+          className="secondary sm"
+          style={{ marginTop: 8 }}
+          onClick={() => {
+            void apiFetch("/api/webhooks/revoke-grandfathered-lan-http", { method: "POST", body: "{}" })
+              .then(() => apiFetch<{ settings: BoardSettings }>("/api/settings"))
+              .then((data) => {
+                setSettings(data.settings);
+                return Promise.all([onReload(), loadHooks(), loadDeliveries()]);
+              })
+              .catch((err) => setError(err instanceof Error ? err.message : "Failed to revoke grandfathered LAN HTTP"));
+          }}
+        >
+          Revoke grandfathered LAN HTTP now
+        </button>
       </div>
     </div>
   );

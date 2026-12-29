@@ -105,5 +105,5 @@ export function memberMatchesQuery(member: DirectoryMember, query: string): bool
 }
 
 export function normalizeMemberWebhookUrl(raw: string, allowLanHttp = false): string | null {
-  return normalizeWebhookUrl(raw, { allowLanHttp, grandfatherStoredLanHttp: true });
+  return normalizeWebhookUrl(raw, { allowLanHttp, grandfatherStoredLanHttp: false });
 }

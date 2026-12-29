@@ -56,6 +56,7 @@ Groups remain available for shared queues:
 - `add_watcher` / `remove_watcher` — change Watch List membership without replacing the full array.
 - `list_webhook_deliveries` / `retry_webhook_delivery` / `replay_failed_webhook_deliveries` — inspect the persistent queue (`pending`, `retrying`, `delivered`, `dead`) and replay failures. Secrets are never returned.
 - `list_changes` — poll records changed since an opaque sequence cursor. Filter with `assigned_to`, `label`, and optional `group`. Persist `next_cursor`.
+- `revoke_grandfathered_lan_http` — stop grandfathered LAN HTTP deliveries and dead-letter their pending queue items.
 - `update_project` — rename a project or edit its description.
 - `list_global_webhooks` / `create_global_webhook` / `delete_global_webhook` / `test_global_webhook` — manage the optional firehose. Secrets are never returned.
 - `link_records` / `unlink_records` / `list_record_links` / `list_subtasks` — parent/subtask hierarchy plus `blocked_by` and `related_to` links. Self-links and `blocked_by` cycles are rejected. Completing a blocker writes activity on dependents.
@@ -81,6 +82,7 @@ Groups remain available for shared queues:
 3. Subscribe the Directory member or group to labels such as `for:local-agent` and tag records accordingly.
 4. If the runtime was offline, call `list_changes` with the last `next_cursor`. Delivery is at-least-once.
 5. Loopback HTTP is allowed. LAN / Docker / `.local` HTTP requires the opt-in LAN HTTP setting. Public webhook hosts still require HTTPS.
+6. Turning LAN HTTP off leaves already-stored private HTTP targets working and marks them `lan_http_grandfathered`. Call `revoke_grandfathered_lan_http` to stop those deliveries; they become dead with reason `grandfathered_lan_http_revoked`.
 
 Node:
 

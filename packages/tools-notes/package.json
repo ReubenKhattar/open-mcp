@@ -15,6 +15,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@open-mcp/core": "workspace:*"
+    "@open-mcp/core": "workspace:*",
+    "undici": "^7.16.0"
   }
 }

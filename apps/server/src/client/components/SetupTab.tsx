@@ -228,7 +228,7 @@ export function SetupTab({
                 {members.some((m) => m.kind === "bot") && <span className="pill ok">{members.filter((m) => m.kind === "bot").length} bots</span>}
               </div>
               <p className="muted" style={{ marginTop: 0 }}>
-                One form captures name, handle, role, webhook URL, and Bearer secret. After onboarding, add an HMAC signing secret and label subscriptions such as <code>for:local-agent</code> in Directory. LAN HTTP stays off until you enable it in Directory settings.
+                One form captures name, handle, role, webhook URL, and Bearer secret. After onboarding, add an HMAC signing secret and label subscriptions such as <code>for:local-agent</code> in Directory. LAN HTTP stays off until you enable it in Directory settings. Already-stored LAN HTTP targets remain grandfathered until you revoke them.
               </p>
               <form onSubmit={handleBot}>
                 <div className="field">

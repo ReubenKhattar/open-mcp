@@ -61,7 +61,12 @@ import {
   webhookUrlError,
   type WebhookRetryOptions,
 } from "./webhooks.js";
-import { envAllowsLanHttp, type WebhookUrlPolicy } from "./webhook-url.js";
+import {
+  envAllowsLanHttp,
+  envRevokesGrandfatheredLanHttp,
+  isGrandfatheredLanHttpUrl,
+  type WebhookUrlPolicy,
+} from "./webhook-url.js";
 
 type NoteRow = {
   id: string;
@@ -248,6 +253,7 @@ function toMember(row: MemberRow): DirectoryMember {
     hasWebhookSigningSecret: Boolean(row.webhook_signing_secret_encrypted),
     webhookLabels: parseLabelList(row.webhook_labels ?? "[]"),
     webhookEvents: parseWebhookEvents(row.webhook_events),
+    lanHttpGrandfathered: false,
     createdAt: iso(row.created_at),
     updatedAt: iso(row.updated_at),
   };
@@ -340,6 +346,7 @@ function toGroup(row: GroupRow, members: MemberSummary[] = []): AssignmentGroup 
     hasWebhookBearer: Boolean(row.webhook_bearer_enc),
     hasWebhookSigningSecret: Boolean(row.webhook_signing_secret_enc),
     webhookLabels: parseLabelList(row.webhook_labels ?? "[]"),
+    lanHttpGrandfathered: false,
     members,
     createdAt: iso(row.created_at),
     updatedAt: iso(row.updated_at),
@@ -375,6 +382,7 @@ function toDelivery(row: DeliveryRow): WebhookDelivery {
     payloadJson: row.payload_json ?? "{}",
     route: row.route ?? "",
     nextAttemptAt: row.next_attempt_at ? iso(row.next_attempt_at) : "",
+    lanHttpGrandfathered: false,
     createdAt: iso(row.created_at),
     lastAttemptAt: iso(row.last_attempt_at),
   };
@@ -440,6 +448,7 @@ function toHook(row: HookRow): NoteHookRecord {
     hasBearer: Boolean(row.bearer_enc),
     hasSigningSecret: Boolean(row.signing_secret_enc),
     webhookLabels: parseLabelList(row.webhook_labels ?? "[]"),
+    lanHttpGrandfathered: false,
     updatedAt: iso(row.updated_at),
   };
 }
@@ -471,6 +480,7 @@ export interface NotesStoreOptions {
   environment?: "preview" | "production";
   webhookRetry?: WebhookRetryOptions;
   allowLanHttp?: boolean;
+  revokeGrandfatheredLanHttp?: boolean;
   startQueueWorker?: boolean;
   onChange?: (event: ChangeEvent) => void;
 }
@@ -536,6 +546,7 @@ export class NotesStore {
   private readonly environment: "preview" | "production";
   private readonly webhookRetry?: WebhookRetryOptions;
   private readonly allowLanHttpOption?: boolean;
+  private readonly revokeGrandfatheredLanHttpOption?: boolean;
   private readonly onChange?: (event: ChangeEvent) => void;
   private pendingNotify: Promise<void> = Promise.resolve();
   private queueTimer: ReturnType<typeof setInterval> | undefined;
@@ -559,6 +570,7 @@ export class NotesStore {
         : "preview");
     this.webhookRetry = options.webhookRetry;
     this.allowLanHttpOption = options.allowLanHttp;
+    this.revokeGrandfatheredLanHttpOption = options.revokeGrandfatheredLanHttp;
     this.onChange = options.onChange;
     if (options.startQueueWorker !== false) this.startQueueWorker();
   }
@@ -593,8 +605,37 @@ export class NotesStore {
     const settings = await this.getSettings();
     return defaultWebhookUrlPolicy({
       allowLanHttp: settings.allowLanHttp,
-      grandfatherStoredLanHttp,
+      grandfatherStoredLanHttp: grandfatherStoredLanHttp && !settings.revokeGrandfatheredLanHttp,
+      revokeGrandfatheredLanHttp: settings.revokeGrandfatheredLanHttp,
     });
+  }
+
+  private async grandfatherPolicy(): Promise<WebhookUrlPolicy> {
+    const settings = await this.getSettings();
+    return {
+      allowLanHttp: settings.allowLanHttp,
+      revokeGrandfatheredLanHttp: settings.revokeGrandfatheredLanHttp,
+    };
+  }
+
+  private async flagMember(member: DirectoryMember): Promise<DirectoryMember> {
+    const policy = await this.grandfatherPolicy();
+    return { ...member, lanHttpGrandfathered: isGrandfatheredLanHttpUrl(member.webhookUrl, policy) };
+  }
+
+  private async flagGroup(group: AssignmentGroup): Promise<AssignmentGroup> {
+    const policy = await this.grandfatherPolicy();
+    return { ...group, lanHttpGrandfathered: isGrandfatheredLanHttpUrl(group.webhookUrl, policy) };
+  }
+
+  private async flagHook(hook: NoteHookRecord): Promise<NoteHookRecord> {
+    const policy = await this.grandfatherPolicy();
+    return { ...hook, lanHttpGrandfathered: isGrandfatheredLanHttpUrl(hook.url, policy) };
+  }
+
+  private async flagDelivery(delivery: WebhookDelivery): Promise<WebhookDelivery> {
+    const policy = await this.grandfatherPolicy();
+    return { ...delivery, lanHttpGrandfathered: isGrandfatheredLanHttpUrl(delivery.targetUrl, policy) };
   }
 
   private async normalizeTargetUrl(raw: string): Promise<string> {
@@ -681,12 +722,12 @@ export class NotesStore {
     const res = await this.db.query<MemberRow>(
       "select * from directory_members order by kind desc, lower(name) asc",
     );
-    return res.rows.map(toMember);
+    return Promise.all(res.rows.map((row) => this.flagMember(toMember(row))));
   }
 
   async getMemberById(id: string): Promise<DirectoryMember | null> {
     const res = await this.db.query<MemberRow>("select * from directory_members where id = $1 limit 1", [id]);
-    return res.rows[0] ? toMember(res.rows[0]) : null;
+    return res.rows[0] ? this.flagMember(toMember(res.rows[0])) : null;
   }
 
   async findMember(idOrHandleOrName: string): Promise<DirectoryMember | null> {
@@ -699,7 +740,7 @@ export class NotesStore {
        limit 1`,
       [trimmed, handle || trimmed],
     );
-    if (res.rows[0]) return toMember(res.rows[0]);
+    if (res.rows[0]) return this.flagMember(toMember(res.rows[0]));
     const members = await this.listMembers();
     return members.find((member) => memberMatchesQuery(member, trimmed)) ?? null;
   }
@@ -783,7 +824,7 @@ export class NotesStore {
        returning *`,
       [randomUUID(), name, handle, kind, role, webhookUrl, secretEnc, signingEnc, labels, events],
     );
-    const member = toMember(res.rows[0]);
+    const member = await this.flagMember(toMember(res.rows[0]));
     this.emitChange("directory", member.id);
     if (signingPlain) this.lastGeneratedSigningSecret = signingPlain;
     return member;
@@ -873,7 +914,7 @@ export class NotesStore {
       [existing.id, nextName, nextHandle, nextKind, nextRole, nextUrl, nextSecret, nextSigning, nextLabels, nextEvents],
     );
     if (generated) this.lastGeneratedSigningSecret = generated;
-    const member = toMember(res.rows[0]);
+    const member = await this.flagMember(toMember(res.rows[0]));
     this.emitChange("directory", member.id);
     return member;
   }
@@ -1115,7 +1156,7 @@ export class NotesStore {
       list.push(member);
       byGroup.set(row.group_id, list);
     }
-    return res.rows.map((row) => toGroup(row, byGroup.get(row.id) ?? []));
+    return Promise.all(res.rows.map((row) => this.flagGroup(toGroup(row, byGroup.get(row.id) ?? []))));
   }
 
   async listGroupMembers(idOrName: string): Promise<MemberSummary[]> {
@@ -1261,7 +1302,7 @@ export class NotesStore {
        returning *`,
       [randomUUID(), name, slug, description, webhookUrl, webhookBearerEnc, signingEnc, labels],
     );
-    const group = toGroup(res.rows[0]);
+    const group = await this.flagGroup(toGroup(res.rows[0]));
     this.emitChange("groups", group.id);
     if (signingPlain) this.lastGeneratedSigningSecret = signingPlain;
     return group;
@@ -1328,7 +1369,7 @@ export class NotesStore {
        returning *`,
       [existing.id, nextName, nextSlug, nextDesc, nextUrl, nextBearerEnc, nextSigning, nextLabels],
     );
-    const group = toGroup(res.rows[0]);
+    const group = await this.flagGroup(toGroup(res.rows[0]));
     this.emitChange("groups", group.id);
     return group;
   }
@@ -1372,7 +1413,7 @@ export class NotesStore {
     const res = await this.db.query<HookRow>(
       "select * from note_hooks order by lower(name) asc",
     );
-    return res.rows.map(toHook);
+    return Promise.all(res.rows.map((row) => this.flagHook(toHook(row))));
   }
 
   async saveHook(input: {
@@ -1415,7 +1456,7 @@ export class NotesStore {
         [input.id, name, url, bearerEnc, environment, signingEnc, labels],
       );
       if (signingPlain) this.lastGeneratedSigningSecret = signingPlain;
-      return toHook(res.rows[0]);
+      return this.flagHook(toHook(res.rows[0]));
     }
 
     const bearerEnc = input.bearer?.trim()
@@ -1429,7 +1470,7 @@ export class NotesStore {
       [randomUUID(), environment, name, url, bearerEnc, signingEnc, serializeLabelList(input.webhookLabels ?? [])],
     );
     if (signingPlain) this.lastGeneratedSigningSecret = signingPlain;
-    return toHook(res.rows[0]);
+    return this.flagHook(toHook(res.rows[0]));
   }
 
   async deleteHook(id: string): Promise<boolean> {
@@ -2211,12 +2252,12 @@ export class NotesStore {
       `select * from webhook_deliveries ${where} order by created_at desc limit $${params.length}`,
       params,
     );
-    return res.rows.map(toDelivery);
+    return Promise.all(res.rows.map((row) => this.flagDelivery(toDelivery(row))));
   }
 
   async getDelivery(id: string): Promise<WebhookDelivery | null> {
     const res = await this.db.query<DeliveryRow>("select * from webhook_deliveries where id = $1 limit 1", [id]);
-    return res.rows[0] ? toDelivery(res.rows[0]) : null;
+    return res.rows[0] ? this.flagDelivery(toDelivery(res.rows[0])) : null;
   }
 
   async retryDelivery(id: string): Promise<WebhookDelivery> {
@@ -2450,13 +2491,32 @@ export class NotesStore {
       return;
     }
 
+    const settings = await this.getSettings();
+    if (settings.revokeGrandfatheredLanHttp && isGrandfatheredLanHttpUrl(resolved.url, { allowLanHttp: false })) {
+      await this.recordDeliveryAttempt(
+        delivery.id,
+        {
+          ok: false,
+          latencyMs: 0,
+          text: "Grandfathered LAN HTTP delivery revoked. Enable LAN HTTP or switch the target to HTTPS/loopback.",
+        },
+        delivery.attemptCount,
+        { status: "dead", deadReason: "grandfathered_lan_http_revoked" },
+      );
+      return;
+    }
+
     const body = this.payloadForSend(delivery);
     const result = await postWebhookJson(resolved.url, resolved.bearer, body, 8000, {
       signingSecret: resolved.signingSecret,
       deliveryId: delivery.id,
       eventId: delivery.eventId || delivery.id,
       event: delivery.event,
-      urlPolicy: { grandfatherStoredLanHttp: true, allowLanHttp: (await this.getSettings()).allowLanHttp },
+      urlPolicy: {
+        grandfatherStoredLanHttp: !settings.revokeGrandfatheredLanHttp,
+        allowLanHttp: settings.allowLanHttp,
+        revokeGrandfatheredLanHttp: settings.revokeGrandfatheredLanHttp,
+      },
     });
     const attemptCount = delivery.attemptCount + 1;
     if (result.ok) {
@@ -2614,6 +2674,7 @@ export class NotesStore {
     const defaults = resolveWebhookRetryOptions(this.webhookRetry);
     const settings: BoardSettings = {
       allowLanHttp: this.allowLanHttpOption ?? envAllowsLanHttp(),
+      revokeGrandfatheredLanHttp: this.revokeGrandfatheredLanHttpOption ?? envRevokesGrandfatheredLanHttp(),
       webhookMaxAttempts: defaults.maxAttempts,
       webhookRetryMs: defaults.retryBaseMs,
       webhookMaxAgeMs: defaults.maxAgeMs,
@@ -2622,6 +2683,7 @@ export class NotesStore {
       const res = await this.db.query<{ key: string; value: string }>("select key, value from board_settings");
       for (const row of res.rows) {
         if (row.key === "allow_lan_http") settings.allowLanHttp = row.value === "true";
+        if (row.key === "revoke_grandfathered_lan_http") settings.revokeGrandfatheredLanHttp = row.value === "true";
         if (row.key === "webhook_max_attempts") settings.webhookMaxAttempts = Number(row.value) || settings.webhookMaxAttempts;
         if (row.key === "webhook_retry_ms") settings.webhookRetryMs = Number(row.value) || settings.webhookRetryMs;
         if (row.key === "webhook_max_age_ms") settings.webhookMaxAgeMs = Number(row.value) || settings.webhookMaxAgeMs;
@@ -2637,12 +2699,14 @@ export class NotesStore {
     const current = await this.getSettings();
     const next: BoardSettings = {
       allowLanHttp: patch.allowLanHttp ?? current.allowLanHttp,
+      revokeGrandfatheredLanHttp: patch.revokeGrandfatheredLanHttp ?? current.revokeGrandfatheredLanHttp,
       webhookMaxAttempts: patch.webhookMaxAttempts ?? current.webhookMaxAttempts,
       webhookRetryMs: patch.webhookRetryMs ?? current.webhookRetryMs,
       webhookMaxAgeMs: patch.webhookMaxAgeMs ?? current.webhookMaxAgeMs,
     };
     const rows: [string, string][] = [
       ["allow_lan_http", next.allowLanHttp ? "true" : "false"],
+      ["revoke_grandfathered_lan_http", next.revokeGrandfatheredLanHttp ? "true" : "false"],
       ["webhook_max_attempts", String(next.webhookMaxAttempts)],
       ["webhook_retry_ms", String(next.webhookRetryMs)],
       ["webhook_max_age_ms", String(next.webhookMaxAgeMs)],
@@ -2655,8 +2719,36 @@ export class NotesStore {
       );
     }
     this.settingsCache = next;
+    if (next.revokeGrandfatheredLanHttp) await this.deadLetterGrandfatheredLanHttp();
     this.emitChange("board");
     return next;
+  }
+
+  async revokeGrandfatheredLanHttp(): Promise<{ settings: BoardSettings; deadLettered: number }> {
+    const settings = await this.updateSettings({ revokeGrandfatheredLanHttp: true });
+    const deadLettered = await this.deadLetterGrandfatheredLanHttp();
+    return { settings, deadLettered };
+  }
+
+  private async deadLetterGrandfatheredLanHttp(): Promise<number> {
+    const pending = await this.listDeliveries({ limit: 500 });
+    let count = 0;
+    for (const delivery of pending) {
+      if (delivery.status !== "pending" && delivery.status !== "retrying") continue;
+      if (!isGrandfatheredLanHttpUrl(delivery.targetUrl, { allowLanHttp: false })) continue;
+      await this.recordDeliveryAttempt(
+        delivery.id,
+        {
+          ok: false,
+          latencyMs: 0,
+          text: "Grandfathered LAN HTTP delivery revoked. Enable LAN HTTP or switch the target to HTTPS/loopback.",
+        },
+        delivery.attemptCount,
+        { status: "dead", deadReason: "grandfathered_lan_http_revoked" },
+      );
+      count++;
+    }
+    return count;
   }
 
   private async recordActivity(input: {
