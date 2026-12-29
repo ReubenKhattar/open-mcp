@@ -274,13 +274,16 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
     }
     if (adminSecret) {
       const ip = adminClientIp(c, Boolean(config.trustProxy));
+      const pass = body.password ?? "";
+      const passwordOk = Boolean(pass) && secretsMatch(pass, adminSecret);
+      // Password attempts stay throttled even when the password is correct, so a lockout is not an oracle.
       if (loginLimiter.isLimited(ip)) {
+        if (!passwordOk) loginLimiter.recordFailure(ip);
         return c.text("Too many login attempts. Try again later.", 429, {
           "Retry-After": String(loginLimiter.retryAfterSec()),
         });
       }
-      const pass = body.password ?? "";
-      if (!pass || !secretsMatch(pass, adminSecret)) {
+      if (!passwordOk) {
         loginLimiter.recordFailure(ip);
         return c.text("Unauthorized", 401);
       }
@@ -374,9 +377,15 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
     }
     if (!adminSecret) return c.json({ ok: true });
     const ip = adminClientIp(c, Boolean(config.trustProxy));
-    if (loginLimiter.isLimited(ip)) return rateLimited(c);
     const body = (await c.req.json().catch(() => ({}))) as { password?: string };
-    if (!body.password || !secretsMatch(body.password, adminSecret)) {
+    const passwordOk = Boolean(body.password) && secretsMatch(body.password ?? "", adminSecret);
+    // A correct password during lockout still returns 429, so login is not an oracle.
+    // Recovery is an existing session cookie or ADMIN_TOKEN on admin routes.
+    if (loginLimiter.isLimited(ip)) {
+      if (!passwordOk) loginLimiter.recordFailure(ip);
+      return rateLimited(c);
+    }
+    if (!passwordOk) {
       loginLimiter.recordFailure(ip);
       return c.json({ error: "Invalid credentials" }, 401);
     }
@@ -403,15 +412,21 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       await next();
       return;
     }
-    if (!isAdminAuthorized(c)) {
-      if (!adminLocked && presentedAdminCredential(c)) {
-        const ip = adminClientIp(c, Boolean(config.trustProxy));
-        if (loginLimiter.isLimited(ip)) return rateLimited(c);
-        loginLimiter.recordFailure(ip);
-      }
-      return adminDenied(c);
+    // Validate the session cookie or admin token before the limiter.
+    // A valid credential keeps working during a lockout and is not counted as a failure.
+    if (isAdminAuthorized(c)) {
+      await next();
+      return;
     }
-    await next();
+    if (!adminLocked && presentedAdminCredential(c)) {
+      const ip = adminClientIp(c, Boolean(config.trustProxy));
+      if (loginLimiter.isLimited(ip)) {
+        loginLimiter.recordFailure(ip);
+        return rateLimited(c);
+      }
+      loginLimiter.recordFailure(ip);
+    }
+    return adminDenied(c);
   });
 
   app.get("/api/events", (c) => {

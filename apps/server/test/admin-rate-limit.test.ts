@@ -147,4 +147,58 @@ describe("admin login rate limits", () => {
       await tokenApp.close();
     }
   });
+
+  it("keeps a valid session or admin token working after the global cap trips", async () => {
+    const app = await createOpenMcpApp({
+      db: await createDbClient({ pgliteDataDir: "memory://" }),
+      pgliteDataDir: "memory://",
+      adminPassword: TEST_ADMIN_PASSWORD,
+      adminToken: "",
+      trustProxy: false,
+      adminLoginMaxFailures: 10,
+      adminLoginGlobalMaxFailures: 3,
+      adminLoginWindowMs: 60_000,
+    });
+    try {
+      const login = await app.app.request("http://127.0.0.1:3000/api/auth/login", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: TEST_ADMIN_PASSWORD }),
+      });
+      expect(login.status).toBe(200);
+      const cookie = (login.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+
+      for (let i = 0; i < 3; i += 1) {
+        expect((await failedLogin(app)).status).toBe(401);
+      }
+
+      const session = await app.app.request("http://127.0.0.1:3000/api/directory", {
+        headers: { cookie },
+      });
+      expect(session.status).toBe(200);
+
+      const token = await app.app.request("http://127.0.0.1:3000/api/directory", {
+        headers: { authorization: `Bearer ${TEST_ADMIN_PASSWORD}` },
+      });
+      expect(token.status).toBe(200);
+
+      const wrong = await app.app.request("http://127.0.0.1:3000/api/directory", {
+        headers: { authorization: "Bearer wrong-admin-token" },
+      });
+      expect(wrong.status).toBe(429);
+      expect(wrong.headers.get("retry-after")).toBeTruthy();
+
+      const correctLogin = await app.app.request("http://127.0.0.1:3000/api/auth/login", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: TEST_ADMIN_PASSWORD }),
+      });
+      expect(correctLogin.status).toBe(429);
+
+      const anonymous = await app.app.request("http://127.0.0.1:3000/api/directory");
+      expect(anonymous.status).toBe(401);
+    } finally {
+      await app.close();
+    }
+  });
 });
