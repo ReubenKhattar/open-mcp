@@ -971,11 +971,13 @@ export class NotesStore {
     const actor = await this.resolveActor(options.actor ?? {});
     const preview = await this.collectDeletePreview(existing);
 
+    const nameIsUnique = await this.memberNameIsUnique(existing);
     const assigned = await this.db.query<{ id: string }>(
       `select id from board_notes
         where assigned_to_id = $1
-           or (coalesce(assigned_to_id, '') = '' and (claimed_by = $2 or claimed_by = $3))`,
-      [existing.id, existing.name, existing.handle],
+           or claimed_by = $2
+           or ($3::boolean and claimed_by = $4)`,
+      [existing.id, existing.handle, nameIsUnique, existing.name],
     );
     const watched = await this.db.query<{ id: string; watch_list: string }>(
       "select id, watch_list from board_notes where watch_list like $1",
@@ -995,8 +997,9 @@ export class NotesStore {
                 claimed_by = '',
                 updated_at = now()
           where assigned_to_id = $1
-             or (coalesce(assigned_to_id, '') = '' and (claimed_by = $2 or claimed_by = $3))`,
-        [existing.id, existing.name, existing.handle],
+             or claimed_by = $2
+             or ($3::boolean and claimed_by = $4)`,
+        [existing.id, existing.handle, nameIsUnique, existing.name],
       );
       for (const note of watched.rows) {
         const next = parseWatchList(note.watch_list).filter((id) => id !== existing.id);
@@ -1067,6 +1070,14 @@ export class NotesStore {
     return { member: existing, revokeKeys, preview };
   }
 
+  private async memberNameIsUnique(member: DirectoryMember): Promise<boolean> {
+    const res = await this.db.query<{ count: string | number }>(
+      "select count(*)::int as count from directory_members where lower(name) = lower($1)",
+      [member.name],
+    );
+    return Number(res.rows[0]?.count ?? 0) === 1;
+  }
+
   private async collectDeletePreview(member: DirectoryMember): Promise<MemberDeletePreview> {
     const keys = await this.db.query<{ count: string | number }>(
       "select count(*)::int as count from mcp_keys where member_id = $1 and status = 'active'",
@@ -1077,11 +1088,13 @@ export class NotesStore {
         where target_type = 'member' and target_id = $1 and status in ('pending', 'retrying')`,
       [member.id],
     );
+    const nameIsUnique = await this.memberNameIsUnique(member);
     const assigned = await this.db.query<{ count: string | number }>(
       `select count(*)::int as count from board_notes
         where assigned_to_id = $1
-           or (coalesce(assigned_to_id, '') = '' and (claimed_by = $2 or claimed_by = $3))`,
-      [member.id, member.name, member.handle],
+           or claimed_by = $2
+           or ($3::boolean and claimed_by = $4)`,
+      [member.id, member.handle, nameIsUnique, member.name],
     );
     const callers = await this.db.query<{ count: string | number }>(
       "select count(*)::int as count from board_notes where caller_id = $1",

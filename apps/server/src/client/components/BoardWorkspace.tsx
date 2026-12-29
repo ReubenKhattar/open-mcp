@@ -22,6 +22,7 @@ import {
   relativeTime,
   shortId,
 } from "../lib/display";
+import { usePhoneLayout } from "../lib/phone";
 import { GroupPill, KindIcon, MemberPill, PriorityPill, ProjectPill, StatusPill } from "./Pills";
 
 export interface BoardFilters {
@@ -149,6 +150,7 @@ export function BoardWorkspace({
   onSelectedIds: (ids: string[]) => void;
   onBulk: (action: { assignedToId?: string; status?: string; archive?: boolean }) => Promise<void>;
 }) {
+  const phone = usePhoneLayout();
   const [bulkAssign, setBulkAssign] = useState("");
   const [bulkStatus, setBulkStatus] = useState("");
   const activeNotes = notes.filter((n) => !n.trashedAt);
@@ -364,7 +366,25 @@ export function BoardWorkspace({
           })}
         </div>
       ) : (
-        <div className="table-panel">
+        <>
+        {phone && <div className="phone-card-list" aria-label="Record cards">
+          {loading ? <p className="muted">Loading records…</p> : filtered.length === 0 ? <p className="muted">No records match the current filters.</p> : filtered.map((note) => (
+            <button key={note.id} type="button" className={`record-card ${selectedId === note.id ? "selected" : ""}`} onClick={() => onOpen(note.id)}>
+              <div className="row space-between">
+                <span className="id-cell"><KindIcon kind={note.kind} /> {shortId(note.id)}</span>
+                <span className="pill">{displayStatus(note).replace("_", " ")}</span>
+              </div>
+              <div className="record-title">{note.title}</div>
+              <div className="record-preview">{previewLine(note.body)}</div>
+              <div className="row">
+                <span className="pill">{note.priority || "normal"}</span>
+                <span className="pill accent">{note.project || "Inbox"}</span>
+                <span className="pill">{memberName(note.assignedTo, note.claimedBy) || "Unassigned"}</span>
+              </div>
+            </button>
+          ))}
+        </div>}
+        {!phone && <div className="table-panel desktop-table">
           <div className="table-wrap">
             <table className="data-table">
               <thead>
@@ -444,7 +464,8 @@ export function BoardWorkspace({
               </tbody>
             </table>
           </div>
-        </div>
+        </div>}
+        </>
       )}
       <p className="footer-hint">Shortcuts: <kbd>n</kbd> new record · <kbd>/</kbd> search · <kbd>Esc</kbd> close</p>
     </div>

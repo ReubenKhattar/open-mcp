@@ -1,15 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ACTING_AS_KEY, apiFetch, type AppConfig, type BoardNote, type BoardPayload, type DirectoryMember } from "./api";
 import { BoardWorkspace, EMPTY_FILTERS, type BoardFilters } from "./components/BoardWorkspace";
+import { BottomNav } from "./components/BottomNav";
 import { DirectoryTab } from "./components/DirectoryTab";
 import { GroupsProjectsTab } from "./components/GroupsProjectsTab";
 import { HeaderBar } from "./components/HeaderBar";
 import { KeysConnectTab } from "./components/KeysConnectTab";
+import { MoreSheet } from "./components/MoreSheet";
 import { NewRecordModal } from "./components/NewRecordModal";
 import { RecordDrawer } from "./components/RecordDrawer";
 import { SetupTab } from "./components/SetupTab";
 import { Sidebar, type ViewId } from "./components/Sidebar";
 import { isQueueItem } from "./lib/display";
+import { usePhoneLayout } from "./lib/phone";
 import { applyTheme, readThemePreference, type ThemePreference } from "./lib/theme";
 
 const VALID_VIEWS: ViewId[] = ["setup", "board", "queue", "assigned", "opened", "unassigned", "mygroups", "directory", "groups", "keys", "webhooks"];
@@ -42,6 +45,10 @@ export function App() {
   const [theme, setTheme] = useState<ThemePreference>(() => readThemePreference());
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [swUpdate, setSwUpdate] = useState(false);
+  const [pullLabel, setPullLabel] = useState("");
+  const pullStart = useRef<number | null>(null);
   const [notes, setNotes] = useState<BoardNote[]>([]);
   const [projects, setProjects] = useState<BoardPayload["projects"]>([]);
   const [groups, setGroups] = useState<BoardPayload["groups"]>([]);
@@ -57,6 +64,7 @@ export function App() {
   const [showNew, setShowNew] = useState(false);
   const [refreshToken, setRefreshToken] = useState(0);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const phone = usePhoneLayout();
 
   const appTitle = config ? `${config.serverName} · ${config.appName}` : "open-mcp · Board";
 
@@ -192,6 +200,10 @@ export function App() {
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        if (moreOpen) {
+          setMoreOpen(false);
+          return;
+        }
         if (mobileOpen) {
           setMobileOpen(false);
           return;
@@ -219,7 +231,13 @@ export function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [mobileOpen, showNew, selectedId, selectedIds.length]);
+  }, [mobileOpen, moreOpen, showNew, selectedId, selectedIds.length]);
+
+  useEffect(() => {
+    const onUpdate = () => setSwUpdate(true);
+    window.addEventListener("open-mcp-sw-update", onUpdate);
+    return () => window.removeEventListener("open-mcp-sw-update", onUpdate);
+  }, []);
 
   async function handleLogin(e: React.FormEvent) {
     e.preventDefault();
@@ -368,7 +386,35 @@ export function App() {
           onTheme={changeTheme}
           searchInputRef={searchInputRef}
         />
-        <main className="workspace-body">
+        <main
+          className="workspace-body"
+          onTouchStart={(event) => {
+            if (event.currentTarget.scrollTop <= 0) pullStart.current = event.touches[0]?.clientY ?? null;
+          }}
+          onTouchMove={(event) => {
+            if (pullStart.current == null) return;
+            const delta = (event.touches[0]?.clientY ?? 0) - pullStart.current;
+            if (delta > 56) setPullLabel("Release to refresh");
+            else if (delta > 12) setPullLabel("Pull to refresh");
+          }}
+          onTouchEnd={() => {
+            if (pullLabel === "Release to refresh") void loadWorkspace(filters.includeTrashed, true);
+            pullStart.current = null;
+            setPullLabel("");
+          }}
+        >
+          {pullLabel && <div className="pull-refresh" role="status">{pullLabel}</div>}
+          {swUpdate && (
+            <div className="success-banner" role="status">
+              A new Board version is ready.
+              <button type="button" className="secondary sm" onClick={() => {
+                void navigator.serviceWorker.getRegistration().then((registration) => {
+                  registration?.waiting?.postMessage("SKIP_WAITING");
+                  window.location.reload();
+                });
+              }}>Reload</button>
+            </div>
+          )}
           {config.insecureOpenAdmin && (
             <div className="error-banner insecure-admin-banner" role="alert">
               Insecure open admin is enabled. Anyone who can reach this port can use the Board UI and admin API. Set ADMIN_PASSWORD and unset OPEN_MCP_INSECURE_OPEN_ADMIN.
@@ -453,6 +499,37 @@ export function App() {
             setFilters((prev) => ({ ...prev, ...patch, slice: "" }));
             selectView("board");
           }}
+        />
+      )}
+
+      {phone && (
+        <button type="button" className="fab-new" onClick={() => { setShowNew(true); if (!boardView) selectView("board"); }}>
+          New Record
+        </button>
+      )}
+      {phone && (
+        <BottomNav
+          view={view}
+          moreOpen={moreOpen}
+          onSelect={(next) => {
+            setMoreOpen(false);
+            selectView(next);
+          }}
+          onMore={() => setMoreOpen(true)}
+        />
+      )}
+      {phone && moreOpen && (
+        <MoreSheet
+          view={view}
+          members={members}
+          actingAsId={actingAsId}
+          theme={theme}
+          authRequired={config.authRequired}
+          onSelect={selectView}
+          onActingAs={setActingAs}
+          onTheme={changeTheme}
+          onLogout={() => void handleLogout()}
+          onClose={() => setMoreOpen(false)}
         />
       )}
 

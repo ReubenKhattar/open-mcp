@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Copy, KeyRound, ShieldOff } from "lucide-react";
 import { apiFetch, type ApiKeyRecord, type DirectoryMember, type KeyAuditEvent } from "../api";
+import { usePhoneLayout } from "../lib/phone";
 
 type ClientKind = "generic" | "cursor" | "claude";
 
@@ -14,6 +15,7 @@ export function KeysConnectTab({ mcpUrl, serverName, members, refreshToken = 0 }
   const [clientKind, setClientKind] = useState<ClientKind>("generic");
   const [copied, setCopied] = useState("");
   const [error, setError] = useState("");
+  const phone = usePhoneLayout();
 
   async function load() {
     setError("");
@@ -138,7 +140,26 @@ export function KeysConnectTab({ mcpUrl, serverName, members, refreshToken = 0 }
         </div>
       </div>
 
-      <div className="table-panel" style={{ marginBottom: 12 }}>
+      {phone && <div className="phone-card-list" aria-label="API key cards">
+        {keys.length === 0 ? <p className="muted">No API keys created yet.</p> : keys.map((k) => {
+          const bound = members.find((m) => m.id === k.memberId);
+          return (
+            <article key={k.id} className="record-card">
+              <div className="row space-between">
+                <strong>{k.label}</strong>
+                <span className={`pill ${k.status === "active" ? "ok" : "danger"}`}>{k.status}</span>
+              </div>
+              <div className="muted"><code>{k.tokenPrefix}…</code></div>
+              {k.note && <div className="muted">{k.note}</div>}
+              <div className="muted">{bound ? `${bound.name} (@${bound.handle})` : "Unbound"}</div>
+              {k.status === "active" && (
+                <button type="button" className="danger sm" onClick={() => void handleRevoke(k.id)}>Revoke</button>
+              )}
+            </article>
+          );
+        })}
+      </div>}
+      {!phone && <div className="table-panel desktop-table" style={{ marginBottom: 12 }}>
         <div className="table-wrap">
           <table className="data-table">
             <thead>
@@ -202,7 +223,7 @@ export function KeysConnectTab({ mcpUrl, serverName, members, refreshToken = 0 }
             </tbody>
           </table>
         </div>
-      </div>
+      </div>}
 
       <div className="table-panel">
         <div className="table-wrap">

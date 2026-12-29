@@ -62,16 +62,15 @@ async function assertNavHit(page: Page, label: string) {
   expect(hit).toContain(label);
 }
 
-async function openMenu(page: Page) {
-  await page.getByRole("button", { name: "Open navigation" }).tap();
-  await expect(page.locator(".sidebar.open")).toBeVisible();
-}
-
 async function tapNav(page: Page, label: string) {
-  await openMenu(page);
-  await assertNavHit(page, label);
-  await page.locator(".sidebar.open .nav-item").filter({ hasText: label }).first().tap();
-  await expect(page.locator(".sidebar.open")).toHaveCount(0);
+  const primary = page.locator(".bottom-nav").getByRole("button", { name: label });
+  if (await primary.count()) {
+    await primary.tap();
+  } else {
+    await page.locator(".bottom-nav").getByRole("button", { name: "More" }).tap();
+    await expect(page.getByRole("dialog", { name: "More" })).toBeVisible();
+    await page.locator(".more-sheet").getByRole("button", { name: label }).tap();
+  }
   await expect(page.getByRole("heading", { name: label, exact: true })).toBeVisible();
 }
 
@@ -85,13 +84,14 @@ async function applyTheme(page: Page, theme: "light" | "dark") {
 
 test("phone sidebar taps work with password login", async ({ page, baseURL }) => {
   await signInUi(page, baseURL!);
-  await expect(page.getByRole("button", { name: "Open navigation" })).toBeVisible();
+  await expect(page.locator(".bottom-nav")).toBeVisible();
   for (const label of NAV_ITEMS) {
     await tapNav(page, label);
   }
-  await openMenu(page);
+  await page.locator(".bottom-nav").getByRole("button", { name: "More" }).tap();
+  await expect(page.getByRole("dialog", { name: "More" })).toBeVisible();
   await page.keyboard.press("Escape");
-  await expect(page.locator(".sidebar.open")).toHaveCount(0);
+  await expect(page.getByRole("dialog", { name: "More" })).toHaveCount(0);
 });
 
 test("phone sidebar taps work with the insecure banner", async ({ page }) => {
@@ -100,23 +100,23 @@ test("phone sidebar taps work with the insecure banner", async ({ page }) => {
   try {
     await page.goto("http://127.0.0.1:3463/");
     await expect(page.locator(".insecure-admin-banner")).toBeVisible();
-    await expect(page.getByRole("button", { name: "Open navigation" })).toBeVisible();
+    await expect(page.locator(".bottom-nav")).toBeVisible();
 
     await applyTheme(page, "light");
     await page.screenshot({ path: "/opt/cursor/artifacts/mobile-menu-closed-light.png" });
-    await openMenu(page);
-    await assertNavHit(page, "API Keys & Connect");
+    await page.locator(".bottom-nav").getByRole("button", { name: "More" }).tap();
+    await expect(page.getByRole("dialog", { name: "More" })).toBeVisible();
     await page.screenshot({ path: "/opt/cursor/artifacts/mobile-menu-open-light.png" });
-    await page.locator(".sidebar.open .nav-item").filter({ hasText: "API Keys & Connect" }).tap();
+    await page.locator(".more-sheet").getByRole("button", { name: "API Keys & Connect" }).tap();
     await expect(page.getByRole("heading", { name: "API Keys & Connect" })).toBeVisible();
     await page.screenshot({ path: "/opt/cursor/artifacts/mobile-api-keys-light.png" });
 
     await applyTheme(page, "dark");
     await page.screenshot({ path: "/opt/cursor/artifacts/mobile-api-keys-dark.png" });
-    await openMenu(page);
+    await page.locator(".bottom-nav").getByRole("button", { name: "More" }).tap();
     await page.screenshot({ path: "/opt/cursor/artifacts/mobile-menu-open-dark.png" });
-    await page.locator(".drawer-backdrop").tap({ position: { x: 360, y: 420 } });
-    await expect(page.locator(".sidebar.open")).toHaveCount(0);
+    await page.locator(".drawer-backdrop").tap({ position: { x: 40, y: 80 } });
+    await expect(page.getByRole("dialog", { name: "More" })).toHaveCount(0);
     await page.screenshot({ path: "/opt/cursor/artifacts/mobile-menu-closed-dark.png" });
 
     for (const label of NAV_ITEMS) {
