@@ -19,6 +19,10 @@ export interface ServerConfig {
   adminPassword?: string;
   adminToken?: string;
   insecureOpenAdmin: boolean;
+  trustProxy: boolean;
+  adminLoginMaxFailures: number;
+  adminLoginGlobalMaxFailures: number;
+  adminLoginWindowMs: number;
   defaultProject: string;
   allowQueryToken: boolean;
   allowLanHttp: boolean;
@@ -27,6 +31,11 @@ export interface ServerConfig {
 
 export function envFlagEnabled(value: string | undefined): boolean {
   return ["1", "true", "yes", "on"].includes(String(value ?? "").trim().toLowerCase());
+}
+
+function positiveEnv(value: string | undefined, fallback: number): number {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : fallback;
 }
 
 export function insecureOpenAdminWarning(): string {
@@ -129,6 +138,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     adminPassword: env.ADMIN_PASSWORD?.trim() || undefined,
     adminToken: env.ADMIN_TOKEN?.trim() || undefined,
     insecureOpenAdmin: envFlagEnabled(env.OPEN_MCP_INSECURE_OPEN_ADMIN),
+    trustProxy: envFlagEnabled(env.OPEN_MCP_TRUST_PROXY),
+    adminLoginMaxFailures: positiveEnv(env.OPEN_MCP_ADMIN_LOGIN_MAX_FAILURES, 10),
+    adminLoginGlobalMaxFailures: positiveEnv(env.OPEN_MCP_ADMIN_LOGIN_GLOBAL_MAX_FAILURES, 30),
+    adminLoginWindowMs: positiveEnv(env.OPEN_MCP_ADMIN_LOGIN_WINDOW_MS, 60_000),
     defaultProject: env.DEFAULT_PROJECT?.trim() || "Inbox",
     allowQueryToken: env.ALLOW_QUERY_TOKEN === "true",
     allowLanHttp: envFlagEnabled(env.OPEN_MCP_ALLOW_LAN_HTTP),

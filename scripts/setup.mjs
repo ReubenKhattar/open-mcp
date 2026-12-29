@@ -365,6 +365,7 @@ async function main() {
       console.log(`MCP endpoint    : ${mcpUrl}`);
       console.log("Bind default    : HOST=127.0.0.1 (set HOST=0.0.0.0 for LAN/Docker; ADMIN_PASSWORD is always required for the UI)");
       console.log("Admin UI        : sign in with ADMIN_PASSWORD from the env file. Agents use the omcp_ API key on /mcp.");
+      console.log("Trust proxy     : leave OPEN_MCP_TRUST_PROXY off unless a trusted reverse proxy sets X-Forwarded-For. Tailscale Serve and most local proxies connect from loopback.");
       console.log(`API key label   : ${key.label}`);
       console.log(`API key (once)  : ${token}`);
       console.log("\nCopy-paste MCP client config:");

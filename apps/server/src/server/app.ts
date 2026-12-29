@@ -24,6 +24,7 @@ import {
   NOTES_MIGRATIONS,
   NotesStore,
 } from "@open-mcp/tools-notes";
+import { AdminAuthLimiter, adminClientIp } from "./admin-rate-limit.js";
 import { loadConfig, type ServerConfig } from "./config.js";
 import { ChangeBus } from "./events.js";
 
@@ -109,7 +110,26 @@ export async function createOpenMcpApp(
   const insecureOpenAdmin = Boolean(config.insecureOpenAdmin) && !adminSecret;
   const adminLocked = !adminSecret && !insecureOpenAdmin;
   const sessionToken = adminSecret ? sha256Hex(`open-mcp-session:${adminSecret}`) : "";
-  const loginLimiter = new AuthRateLimiter({ maxAttempts: 10, windowMs: 60_000 });
+  const loginLimiter = new AdminAuthLimiter({
+    perIpMaxFailures: config.adminLoginMaxFailures ?? 10,
+    globalMaxFailures: config.adminLoginGlobalMaxFailures ?? 30,
+    windowMs: config.adminLoginWindowMs ?? 60_000,
+  });
+
+  function rateLimited(c: Parameters<Parameters<Hono["use"]>[1]>[0]) {
+    return c.json(
+      { error: "Too many login attempts. Try again later." },
+      429,
+      { "Retry-After": String(loginLimiter.retryAfterSec()) },
+    );
+  }
+
+  function presentedAdminCredential(c: Parameters<Parameters<Hono["use"]>[1]>[0]): boolean {
+    const header = c.req.header("authorization") ?? "";
+    const bearer = /^Bearer\s+(\S+)$/i.exec(header)?.[1] ?? "";
+    const xAdmin = c.req.header("x-admin-token") ?? "";
+    return Boolean(bearer || xAdmin);
+  }
 
   if (insecureOpenAdmin) {
     console.warn(
@@ -253,8 +273,15 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       return c.text("Admin is locked. Set ADMIN_PASSWORD or ADMIN_TOKEN, then restart.", 403);
     }
     if (adminSecret) {
+      const ip = adminClientIp(c, Boolean(config.trustProxy));
+      if (loginLimiter.isLimited(ip)) {
+        return c.text("Too many login attempts. Try again later.", 429, {
+          "Retry-After": String(loginLimiter.retryAfterSec()),
+        });
+      }
       const pass = body.password ?? "";
       if (!pass || !secretsMatch(pass, adminSecret)) {
+        loginLimiter.recordFailure(ip);
         return c.text("Unauthorized", 401);
       }
     }
@@ -346,16 +373,13 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       }, 403);
     }
     if (!adminSecret) return c.json({ ok: true });
-    const ip = c.req.header("x-forwarded-for")?.split(",")[0]?.trim() || c.req.header("x-real-ip") || "unknown";
-    if (loginLimiter.isLimited(ip)) {
-      return c.json({ error: "Too many login attempts. Try again later." }, 429);
-    }
+    const ip = adminClientIp(c, Boolean(config.trustProxy));
+    if (loginLimiter.isLimited(ip)) return rateLimited(c);
     const body = (await c.req.json().catch(() => ({}))) as { password?: string };
     if (!body.password || !secretsMatch(body.password, adminSecret)) {
       loginLimiter.recordFailure(ip);
       return c.json({ error: "Invalid credentials" }, 401);
     }
-    loginLimiter.clear(ip);
     setCookie(c, "omcp_admin", sessionToken, {
       httpOnly: true,
       sameSite: "Lax",
@@ -379,7 +403,14 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       await next();
       return;
     }
-    if (!isAdminAuthorized(c)) return adminDenied(c);
+    if (!isAdminAuthorized(c)) {
+      if (!adminLocked && presentedAdminCredential(c)) {
+        const ip = adminClientIp(c, Boolean(config.trustProxy));
+        if (loginLimiter.isLimited(ip)) return rateLimited(c);
+        loginLimiter.recordFailure(ip);
+      }
+      return adminDenied(c);
+    }
     await next();
   });
 

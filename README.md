@@ -118,6 +118,10 @@ Keep the new module's public name distinct from `open-mcp` and from Board.
 | `OPEN_MCP_REVOKE_GRANDFATHERED_LAN_HTTP` | `false` | Stop delivering to already-stored LAN HTTP targets after LAN HTTP is turned off. Default keeps those grandfathered targets working. |
 | `ADMIN_PASSWORD` / `ADMIN_TOKEN` | *(unset)* | Web UI and admin API protection. Required. If both are unset, admin routes stay locked. Setup generates `ADMIN_PASSWORD` when it is missing. |
 | `OPEN_MCP_INSECURE_OPEN_ADMIN` | *(unset)* | Dangerous last resort. Set to `1` to reopen the admin UI and API with no password. Loopback is not a safe exception. |
+| `OPEN_MCP_TRUST_PROXY` | *(unset)* | Set to `1` only behind a trusted reverse proxy. Admin rate limits then use the rightmost `X-Forwarded-For` hop. Leave off for Tailscale Serve and most local proxies, which connect from loopback. |
+| `OPEN_MCP_ADMIN_LOGIN_MAX_FAILURES` | `10` | Failed admin password/token attempts allowed per client IP in the window |
+| `OPEN_MCP_ADMIN_LOGIN_GLOBAL_MAX_FAILURES` | `30` | Failed admin password/token attempts allowed across all IPs in the window. Then login, OAuth authorize, and presented admin credentials return 429 with `Retry-After`. |
+| `OPEN_MCP_ADMIN_LOGIN_WINDOW_MS` | `60000` | Window for the per-IP and global admin failure caps |
 | `DEFAULT_PROJECT` | `Inbox` | Default project name when omitted |
 | `ALLOW_QUERY_TOKEN` | `false` | Set to `true` to allow `?token=` auth on `/mcp` |
 
