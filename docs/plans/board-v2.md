@@ -361,7 +361,7 @@ Confirm dialog text:
 
 > Remove alfred? This deletes the member, its webhook URL, Bearer secret, HMAC secret, and label subscriptions. 2 bound API keys will be revoked. 1 pending delivery will be marked dead. 4 records will be unassigned. Caller history stays and shows "(deleted member)". The member leaves 1 group. This cannot be undone.
 
-Checkbox, default on: Revoke bound keys. Off means unbind, and the key actor falls back to the key label.
+Checkbox, default on: Revoke bound keys. Off means unbind, and the key actor falls back to the key label. Revoking those keys uses the same denylist routine as any other revocation. If the denylist write fails, the removal aborts and the member stays.
 
 If the Acting as member is the one being removed, the dialog adds: "You are acting as this member. Removing it does not sign you out."
 
@@ -427,7 +427,7 @@ Where a route or tool does not exist on `dev` today, the table says **new**.
 | --- | --- | --- | --- | --- |
 | Create | Members → Add member | `POST /api/directory` | `create_directory_member` | Seeds webhook fields if provided |
 | Edit identity and webhook | Member page | `PATCH /api/directory/:id` | `update_directory_member` | Secret fields write-only. Empty means leave unchanged. A separate Clear control removes a secret |
-| Remove | Member page → Remove | `GET /api/directory/:id/delete-preview`, `DELETE /api/directory/:id?revoke_keys=` | `preview_delete_directory_member`, `delete_directory_member` | Section 2.8. Unassign by member id or handle. Display name only when that name is unique |
+| Remove | Member page → Remove | `GET /api/directory/:id/delete-preview`, `DELETE /api/directory/:id?revoke_keys=` | `preview_delete_directory_member`, `delete_directory_member` | Section 2.8. Unassign by member id or handle. Display name only when that name is unique. When bound keys are revoked, each key id and token hash is written through the denylist routine before the member row is deleted. A failed denylist write aborts the removal. |
 
 Remove confirm: section 2.8.
 
@@ -500,9 +500,9 @@ Bulk archive confirm: "Archive 5 records? They move to Archived. You can restore
 | --- | --- | --- | --- | --- |
 | Create | Connect | `POST /api/keys` | `create_api_key` **new** | Secret returned once |
 | Relabel, note, rebind | Connect key row | `PATCH /api/keys/:id` (label edit is **new**) | `update_api_key` **new** | Binding changes the actor for later calls |
-| Revoke | Connect | `POST /api/keys/:id/revoke` | `revoke_api_key` **new** | Immediate auth failure for that secret. The key id and token hash are appended to the revoked-key denylist |
+| Revoke | Connect | `POST /api/keys/:id/revoke` | `revoke_api_key` **new** | Immediate auth failure for that secret. The denylist routine writes the key id and token hash durably before the key row is marked revoked. If that write fails, the key stays active. |
 | Delete revoked | Connect | `DELETE /api/keys/:id` **new** | `delete_api_key` **new** | Row removed. Audit keeps label and prefix. The key id and token hash stay on the revoked-key denylist, so a later restore cannot revive the key |
-| Rotate | Connect | `POST /api/keys/:id/rotate` **new** | `rotate_api_key` **new** | Creates the replacement. Does not revoke the old key |
+| Rotate | Connect | `POST /api/keys/:id/rotate` **new** | `rotate_api_key` **new** | Creates the replacement. Does not revoke the old key. The later revoke of the old key uses the denylist routine. |
 
 List responses never include the secret or the hash. They include `tokenPrefix`, and v2 adds `fingerprint`: the first 8 hex characters of SHA-256 of the stored hash, labeled as a fingerprint so it is not mistaken for the secret.
 
@@ -555,11 +555,11 @@ Spaces are managed in Settings. The UI may show only the default Space until the
 | --- | --- | --- | --- | --- |
 | Create | Settings → Spaces | `POST /api/spaces` **new** | `create_space` **new**, admin token only | Creates the Space and an Inbox project inside it. Does not copy members or keys |
 | Rename | Settings → Spaces | `PATCH /api/spaces/:id` **new** | `update_space` **new**, admin token only | Name and slug change. Ids of records and members stay |
-| Delete | Settings → Spaces | `GET /api/spaces/:id/delete-preview` **new**, `DELETE /api/spaces/:id` **new** | `preview_delete_space`, `delete_space` **new**, both admin token only and described as destructive | Writes an encrypted Space backup first. If that backup fails, the delete aborts and nothing is removed. Then cancels in-flight deliveries, appends that Space's key ids and token hashes to the revoked-key denylist, and deletes that Space's records, members, groups, projects, labels, hooks, keys, deliveries, change log, key-call log, OAuth tokens, and Space audit rows. A Board-level audit row remains. The default Space cannot be deleted. |
+| Delete | Settings → Spaces | `GET /api/spaces/:id/delete-preview` **new**, `DELETE /api/spaces/:id` **new** | `preview_delete_space`, `delete_space` **new**, both admin token only and described as destructive | Writes an encrypted Space backup first. If that backup fails, the delete aborts and nothing is removed. Then cancels in-flight deliveries, and writes only keys that are already revoked to the denylist. Active keys are not denylisted, so restoring that Space backup can recover them. Then deletes that Space's records, members, groups, projects, labels, hooks, keys, deliveries, change log, key-call log, OAuth tokens, and Space audit rows. A Board-level audit row remains. The default Space cannot be deleted. |
 
 Create and rename require a unique slug. Handles, project slugs, group slugs, and label names are unique inside one Space and may repeat in another Space.
 
-Delete confirm, typed with the Space name: "Delete Space Work? Type Work to confirm. Board saves an encrypted backup of this Space first, then deletes its records, members, groups, projects, labels, hooks, and API keys. Other Spaces stay. A Board audit entry remains. This cannot be undone except by restoring that backup."
+Delete confirm, typed with the Space name: "Delete Space Work? Type Work to confirm. Board saves an encrypted backup of this Space first, then deletes its records, members, groups, projects, labels, hooks, and API keys. Keys that were already revoked stay revoked. Active keys can be recovered by restoring that backup. Other Spaces stay. A Board audit entry remains."
 
 Default-Space error: "The default Space cannot be deleted."
 
@@ -703,22 +703,24 @@ Import, `POST /api/board/import` extended, MCP `import_board`:
 - Scope: a Space import writes only into the Space named in the request. Ids that already exist in another Space are rejected. A Board import may create missing Spaces.
 - Import and restore suppress per-record webhooks. They emit one `import.completed` or `restore.completed` event for that Space after commit.
 - On the phone, export and backup download use `fetch` with `X-Open-MCP-Space`, then save the response blob. A plain link cannot send that header. This works on iOS. Import uses a file picker. Restore on a fresh install uses the admin upload route in section 5.12, then the preview. The phone shows the dry-run preview before the confirm.
-- A replace restore applies the revoked-key denylist after the snapshot is written. Any restored key whose id or token hash is on the denylist stays revoked, even if the backup has it active. The preview lists those keys as "stays revoked".
+- Before restore, Board merges four sources into one denylist: the current `revoked-keys.json`, the encrypted mirror copy, revocations recorded in the backup, and keys that are revoked in the current database. A missing or unreadable source is not treated as an empty list.
+- The merged denylist is applied inside the restore transaction, before commit. Any restored key whose id or token hash is on the merged list stays revoked. The preview lists those keys as "stays revoked".
+- If the denylist is missing or unreadable, or the restore is onto a fresh install with no trusted list, every restored key stays inactive. The admin must choose one option. Default confirm: "Keep restored keys inactive? They stay revoked until you create new keys." The other option requires typing `REVOKE ALL`: "Restore every key from this backup as revoked? Type REVOKE ALL to confirm. No restored key will work until you create a replacement." There is no option that reactivates restored keys when the list is untrusted.
 - Every undelivered delivery inside a backup, including `pending` and `retrying`, is restored as `held`. Delivered and dead rows keep their status. Held rows are not sent until an admin replays them.
 
 Reset accepts `scope=space` or `scope=board`.
 
 1. Confirm by typing `RESET` for the whole Board, or the Space name for a Space reset.
 2. Board writes an encrypted backup into the backup list. If that backup fails, the reset aborts and no data is deleted. A Space reset backs up that Space. A Board reset backs up the whole Board.
-3. Space reset, in one transaction: cancel in-flight deliveries, append that Space's key ids and token hashes to the revoked-key denylist, then delete that Space's records, activity, links, deliveries, change log, key-call log, members, groups, projects, labels, hooks, keys, OAuth tokens, and Space audit rows. Reseed that Space's Inbox project. Other Spaces stay. The default Space keeps the owner member after reseed. A Board-level audit row records the reset.
-4. Board reset, in one transaction: append every key id and token hash to the revoked-key denylist, then the same deletion across every Space, plus OAuth clients, first-run state, and extra Spaces. Reseed the default Space, the owner member, and Inbox. Board-level audit rows from before the reset stay. The reset itself is audited.
+3. Space reset: write only already-revoked keys in that Space to the denylist first. If that write fails, the reset aborts. Then, in one transaction, cancel in-flight deliveries and delete that Space's records, activity, links, deliveries, change log, key-call log, members, groups, projects, labels, hooks, keys, OAuth tokens, and Space audit rows. Active keys are not denylisted and can be recovered from the automatic backup. Reseed that Space's Inbox project. Other Spaces stay. The default Space keeps the owner member after reseed. A Board-level audit row records the reset.
+4. Board reset: write only already-revoked keys to the denylist first. If that write fails, the reset aborts. Active keys stay recoverable from the automatic backup. Then, in one transaction, the same deletion across every Space, plus OAuth clients, first-run state, and extra Spaces. Reseed the default Space, the owner member, and Inbox. Board-level audit rows from before the reset stay. The reset itself is audited.
 5. Survives either reset: environment variables, the UI password hash, `ADMIN_PASSWORD`, `ADMIN_TOKEN`, `MCP_TOKEN`, `OPEN_MCP_HOOK_KEY`, database files, backup files, sessions, Public URL, timezone, and the revoked-key denylist file. A Space reset does not clear Board-wide settings. A Board reset keeps the password hash so the operator is not dropped back to open admin. The denylist is not stored in the database, so reset cannot erase it.
 6. Does not survive a Board reset: keys, webhooks, records, extra Spaces, first-run progress. Space audit rows are removed with their Space. Board-level audit rows stay. The encrypted backup is the recovery path.
 7. After a Board reset, the next load starts first run. After a Space reset, the operator stays in that Space and sees its empty Work view.
 
-Board reset confirm: "Reset Board? Type RESET to confirm. Board saves an encrypted backup first, then deletes every Space's records, members, groups, projects, labels, hooks, and API keys. The admin password, sessions, and environment settings stay. This cannot be undone except by restoring the backup."
+Board reset confirm: "Reset Board? Type RESET to confirm. Board saves an encrypted backup first, then deletes every Space's records, members, groups, projects, labels, hooks, and API keys. Keys that were already revoked stay revoked. Active keys can be recovered by restoring that backup. The admin password, sessions, and environment settings stay."
 
-Space reset confirm: "Reset Space Work? Type Work to confirm. Board saves an encrypted backup of this Space first, then deletes its records, members, groups, projects, labels, hooks, and API keys. Other Spaces stay. A Board audit entry remains."
+Space reset confirm: "Reset Space Work? Type Work to confirm. Board saves an encrypted backup of this Space first, then deletes its records, members, groups, projects, labels, hooks, and API keys. Keys that were already revoked stay revoked. Active keys can be recovered by restoring that backup. Other Spaces stay. A Board audit entry remains."
 
 ### 5.6 LAN HTTP, rate limits, service worker
 
@@ -755,7 +757,8 @@ Each migration is idempotent and runs inside one transaction. Before the first p
 - Key columns `access`, `project_ids`, `label_names`, `restriction_mode`. Existing keys become `write`, empty project list, empty label list, `restriction_mode=open`, default Space
 - `admin_audit_log`, with Board-wide rows using scope `board`
 - `admin_sessions`, `admin_password` hash row, optional `admin_passkeys`
-- Revoked-key denylist file `revoked-keys.json` beside the data directory, not inside the database. Each entry is a key id and token hash. Reset, Space delete, and key delete do not remove entries.
+- Revoked-key denylist path: a local PGlite install uses `<PGLITE_DATA_DIR>/revoked-keys.json`, default `.open-mcp-data/revoked-keys.json`. Postgres uses `<OPEN_MCP_STATE_DIR>/revoked-keys.json`. Docker, for either database, uses the mounted volume path `<OPEN_MCP_STATE_DIR>/revoked-keys.json`, default `/data/open-mcp/revoked-keys.json` when `OPEN_MCP_STATE_DIR` is unset. The implementation adds `revoked-keys.json` and `revoked-keys.json.enc` to `.gitignore`. Each entry is a key id and token hash. Reset, Space delete, and key delete do not remove entries.
+- One denylist routine handles every revocation: key revoke, member removal that revokes bound keys, the revoke that follows rotation, Space reset, Space delete, and Board reset. It writes a temp file, fsyncs it, renames it onto `revoked-keys.json`, and fsyncs the directory. If that write fails, the operation aborts and the database is unchanged. When `OPEN_MCP_BACKUP_MIRROR_DIR` is set, the routine also writes an encrypted `revoked-keys.json.enc` there. A mirror failure aborts the revocation.
 - `labels` registry, backfilled per Space from distinct record tags and subscription labels
 - `board_settings` keys: `public_url`, `timezone`, `first_run`, `install_kind`, `open_admin_disabled`, `hook_key_saved`, `audit_retention_days`, `delivery_retention_days`, `backup_interval`, `backup_retention`, `backup_mirror_dir`
 - The first v2 migration writes `install_kind` when it is missing: `fresh` if the database had no Board rows before that migration, otherwise `upgrade`
@@ -868,12 +871,13 @@ Settings → Backups:
 - Full backups are refused while the built-in development fallback key `open-mcp-local-dev-hook-encryption-key` is in use. Settings shows "Set OPEN_MCP_HOOK_KEY before backing up."
 - Every backup is taken from one consistent snapshot: a single database transaction at repeatable-read, or the PGlite equivalent, so a backup never mixes rows from before and after a concurrent write.
 - The list shows time, scope, reason (`scheduled`, `manual`, `pre_reset`, `pre_delete`, `pre_migration`, `pre_restore`), size, and protected or not.
-- Actions: Download, Restore, Delete. Download uses `fetch` and saves the blob, so the Space header is sent. Restore runs a dry-run preview first. If the preview's following `pre_restore` backup fails, restore aborts. Restore replaces the target scope. It does not merge. A Space restore replaces that Space. A Board restore replaces every Space. The revoked-key denylist is applied after restore. Every `pending` or `retrying` delivery is stored as `held`.
+- Actions: Download, Restore, Delete. Download uses `fetch` and saves the blob, so the Space header is sent. Restore runs a dry-run preview first. If the preview's following `pre_restore` backup fails, restore aborts. Restore replaces the target scope. It does not merge. A Space restore replaces that Space. A Board restore replaces every Space. The merged denylist is applied inside the restore transaction before commit. Every `pending` or `retrying` delivery is stored as `held`.
+- Restore merge and the untrusted-list choice are section 5.5. A missing denylist never means "no keys were revoked."
 - Phone restore on a fresh install: `POST /api/backups/upload` accepts the file from the picker, stores it in the backup list, and returns a preview id. Nothing is applied until the admin confirms the preview.
 - If a deleted Space's slug was reused, Space restore stops until the operator renames the Space that now holds the slug.
 - Reset, Space delete, and restore abort when their pre-backup fails.
 - Failure: the backup row is marked failed, Settings shows "Backup failed" with the time and a short error, and the audit log records `backup_failed`. The Board keeps serving. The next interval tries again.
-- CLI restore, for when the server will not start: `pnpm run restore -- --file <backup>`. It requires `OPEN_MCP_HOOK_KEY`, refuses to run while the server holds the data directory, decrypts, shows the preview counts, applies the revoked-key denylist, holds every `pending` or `retrying` delivery, and restores only with `--yes`. This path is tested in CI with the server stopped.
+- CLI restore, for when the server will not start: `pnpm run restore -- --file <backup>`. It requires `OPEN_MCP_HOOK_KEY`, refuses to run while the server holds the data directory, decrypts, shows the preview counts, merges the four denylist sources, applies that list inside the restore transaction, holds every `pending` or `retrying` delivery, and restores only with `--yes`. If the list is untrusted, the CLI refuses unless `--keep-keys-inactive` or `--revoke-all-restored-keys` is passed. It never treats a missing file as an empty list. This path is tested in CI with the server stopped.
 - Rollback to a pre-v2 version has no `held` status and does not read the denylist file. The rollback command marks every undelivered delivery `dead` with reason `held_for_replay`, and marks every denylisted key revoked in the restored database, before the old version starts. The old worker does not send those deliveries, and the old auth check rejects those keys. After a later upgrade, an admin can replay the held deliveries. Denylisted keys stay revoked.
 
 Routes, all admin and **new**: `GET /api/backups`, `POST /api/backups`, `POST /api/backups/upload`, `GET /api/backups/:id/download`, `POST /api/backups/:id/restore?dry_run=1`, `DELETE /api/backups/:id`. MCP: `list_backups`, `create_backup`, `restore_backup`, `delete_backup`, admin token only. `restore_backup` is described as destructive.
@@ -987,7 +991,16 @@ PRs land on `dev` in this order. Each PR leaves `dev` deployable. A second Space
 8. v2 screens, first run, pagination, mobile standards, and PWA cleanup. Add Space turns on. The default-Space adapter is removed.
 9. Documentation pass if any earlier PR left a doc gap. Each earlier PR still updates the docs it changes.
 
-Rollback after a successful upgrade: export or back up with the new version first if those writes must be kept. Stop the server. Run `pnpm run restore -- --file <pre-migration backup> --yes --rollback-pre-v2`. Restore replaces the database with the snapshot, including the `schema_migrations` rows that were current when the backup was taken, marks denylisted keys revoked in that database, and marks undelivered deliveries `dead` with reason `held_for_replay`. Before the old version may start, the command removes `OPEN_MCP_INSECURE_OPEN_ADMIN` from the environment file and refuses to continue unless `ADMIN_PASSWORD` or `ADMIN_TOKEN` is set. Pre-v2 does not know the v2 UI password or `open_admin_disabled`, so leaving the insecure flag set would reopen admin. Start the previous Board version only after that check passes. That version sees its original migration history and does not re-run migrations it already applied. Writes made after migration are not in the pre-migration backup. CI tests this full rollback: migrate, write a row, restore the pre-migration backup, confirm the insecure flag is gone and a password or token is required, start the previous version, and assert the new row is gone and the old version serves the restored data. If the new version still starts, prefer a forward fix.
+Rollback after a successful upgrade: export or back up with the new version first if those writes must be kept. Stop the server. Before the database is touched, `pnpm run restore -- --file <pre-migration backup> --yes --rollback-pre-v2` checks that `ADMIN_PASSWORD` or `ADMIN_TOKEN` is set. If neither is set, it aborts and prints: "Set ADMIN_PASSWORD or ADMIN_TOKEN before rollback. The previous version cannot use the v2 UI password." It then looks for `OPEN_MCP_INSECURE_OPEN_ADMIN` in the current process environment, `.env`, Windows user environment variables, Windows system environment variables, the scheduled task or service environment, and Docker Compose including `env_file`. If the flag is set in a place the command cannot clear, it aborts and prints the matching instruction:
+
+- Process environment: "Unset OPEN_MCP_INSECURE_OPEN_ADMIN in this shell, then rerun rollback."
+- `.env`: "Remove OPEN_MCP_INSECURE_OPEN_ADMIN from .env, then rerun rollback."
+- Windows user environment: "Remove OPEN_MCP_INSECURE_OPEN_ADMIN from the user environment variables, then rerun rollback."
+- Windows system environment: "Remove OPEN_MCP_INSECURE_OPEN_ADMIN from the system environment variables, then rerun rollback."
+- Scheduled task or service: "Remove OPEN_MCP_INSECURE_OPEN_ADMIN from the task or service environment, then rerun rollback."
+- Docker Compose or `env_file`: "Remove OPEN_MCP_INSECURE_OPEN_ADMIN from the Compose file or its env_file, then rerun rollback."
+
+Only after those checks pass does restore replace the database with the snapshot, including the `schema_migrations` rows that were current when the backup was taken, mark denylisted keys revoked in that database, and mark undelivered deliveries `dead` with reason `held_for_replay`. Pre-v2 does not know the v2 UI password or `open_admin_disabled`, so leaving the insecure flag set would reopen admin. Start the previous Board version only after the preflight passes. That version sees its original migration history and does not re-run migrations it already applied. Writes made after migration are not in the pre-migration backup. CI tests this full rollback: migrate, write a row, restore the pre-migration backup, confirm the insecure flag is gone from every checked location and a password or token is required, start the previous version, and assert the new row is gone and the old version serves the restored data. If the new version still starts, prefer a forward fix.
 
 Docs updated by the PRs that change the behavior: `README.md`, `AGENTS.md`, `docs/SKILL.md`, `scripts/setup.mjs`, `.env.example`, and MCP tool descriptions. They cover Spaces, key scopes, `expected_version`, admin password, setup code, and recovery, `MCP_TOKEN` Space binding, encrypted backups, hook-key storage, and CLI restore. Setup writes `install_kind=fresh` only for an empty database.
 
@@ -1104,7 +1117,7 @@ At iPhone SE and iPhone 15 Pro Max, and a desktop viewport for the unchanged des
 - XSS: the payload corpus in section 5.15 is stored, rendered, exported, and placed in a webhook body. Rendered HTML matches the allowlist. Export and webhook bodies contain the raw source and no script execution path on the Board origin.
 - Concurrency: stale `If-Match` returns 409 with the current record. MCP stale `expected_version` returns `-32009`. Two claims on one open record: one succeeds, the other receives the claim conflict. Bulk update reports per-id conflicts and does not apply the conflicting ids.
 - Time: date-only due dates, DST gap and overlap, and overdue agreement between the API, the Overdue chip, and a webhook payload.
-- Backups: scheduled backup appears in the list. The encrypted file exposes no key hash, webhook secret, or record body. A decrypted restore brings back key hashes and hook secrets. Restore preview writes nothing. Restore writes a backup first. A key on the revoked-key denylist stays revoked after restore, including after reset, Space delete, key delete, and CLI restore. Restored `pending` and `retrying` deliveries are `held`. A pre-v2 rollback marks those rows `dead` with reason `held_for_replay`. A failed backup writes Settings state and an audit row. Pre-migration and pre-reset backups appear in the same list. Full backup is refused while the development fallback hook key is in use.
+- Backups: scheduled backup appears in the list. The encrypted file exposes no key hash, webhook secret, or record body. A decrypted restore brings back key hashes and hook secrets. Restore preview writes nothing. Restore writes a backup first. A key on the merged revoked-key denylist stays revoked after restore, including after reset, Space delete, key delete, and CLI restore. A missing denylist leaves restored keys inactive. Space reset and Space delete denylist only keys that were already revoked. Restored `pending` and `retrying` deliveries are `held`. A pre-v2 rollback marks those rows `dead` with reason `held_for_replay`. A failed backup writes Settings state and an audit row. Pre-migration and pre-reset backups appear in the same list. Full backup is refused while the development fallback hook key is in use.
 - Signatures: a current receiver that checks `X-Open-MCP-Signature: sha256=<hex>` still verifies during and after rotation. During overlap, `X-Open-MCP-Signature-Previous` uses the same `sha256=` format.
 - Local detection: a loopback Host with a non-loopback socket address is not local. Setup-code attempts are rate-limited. Saving the password consumes the grant once.
 - Migration failure: a forced failing migration rolls back, the process exits non-zero, and the schema version stays at the previous migration.
@@ -1413,3 +1426,34 @@ Found:
 - Rollback had to refuse to start the old version when neither `ADMIN_PASSWORD` nor `ADMIN_TOKEN` is set.
 
 Resolved: rotate confirm, phone download, CLI restore, backup tests, and the rollback refusal all match those rules. No open question remained that the plan could decide.
+
+### Pass 18 — denylist recovery, durable writes, Space reset, and rollback preflight
+
+Found:
+
+- The denylist had no exact path, mirror, or merge rule, and a missing file could be read as empty.
+- Revocation was not one durable routine, and restore applied the list after the snapshot write.
+- Space reset and delete denylisted active keys, so a Space backup could not recover them.
+- Rollback checked the insecure flag only in `.env`, and only after restore had started.
+
+Resolved: sections 2.8, 3.1, 3.6, 3.10, 5.5, 5.8, 5.12, and 5.17.
+
+### Pass 19 — path and reset consistency
+
+Found:
+
+- Docker PGlite would have used a different denylist path from other Docker installs.
+- Board reset still needed the same rule as Space reset: denylist only keys that were already revoked, and say so in the confirm text.
+- CLI restore needed explicit flags for an untrusted list, and a missing file still had to be refused.
+
+Resolved: Docker always uses the state volume. Board reset matches Space reset. CLI restore requires `--keep-keys-inactive` or `--revoke-all-restored-keys` when the list is untrusted.
+
+### Pass 20 — untrusted restore options and preflight order
+
+Found:
+
+- The untrusted-list confirms had to be exact, and neither option may reactivate a restored key.
+- Rollback preflight had to finish before any database write, with one instruction per location where the insecure flag can hide.
+- Member removal had to abort when the denylist write fails.
+
+Resolved: section 5.5 states both confirms. Section 5.17 checks credentials and every insecure-flag location before touching the database. Member removal aborts if the denylist write fails. No open question remained that the plan could decide.
