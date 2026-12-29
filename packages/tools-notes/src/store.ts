@@ -5,6 +5,7 @@ import {
   memberMatchesQuery,
   normalizeHandle,
   parseMemberKind,
+  deletedMemberSummary,
   parseWatchList,
   parseWebhookEvents,
   serializeWatchList,
@@ -37,6 +38,8 @@ import type {
   DirectoryMember,
   ExportedBoardNote,
   LinkedRecordRef,
+  MemberDeletePreview,
+  MemberDeleteResult,
   MemberKind,
   MemberSummary,
   MutationActorInput,
@@ -89,6 +92,9 @@ type NoteRow = {
   priority: string;
   claimed_by: string;
   caller_id?: string | null;
+  caller_name?: string | null;
+  caller_handle?: string | null;
+  caller_kind?: string | null;
   assigned_to_id?: string | null;
   watch_list?: string | null;
   group_id?: string | null;
@@ -273,7 +279,17 @@ function toNote(row: NoteRow, members: Map<string, DirectoryMember> = new Map())
   const callerId = row.caller_id ?? "";
   const assignedToId = row.assigned_to_id ?? "";
   const watchList = parseWatchList(row.watch_list ?? "[]");
-  const caller = toMemberSummary(members.get(callerId) ?? null);
+  const liveCaller = members.get(callerId) ?? null;
+  const caller = liveCaller
+    ? toMemberSummary(liveCaller)
+    : callerId
+      ? deletedMemberSummary({
+          id: callerId,
+          name: row.caller_name,
+          handle: row.caller_handle,
+          kind: row.caller_kind,
+        })
+      : null;
   const assignedTo = toMemberSummary(members.get(assignedToId) ?? null);
   const watchers = watchList
     .map((id) => toMemberSummary(members.get(id) ?? null))
@@ -640,9 +656,22 @@ export class NotesStore {
     return { ...hook, lanHttpGrandfathered: isGrandfatheredLanHttpUrl(hook.url, policy) };
   }
 
-  private async flagDelivery(delivery: WebhookDelivery): Promise<WebhookDelivery> {
+  private async flagDelivery(delivery: WebhookDelivery, liveMemberIds?: Set<string>): Promise<WebhookDelivery> {
     const policy = await this.grandfatherPolicy();
-    return { ...delivery, lanHttpGrandfathered: isGrandfatheredLanHttpUrl(delivery.targetUrl, policy) };
+    let targetName = delivery.targetName;
+    if (delivery.targetType === "member" && delivery.targetId) {
+      const live = liveMemberIds
+        ? liveMemberIds.has(delivery.targetId)
+        : Boolean(await this.getMemberById(delivery.targetId));
+      if (!live && !targetName.includes("(deleted member)")) {
+        targetName = `${targetName || "Member"} (deleted member)`;
+      }
+    }
+    return {
+      ...delivery,
+      targetName,
+      lanHttpGrandfathered: isGrandfatheredLanHttpUrl(delivery.targetUrl, policy),
+    };
   }
 
   private async normalizeTargetUrl(raw: string): Promise<string> {
@@ -926,28 +955,216 @@ export class NotesStore {
     return member;
   }
 
-  async deleteMember(idOrHandle: string): Promise<DirectoryMember | null> {
+  async previewDeleteMember(idOrHandle: string): Promise<MemberDeletePreview | null> {
     const existing = await this.findMember(idOrHandle);
     if (!existing) return null;
-    await this.db.query("delete from directory_members where id = $1", [existing.id]);
-    await this.db.query("delete from group_members where member_id = $1", [existing.id]);
-    await this.db.query("update mcp_keys set member_id = null where member_id = $1", [existing.id]).catch(() => undefined);
-    await this.db.query("update board_notes set caller_id = '' where caller_id = $1", [existing.id]);
-    await this.db.query("update board_notes set assigned_to_id = '' where assigned_to_id = $1", [existing.id]);
-    const notes = await this.db.query<{ id: string; watch_list: string }>(
+    return this.collectDeletePreview(existing);
+  }
+
+  async deleteMember(
+    idOrHandle: string,
+    options: { revokeKeys?: boolean; actor?: MutationActorInput } = {},
+  ): Promise<MemberDeleteResult | null> {
+    const existing = await this.findMember(idOrHandle);
+    if (!existing) return null;
+    const revokeKeys = options.revokeKeys !== false;
+    const actor = await this.resolveActor(options.actor ?? {});
+    const preview = await this.collectDeletePreview(existing);
+
+    const assigned = await this.db.query<{ id: string }>(
+      `select id from board_notes
+        where assigned_to_id = $1
+           or (coalesce(assigned_to_id, '') = '' and (claimed_by = $2 or claimed_by = $3))`,
+      [existing.id, existing.name, existing.handle],
+    );
+    const watched = await this.db.query<{ id: string; watch_list: string }>(
       "select id, watch_list from board_notes where watch_list like $1",
       [`%${existing.id}%`],
     );
-    for (const note of notes.rows) {
-      const next = parseWatchList(note.watch_list).filter((id) => id !== existing.id);
-      await this.db.query("update board_notes set watch_list = $2 where id = $1", [
-        note.id,
-        serializeWatchList(next),
-      ]);
+
+    await this.db.withTransaction(async (tx) => {
+      await tx.query(
+        `update board_notes
+            set caller_name = $2, caller_handle = $3, caller_kind = $4
+          where caller_id = $1`,
+        [existing.id, existing.name, existing.handle, existing.kind],
+      );
+      await tx.query(
+        `update board_notes
+            set assigned_to_id = '',
+                claimed_by = '',
+                updated_at = now()
+          where assigned_to_id = $1
+             or (coalesce(assigned_to_id, '') = '' and (claimed_by = $2 or claimed_by = $3))`,
+        [existing.id, existing.name, existing.handle],
+      );
+      for (const note of watched.rows) {
+        const next = parseWatchList(note.watch_list).filter((id) => id !== existing.id);
+        await tx.query("update board_notes set watch_list = $2, updated_at = now() where id = $1", [
+          note.id,
+          serializeWatchList(next),
+        ]);
+      }
+      await tx.query("delete from group_members where member_id = $1", [existing.id]);
+      if (revokeKeys) {
+        await tx.query(
+          `update mcp_keys
+              set status = 'revoked', revoked_at = now(), member_id = null
+            where member_id = $1 and status = 'active'`,
+          [existing.id],
+        );
+        await tx.query("update mcp_keys set member_id = null where member_id = $1", [existing.id]);
+      } else {
+        await tx.query("update mcp_keys set member_id = null where member_id = $1", [existing.id]);
+      }
+      await tx.query(
+        `update webhook_deliveries
+            set status = 'dead',
+                dead_reason = 'member_deleted',
+                next_attempt_at = null,
+                ok = false,
+                error_message = case when coalesce(error_message, '') = '' then 'member_deleted' else error_message end
+          where target_type = 'member'
+            and target_id = $1
+            and status in ('pending', 'retrying')`,
+        [existing.id],
+      );
+      await tx.query("delete from directory_members where id = $1", [existing.id]);
+    });
+
+    for (const row of assigned.rows) {
+      const note = await this.getNoteById(row.id);
+      if (!note) continue;
+      await this.recordActivity({
+        recordId: note.id,
+        kind: "assigned",
+        actor,
+        summary: `Unassigned because Directory member ${existing.name} (@${existing.handle}) was removed`,
+        metadata: { member_id: existing.id, reason: "member_deleted" },
+      });
+      await this.recordChange(note, "unassigned");
     }
+    for (const row of watched.rows) {
+      if (assigned.rows.some((item) => item.id === row.id)) continue;
+      const note = await this.getNoteById(row.id);
+      if (!note) continue;
+      await this.recordActivity({
+        recordId: note.id,
+        kind: "watcher_changed",
+        actor,
+        summary: `Removed ${existing.name} from the Watch List because the Directory member was removed`,
+        metadata: { member_id: existing.id, reason: "member_deleted" },
+      });
+      await this.recordChange(note, "watch_list");
+    }
+
     this.emitChange("directory", existing.id);
     this.emitChange("board");
-    return existing;
+    this.emitChange("groups");
+    this.emitChange("keys");
+    this.emitChange("deliveries");
+    this.enqueueNotify(() => this.notifyMemberDeleted(existing, actor, revokeKeys));
+    return { member: existing, revokeKeys, preview };
+  }
+
+  private async collectDeletePreview(member: DirectoryMember): Promise<MemberDeletePreview> {
+    const keys = await this.db.query<{ count: string | number }>(
+      "select count(*)::int as count from mcp_keys where member_id = $1 and status = 'active'",
+      [member.id],
+    );
+    const deliveries = await this.db.query<{ count: string | number }>(
+      `select count(*)::int as count from webhook_deliveries
+        where target_type = 'member' and target_id = $1 and status in ('pending', 'retrying')`,
+      [member.id],
+    );
+    const assigned = await this.db.query<{ count: string | number }>(
+      `select count(*)::int as count from board_notes
+        where assigned_to_id = $1
+           or (coalesce(assigned_to_id, '') = '' and (claimed_by = $2 or claimed_by = $3))`,
+      [member.id, member.name, member.handle],
+    );
+    const callers = await this.db.query<{ count: string | number }>(
+      "select count(*)::int as count from board_notes where caller_id = $1",
+      [member.id],
+    );
+    const watchNotes = await this.db.query<{ watch_list: string }>(
+      "select watch_list from board_notes where watch_list like $1",
+      [`%${member.id}%`],
+    );
+    const groups = await this.db.query<{ count: string | number }>(
+      "select count(*)::int as count from group_members where member_id = $1",
+      [member.id],
+    );
+    return {
+      member,
+      boundKeys: Number(keys.rows[0]?.count ?? 0),
+      pendingDeliveries: Number(deliveries.rows[0]?.count ?? 0),
+      assignedRecords: Number(assigned.rows[0]?.count ?? 0),
+      callerRecords: Number(callers.rows[0]?.count ?? 0),
+      watchListRecords: watchNotes.rows.filter((row) => parseWatchList(row.watch_list).includes(member.id)).length,
+      groups: Number(groups.rows[0]?.count ?? 0),
+      webhookConfigured: Boolean(member.webhookUrl),
+      hasWebhookSecret: member.hasWebhookSecret,
+      hasWebhookSigningSecret: member.hasWebhookSigningSecret,
+      webhookLabels: member.webhookLabels,
+    };
+  }
+
+  private async notifyMemberDeleted(
+    member: DirectoryMember,
+    actor: ActorRef | null,
+    revokeKeys: boolean,
+  ): Promise<void> {
+    const eventId = randomUUID();
+    const payload = {
+      event: "member.deleted",
+      timestamp: new Date().toISOString(),
+      actor,
+      member: { id: member.id, name: member.name, handle: member.handle, kind: member.kind },
+      revoke_keys: revokeKeys,
+    };
+    const enqueue = async (input: { url: string; targetId: string; targetName: string }) => {
+      if (!input.url) return;
+      const deliveryId = await this.beginDelivery({
+        targetType: "global",
+        targetId: input.targetId,
+        targetName: input.targetName,
+        targetUrl: input.url,
+        event: "member.deleted",
+        recordId: member.id,
+        payload,
+        eventId,
+        route: "global",
+      });
+      await this.processDelivery(deliveryId);
+    };
+
+    if (this.globalWebhookUrl) {
+      await enqueue({ url: this.globalWebhookUrl, targetId: "env", targetName: "OPEN_MCP_WEBHOOK_URL" });
+    }
+    const hooks = await this.db.query<HookRow>("select * from note_hooks");
+    for (const hook of hooks.rows) {
+      if (hook.environment !== "all" && hook.environment !== this.environment) continue;
+      const filters = parseLabelFilters(hook.webhook_labels ?? "[]");
+      if (filters.include.length > 0) continue;
+      try {
+        decryptHookBearer(hook.bearer_enc, this.hookSecret);
+      } catch {
+        continue;
+      }
+      await enqueue({ url: hook.url, targetId: hook.id, targetName: hook.name });
+    }
+
+    if (actor?.id) {
+      // Actor loop suppression: remaining member webhooks are not notified of this Directory event.
+    }
+  }
+
+  private async callerSnapshot(callerId: string): Promise<{ name: string; handle: string; kind: string }> {
+    if (!callerId) return { name: "", handle: "", kind: "" };
+    const member = await this.getMemberById(callerId);
+    if (!member) return { name: "", handle: "", kind: "" };
+    return { name: member.name, handle: member.handle, kind: member.kind };
   }
 
   async getDecryptedMemberSecret(
@@ -1843,11 +2060,12 @@ export class NotesStore {
 
     const id = input.id?.trim() || randomUUID();
     const parentId = await this.resolveParentId(id, input.parentId);
+    const callerSnap = await this.callerSnapshot(ownership.callerId);
     const res = await this.db.query<NoteRow>(
       `insert into board_notes
          (id, title, body, project, folder, source, tags, kind, audience, status, priority, claimed_by,
-          caller_id, assigned_to_id, watch_list, group_id, pinned, daily_on, parent_id, due_at, sla_at)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
+          caller_id, caller_name, caller_handle, caller_kind, assigned_to_id, watch_list, group_id, pinned, daily_on, parent_id, due_at, sla_at)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
        returning *`,
       [
         id,
@@ -1863,6 +2081,9 @@ export class NotesStore {
         priority,
         ownership.claimedBy,
         ownership.callerId,
+        callerSnap.name,
+        callerSnap.handle,
+        callerSnap.kind,
         ownership.assignedToId,
         serializeWatchList(watchList),
         group.id,
@@ -1958,14 +2179,16 @@ export class NotesStore {
     const dueChanged = (dueAt || "") !== (existing.dueAt || "");
     const slaChanged = (slaAt || "") !== (existing.slaAt || "");
 
+    const callerSnap = await this.callerSnapshot(ownership.callerId);
     const res = await this.db.query<NoteRow>(
       `update board_notes
        set title = $2, body = $3, project = $4, folder = $5, tags = $6,
            audience = $7, kind = $8, status = $9, priority = $10, claimed_by = $11, pinned = $12,
-           caller_id = $13, assigned_to_id = $14, watch_list = $15, group_id = $16,
-           parent_id = $17, due_at = $18, sla_at = $19,
-           due_escalated_at = case when $20 then null else due_escalated_at end,
-           sla_escalated_at = case when $21 then null else sla_escalated_at end,
+           caller_id = $13, caller_name = $14, caller_handle = $15, caller_kind = $16,
+           assigned_to_id = $17, watch_list = $18, group_id = $19,
+           parent_id = $20, due_at = $21, sla_at = $22,
+           due_escalated_at = case when $23 then null else due_escalated_at end,
+           sla_escalated_at = case when $24 then null else sla_escalated_at end,
            updated_at = now()
        where id = $1
        returning *`,
@@ -1983,6 +2206,9 @@ export class NotesStore {
         ownership.claimedBy,
         pinned,
         ownership.callerId,
+        callerSnap.name,
+        callerSnap.handle,
+        callerSnap.kind,
         ownership.assignedToId,
         serializeWatchList(watchList),
         groupId,
@@ -2259,7 +2485,8 @@ export class NotesStore {
       `select * from webhook_deliveries ${where} order by created_at desc limit $${params.length}`,
       params,
     );
-    return Promise.all(res.rows.map((row) => this.flagDelivery(toDelivery(row))));
+    const liveMemberIds = new Set((await this.listMembers()).map((member) => member.id));
+    return Promise.all(res.rows.map((row) => this.flagDelivery(toDelivery(row), liveMemberIds)));
   }
 
   async getDelivery(id: string): Promise<WebhookDelivery | null> {

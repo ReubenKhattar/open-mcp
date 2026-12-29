@@ -6,6 +6,7 @@ import {
   ROUTING_EVENTS,
   type BoardSettings,
   type DirectoryMember,
+  type MemberDeletePreview,
   type MemberKind,
   type NoteHookRecord,
   type RoutingEvent,
@@ -57,6 +58,11 @@ export function DirectoryTab({
   const [shownSecret, setShownSecret] = useState("");
   const [settings, setSettings] = useState<BoardSettings | null>(null);
   const [replayTarget, setReplayTarget] = useState("");
+  const [removing, setRemoving] = useState<DirectoryMember | null>(null);
+  const [preview, setPreview] = useState<MemberDeletePreview | null>(null);
+  const [previewError, setPreviewError] = useState("");
+  const [revokeKeys, setRevokeKeys] = useState(true);
+  const [removingBusy, setRemovingBusy] = useState(false);
 
   const users = useMemo(() => members.filter((m) => m.kind === "user"), [members]);
   const bots = useMemo(() => members.filter((m) => m.kind === "bot"), [members]);
@@ -100,6 +106,15 @@ export function DirectoryTab({
   useEffect(() => {
     void loadDeliveries();
   }, [deliveryStatus, deliveryTarget, deliveryEvent, refreshToken]);
+
+  useEffect(() => {
+    if (!removing) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") closeRemove();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [removing, removingBusy]);
 
   function startEdit(member: DirectoryMember) {
     setEditingId(member.id);
@@ -157,14 +172,44 @@ export function DirectoryTab({
     }
   }
 
-  async function handleDelete(member: DirectoryMember) {
+  async function openRemove(member: DirectoryMember) {
+    setError("");
+    setPreviewError("");
+    setRemoving(member);
+    setPreview(null);
+    setRevokeKeys(true);
+    try {
+      const data = await apiFetch<{ preview: MemberDeletePreview }>(`/api/directory/${member.id}/delete-preview`);
+      setPreview(data.preview);
+    } catch (err) {
+      setPreviewError(err instanceof Error ? err.message : "Failed to load removal preview");
+    }
+  }
+
+  function closeRemove() {
+    if (removingBusy) return;
+    setRemoving(null);
+    setPreview(null);
+    setPreviewError("");
+  }
+
+  async function confirmRemove() {
+    if (!removing) return;
+    setRemovingBusy(true);
     setError("");
     try {
-      await apiFetch(`/api/directory/${member.id}`, { method: "DELETE" });
-      if (editingId === member.id) resetForm();
+      await apiFetch(`/api/directory/${removing.id}?revoke_keys=${revokeKeys ? "true" : "false"}`, {
+        method: "DELETE",
+        body: JSON.stringify({ actor_id: actorId || undefined, revoke_keys: revokeKeys }),
+      });
+      if (editingId === removing.id) resetForm();
+      setRemoving(null);
+      setPreview(null);
       await onReload();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to delete member");
+      setError(err instanceof Error ? err.message : "Failed to remove member");
+    } finally {
+      setRemovingBusy(false);
     }
   }
 
@@ -248,15 +293,15 @@ export function DirectoryTab({
         </div>
         {member.webhookUrl && <div className="muted" style={{ marginTop: 6, wordBreak: "break-all" }}>{member.webhookUrl}</div>}
         {ping[member.id] && <div className="muted" style={{ marginTop: 6 }}>{ping[member.id]}</div>}
-        <div className="row" style={{ marginTop: 10 }}>
+        <div className="row member-actions" style={{ marginTop: 10 }}>
           <button type="button" className="secondary sm" onClick={() => void handlePing(member)} disabled={!member.webhookUrl}>
             <Send size={12} /> Test Ping
           </button>
           <button type="button" className="secondary sm" onClick={() => startEdit(member)}>
             <Pencil size={12} /> Edit
           </button>
-          <button type="button" className="danger sm" onClick={() => void handleDelete(member)}>
-            <Trash2 size={12} /> Delete
+          <button type="button" className="danger sm" onClick={() => void openRemove(member)}>
+            <Trash2 size={12} /> Remove
           </button>
         </div>
       </article>
@@ -589,6 +634,57 @@ export function DirectoryTab({
           Revoke grandfathered LAN HTTP now
         </button>
       </div>
+
+      {removing && (
+        <>
+          <div className="drawer-backdrop" onClick={closeRemove} />
+          <div className="modal-panel" role="dialog" aria-labelledby="remove-member-title" aria-modal="true">
+            <div className="modal-head">
+              <div>
+                <h2 id="remove-member-title">Remove {removing.name}</h2>
+                <p className="muted">@{removing.handle} · {removing.kind}</p>
+              </div>
+              <button type="button" className="icon-btn" onClick={closeRemove} aria-label="Close">×</button>
+            </div>
+            <div className="modal-body">
+              {previewError && <div className="error-banner">{previewError}</div>}
+              {!preview && !previewError && <p className="muted">Loading removal preview…</p>}
+              {preview && (
+                <>
+                  <p>This permanently removes <strong>{preview.member.name}</strong> from the Directory.</p>
+                  <ul className="remove-effects">
+                    <li>Webhook URL, Bearer secret, HMAC signing secret, and label subscriptions are removed.</li>
+                    <li>
+                      {preview.boundKeys} bound API key{preview.boundKeys === 1 ? "" : "s"}
+                      {revokeKeys ? " will be revoked." : " will be unbound; the actor falls back to the key label."}
+                    </li>
+                    <li>{preview.pendingDeliveries} pending or retrying deliver{preview.pendingDeliveries === 1 ? "y" : "ies"} will be dropped as dead (`member_deleted`).</li>
+                    <li>{preview.assignedRecords} record{preview.assignedRecords === 1 ? "" : "s"} will be unassigned. The records themselves stay.</li>
+                    <li>{preview.watchListRecords} Watch List reference{preview.watchListRecords === 1 ? "" : "s"} will be cleared.</li>
+                    <li>{preview.callerRecords} Caller reference{preview.callerRecords === 1 ? "" : "s"} will stay on the records and show as a deleted member.</li>
+                    <li>Removed from {preview.groups} Assignment Group{preview.groups === 1 ? "" : "s"}.</li>
+                  </ul>
+                  <label className="row" style={{ gap: 8, marginTop: 12 }}>
+                    <input type="checkbox" checked={revokeKeys} onChange={(e) => setRevokeKeys(e.target.checked)} />
+                    Revoke bound API keys (uncheck to unbind only)
+                  </label>
+                  {actorId === removing.id && (
+                    <div className="error-banner" style={{ marginTop: 12 }}>
+                      You are acting as this member. Removing it will unbind that identity. Confirm only if you intend to remove yourself.
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+            <div className="row modal-actions">
+              <button type="button" className="danger" disabled={!preview || removingBusy} onClick={() => void confirmRemove()}>
+                {removingBusy ? "Removing…" : `Remove ${removing.name}`}
+              </button>
+              <button type="button" className="secondary" onClick={closeRemove} disabled={removingBusy}>Cancel</button>
+            </div>
+          </div>
+        </>
+      )}
     </div>
   );
 }

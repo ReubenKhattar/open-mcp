@@ -10,6 +10,7 @@ export interface DbClient {
   readonly driver: "postgres" | "pglite";
   query<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<QueryResult<T>>;
   exec(sql: string): Promise<void>;
+  withTransaction<T>(fn: (tx: DbClient) => Promise<T>): Promise<T>;
   close(): Promise<void>;
 }
 
@@ -27,7 +28,7 @@ export async function createDbClient(options: CreateDbOptions = {}): Promise<DbC
   const databaseUrl = options.databaseUrl?.trim();
   if (databaseUrl) {
     const pool = new pg.Pool({ connectionString: databaseUrl });
-    return {
+    const clientFromPool = (): DbClient => ({
       driver: "postgres",
       async query<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<QueryResult<T>> {
         const res = await pool.query(sql, params);
@@ -39,17 +40,55 @@ export async function createDbClient(options: CreateDbOptions = {}): Promise<DbC
       async exec(sql: string): Promise<void> {
         await pool.query(sql);
       },
+      async withTransaction<T>(fn: (tx: DbClient) => Promise<T>): Promise<T> {
+        const client = await pool.connect();
+        const tx: DbClient = {
+          driver: "postgres",
+          async query<TRow = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<QueryResult<TRow>> {
+            const res = await client.query(sql, params);
+            return {
+              rows: res.rows as TRow[],
+              rowCount: res.rowCount ?? res.rows.length,
+            };
+          },
+          async exec(sql: string): Promise<void> {
+            await client.query(sql);
+          },
+          async withTransaction<TInner>(inner: (nested: DbClient) => Promise<TInner>): Promise<TInner> {
+            return inner(tx);
+          },
+          async close(): Promise<void> {
+            // The pool owns the connection lifetime.
+          },
+        };
+        try {
+          await client.query("begin");
+          const result = await fn(tx);
+          await client.query("commit");
+          return result;
+        } catch (err) {
+          try {
+            await client.query("rollback");
+          } catch {
+            // Keep the original error.
+          }
+          throw err;
+        } finally {
+          client.release();
+        }
+      },
       async close(): Promise<void> {
         await pool.end();
       },
-    };
+    });
+    return clientFromPool();
   }
 
   const dataDir = options.pgliteDataDir?.trim();
   const pglite = dataDir && dataDir !== "memory://" ? new PGlite(dataDir) : new PGlite();
   await pglite.waitReady;
 
-  return {
+  const pgliteClient: DbClient = {
     driver: "pglite",
     async query<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<QueryResult<T>> {
       const res = await pglite.query<T>(sql, params);
@@ -61,10 +100,26 @@ export async function createDbClient(options: CreateDbOptions = {}): Promise<DbC
     async exec(sql: string): Promise<void> {
       await pglite.exec(sql);
     },
+    async withTransaction<T>(fn: (tx: DbClient) => Promise<T>): Promise<T> {
+      await pglite.query("begin");
+      try {
+        const result = await fn(pgliteClient);
+        await pglite.query("commit");
+        return result;
+      } catch (err) {
+        try {
+          await pglite.query("rollback");
+        } catch {
+          // Keep the original error.
+        }
+        throw err;
+      }
+    },
     async close(): Promise<void> {
       await pglite.close();
     },
   };
+  return pgliteClient;
 }
 
 export async function runMigrations(db: DbClient, migrations: DbMigration[]): Promise<string[]> {

@@ -53,6 +53,20 @@ export interface DirectoryMember extends MemberSummary {
   updatedAt: string;
 }
 
+export interface MemberDeletePreview {
+  member: DirectoryMember;
+  boundKeys: number;
+  pendingDeliveries: number;
+  assignedRecords: number;
+  callerRecords: number;
+  watchListRecords: number;
+  groups: number;
+  webhookConfigured: boolean;
+  hasWebhookSecret: boolean;
+  hasWebhookSigningSecret: boolean;
+  webhookLabels: string[];
+}
+
 export interface BoardNote {
   id: string;
   title: string;

@@ -53,6 +53,26 @@ export interface DirectoryMember {
   updatedAt: string;
 }
 
+export interface MemberDeletePreview {
+  member: DirectoryMember;
+  boundKeys: number;
+  pendingDeliveries: number;
+  assignedRecords: number;
+  callerRecords: number;
+  watchListRecords: number;
+  groups: number;
+  webhookConfigured: boolean;
+  hasWebhookSecret: boolean;
+  hasWebhookSigningSecret: boolean;
+  webhookLabels: string[];
+}
+
+export interface MemberDeleteResult {
+  member: DirectoryMember;
+  revokeKeys: boolean;
+  preview: MemberDeletePreview;
+}
+
 export interface MemberSummary {
   id: string;
   name: string;

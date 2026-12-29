@@ -1194,17 +1194,67 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
       },
     },
 
-    // 35. delete_directory_member
+    // 35. preview_delete_directory_member
+    {
+      name: "preview_delete_directory_member",
+      description:
+        "Preview the side effects of removing a Directory user or bot: webhook URL, Bearer secret, HMAC signing secret, label subscriptions, bound API keys, pending deliveries, assigned records, caller references, Watch List entries, and Assignment Group roster rows. Does not delete anything.",
+      inputSchema: schema(
+        {
+          id: { ...str, description: "Member id, handle, or name." },
+          handle: { ...str, description: "Member handle if id is omitted." },
+        },
+      ),
+      async handler(args): Promise<McpToolResult> {
+        const key = optional(args, "id", 120) || optional(args, "handle", 80);
+        if (!key) throw new Error("id or handle is required");
+        const preview = await store.previewDeleteMember(key);
+        if (!preview) throw new Error(`Directory member not found: ${cut(key, 120)}`);
+        return {
+          text: [
+            `Delete preview for ${preview.member.name} (@${preview.member.handle}).`,
+            `webhook_configured: ${preview.webhookConfigured}`,
+            `has_webhook_secret: ${preview.hasWebhookSecret}`,
+            `has_webhook_signing_secret: ${preview.hasWebhookSigningSecret}`,
+            `webhook_labels: ${preview.webhookLabels.join(", ") || "(none)"}`,
+            `bound_keys: ${preview.boundKeys}`,
+            `pending_deliveries: ${preview.pendingDeliveries}`,
+            `assigned_records: ${preview.assignedRecords}`,
+            `caller_records: ${preview.callerRecords}`,
+            `watch_list_records: ${preview.watchListRecords}`,
+            `groups: ${preview.groups}`,
+          ].join("\n"),
+          target: preview.member.id,
+        };
+      },
+    },
+
+    // 36. delete_directory_member
     {
       name: "delete_directory_member",
-      description: "Delete a Directory user or bot by id, handle, or name. Existing records keep loading with empty ownership fields.",
-      inputSchema: schema({ id: { ...str, description: "Member id, handle, or name." } }, ["id"]),
-      async handler(args): Promise<McpToolResult> {
-        const deleted = await store.deleteMember(need(args, "id", 120));
-        if (!deleted) throw new Error(`Directory member not found: ${cut(args.id, 120)}`);
+      description:
+        "Destructive: permanently remove a Directory user or bot by id, handle, or name. Deletes webhook URL, Bearer secret, HMAC signing secret, and label subscriptions. Bound API keys are revoked by default (revoke_keys=false unbinds them so the actor falls back to the key label). Pending or retrying deliveries become dead with reason member_deleted. Assigned records are unassigned, Watch List entries are removed, caller references stay and display as a deleted member, and Assignment Group roster rows are removed. Records themselves are kept.",
+      inputSchema: schema(
+        {
+          id: { ...str, description: "Member id, handle, or name." },
+          handle: { ...str, description: "Member handle if id is omitted." },
+          revoke_keys: { type: "boolean", description: "Revoke bound API keys. Default true. False unbinds keys instead." },
+          actor: str,
+          actor_id: str,
+        },
+      ),
+      async handler(args, ctx): Promise<McpToolResult> {
+        const key = optional(args, "id", 120) || optional(args, "handle", 80);
+        if (!key) throw new Error("id or handle is required");
+        const revokeRaw = args.revoke_keys ?? args.revokeKeys;
+        const revokeKeys = revokeRaw === undefined
+          ? true
+          : !(revokeRaw === false || revokeRaw === "false" || revokeRaw === 0 || revokeRaw === "0");
+        const deleted = await store.deleteMember(key, { revokeKeys, actor: actorFrom(args, ctx) });
+        if (!deleted) throw new Error(`Directory member not found: ${cut(key, 120)}`);
         return {
-          text: `Deleted Directory member ${deleted.name} (@${deleted.handle}).`,
-          target: deleted.id,
+          text: `Deleted Directory member ${deleted.member.name} (@${deleted.member.handle}). revoke_keys=${deleted.revokeKeys}; assigned_records=${deleted.preview.assignedRecords}; bound_keys=${deleted.preview.boundKeys}; pending_deliveries=${deleted.preview.pendingDeliveries}.`,
+          target: deleted.member.id,
         };
       },
     },

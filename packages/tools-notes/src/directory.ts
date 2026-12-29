@@ -73,6 +73,24 @@ export function serializeWatchList(ids: string[]): string {
   return JSON.stringify(parseWatchList(ids));
 }
 
+export const DELETED_MEMBER_LABEL = "(deleted member)";
+
+export function deletedMemberSummary(input: {
+  id: string;
+  name?: string | null;
+  handle?: string | null;
+  kind?: string | null;
+}): MemberSummary {
+  const snapshot = (input.name ?? "").trim();
+  return {
+    id: input.id,
+    name: snapshot ? `${snapshot} ${DELETED_MEMBER_LABEL}` : DELETED_MEMBER_LABEL,
+    handle: (input.handle ?? "").trim(),
+    kind: parseMemberKind(input.kind),
+    role: "",
+  };
+}
+
 export function toMemberSummary(member: DirectoryMember | null | undefined): MemberSummary | null {
   if (!member) return null;
   return {
