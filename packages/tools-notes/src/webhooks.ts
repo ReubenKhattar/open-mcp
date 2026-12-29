@@ -109,6 +109,7 @@ export interface WebhookAttemptResult {
   status?: number;
   latencyMs: number;
   text: string;
+  bodySnippet?: string;
 }
 
 export interface WebhookRetryOptions {
@@ -182,7 +183,52 @@ function pinnedDispatcher(destination: PinnedWebhookDestination): Agent | undefi
   });
 }
 
-async function postJson(url: string, body: string, options: WebhookSendOptions = {}): Promise<Response> {
+const WEBHOOK_BODY_SNIPPET_BYTES = 2048;
+
+interface PostedWebhook {
+  ok: boolean;
+  status: number;
+  snippet: string;
+}
+
+async function readBoundedSnippet(
+  body: { getReader(): { read(): Promise<{ done: boolean; value?: Uint8Array }>; cancel(): Promise<void> } } | null,
+  signal: AbortSignal,
+): Promise<string> {
+  if (!body) return "";
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < WEBHOOK_BODY_SNIPPET_BYTES) {
+      if (signal.aborted) break;
+      const { done, value } = await Promise.race([
+        reader.read(),
+        new Promise<{ done: boolean; value?: Uint8Array }>((_, reject) => {
+          const onAbort = () => reject(signal.reason ?? new Error("aborted"));
+          if (signal.aborted) onAbort();
+          else signal.addEventListener("abort", onAbort, { once: true });
+        }),
+      ]);
+      if (done || !value) break;
+      const remaining = WEBHOOK_BODY_SNIPPET_BYTES - total;
+      const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
+      chunks.push(slice);
+      total += slice.byteLength;
+    }
+  } catch {
+    // Body read aborted or failed after status was already received.
+  } finally {
+    try {
+      await reader.cancel();
+    } catch {
+      // Stream already closed or aborted.
+    }
+  }
+  return Buffer.concat(chunks.map((chunk) => Buffer.from(chunk))).toString("utf8");
+}
+
+async function postJson(url: string, body: string, options: WebhookSendOptions = {}): Promise<PostedWebhook> {
   const destination = await resolvePinnedWebhookDestination(url, defaultWebhookUrlPolicy({
     ...options.urlPolicy,
     grandfatherStoredLanHttp: options.urlPolicy?.grandfatherStoredLanHttp ?? true,
@@ -199,18 +245,24 @@ async function postJson(url: string, body: string, options: WebhookSendOptions =
   };
   if (options.bearer) headers.authorization = `Bearer ${options.bearer}`;
   const dispatcher = pinnedDispatcher(destination);
+  const signal = AbortSignal.timeout(options.timeoutMs ?? 4000);
   try {
     const res = await undiciFetch(destination.url, {
       method: "POST",
       headers,
       body,
-      signal: AbortSignal.timeout(options.timeoutMs ?? 4000),
+      signal,
       redirect: "manual",
       ...(dispatcher ? { dispatcher } : {}),
     });
-    return res as unknown as Response;
+    const snippet = await readBoundedSnippet(res.body, signal);
+    return {
+      ok: res.ok,
+      status: res.status,
+      snippet,
+    };
   } finally {
-    await dispatcher?.close();
+    dispatcher?.destroy();
   }
 }
 
@@ -230,6 +282,7 @@ export async function postWebhookJson(
       status: res.status,
       latencyMs,
       text: `Webhook responded with HTTP ${res.status} in ${latencyMs}ms.`,
+      bodySnippet: res.snippet,
     };
   } catch (err) {
     const latencyMs = Date.now() - started;

@@ -300,6 +300,9 @@ describe("reliable Board queue, signatures, labels, and polling", () => {
     expect(normalizeWebhookUrl("https://0.0.0.0/hook")).toBeNull();
     expect(normalizeWebhookUrl("http://[::]/hook", { allowLanHttp: true })).toBeNull();
     expect(normalizeWebhookUrl("https://[::]/hook")).toBeNull();
+    expect(normalizeWebhookUrl("https://127.0.0.1/hook")).toBe("https://127.0.0.1/hook");
+    expect(normalizeWebhookUrl("https://192.168.1.20/hook")).toBe("https://192.168.1.20/hook");
+    expect(normalizeWebhookUrl("https://0.0.0.0/hook")).toBeNull();
     expect(normalizeWebhookUrl("http://[::ffff:0.0.0.0]/hook", { allowLanHttp: true })).toBeNull();
     expect(normalizeWebhookUrl("http://[::ffff:10.0.0.8]/hook")).toBeNull();
     expect(normalizeWebhookUrl("http://[::ffff:10.0.0.8]/hook", { allowLanHttp: true })).toBeTruthy();
@@ -354,6 +357,41 @@ describe("reliable Board queue, signatures, labels, and polling", () => {
     const after = await store.listMembers();
     expect(after.find((item) => item.id === member.id)?.lanHttpGrandfathered).toBe(false);
     await store.updateSettings({ revokeGrandfatheredLanHttp: false, allowLanHttp: false });
+  });
+
+  it("records status quickly when a receiver stalls or floods the response body", async () => {
+    const slow = createServer((_req: IncomingMessage, res: ServerResponse) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.write("{");
+    });
+    const huge = createServer((_req: IncomingMessage, res: ServerResponse) => {
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("x".repeat(64 * 1024));
+    });
+    await new Promise<void>((resolve) => slow.listen(0, "127.0.0.1", () => resolve()));
+    await new Promise<void>((resolve) => huge.listen(0, "127.0.0.1", () => resolve()));
+    const slowPort = typeof slow.address() === "object" && slow.address() ? (slow.address() as { port: number }).port : 0;
+    const hugePort = typeof huge.address() === "object" && huge.address() ? (huge.address() as { port: number }).port : 0;
+    try {
+      const started = Date.now();
+      const slowResult = await postWebhookJson(`http://127.0.0.1:${slowPort}/slow`, "", "{}", 800);
+      expect(Date.now() - started).toBeLessThan(2500);
+      expect(slowResult.status).toBe(200);
+      expect(slowResult.ok).toBe(true);
+
+      const hugeStarted = Date.now();
+      const hugeResult = await postWebhookJson(`http://127.0.0.1:${hugePort}/huge`, "", "{}", 2000);
+      expect(Date.now() - hugeStarted).toBeLessThan(2500);
+      expect(hugeResult.status).toBe(200);
+      expect(hugeResult.ok).toBe(true);
+      expect((hugeResult.bodySnippet ?? "").length).toBeLessThanOrEqual(2048);
+      expect((hugeResult.bodySnippet ?? "").length).toBeGreaterThan(0);
+    } finally {
+      slow.closeAllConnections?.();
+      huge.closeAllConnections?.();
+      await new Promise<void>((resolve) => slow.close(() => resolve()));
+      await new Promise<void>((resolve) => huge.close(() => resolve()));
+    }
   });
 
   it("keeps old Bearer-only webhook configs working", async () => {

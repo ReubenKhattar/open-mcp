@@ -196,6 +196,10 @@ export async function resolvePinnedWebhookDestination(
   const url = new URL(normalized);
   const host = hostnameOf(url);
 
+  if (url.protocol === "https:" && !(isIP(host) || isIP(canonicalizeIp(host)))) {
+    return { url: normalized, hostname: host, addresses: [] };
+  }
+
   if (isIP(host) || isIP(canonicalizeIp(host))) {
     const address = canonicalizeIp(host);
     if (isBlockedWebhookIp(address)) {

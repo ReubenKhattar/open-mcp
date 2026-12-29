@@ -81,8 +81,10 @@ Groups remain available for shared queues:
 2. Deduplicate on `X-Open-MCP-Delivery` (stable across retries) and `X-Open-MCP-Event-Id`. The same ids are in the JSON body as `delivery_id` and `event_id`.
 3. Subscribe the Directory member or group to labels such as `for:local-agent` and tag records accordingly.
 4. If the runtime was offline, call `list_changes` with the last `next_cursor`. Delivery is at-least-once.
-5. Loopback HTTP is allowed. LAN / Docker / `.local` HTTP requires the opt-in LAN HTTP setting. Public webhook hosts still require HTTPS.
-6. Turning LAN HTTP off leaves already-stored private HTTP targets working and marks them `lan_http_grandfathered`. Call `revoke_grandfathered_lan_http` to stop those deliveries; they become dead with reason `grandfathered_lan_http_revoked`.
+5. Loopback HTTP is allowed. LAN / Docker / `.local` HTTP requires the opt-in LAN HTTP setting. Public webhook hosts still require HTTPS. `OPEN_MCP_ALLOW_LAN_HTTP` only governs plain HTTP.
+6. HTTPS to private or loopback addresses is allowed. TLS certificate validation binds identity, so HTTPS skips plain-HTTP DNS allow/deny checks and address pinning. Literal HTTPS IPs in `0.0.0.0/8` or `::` are still rejected.
+7. Plain HTTP sends resolve DNS once and pin the validated addresses.
+8. Turning LAN HTTP off leaves already-stored private HTTP targets working and marks them `lan_http_grandfathered`. Call `revoke_grandfathered_lan_http` to stop those deliveries; they become dead with reason `grandfathered_lan_http_revoked`.
 
 Node:
 
