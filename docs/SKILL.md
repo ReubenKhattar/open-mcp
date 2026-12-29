@@ -40,7 +40,9 @@ Call `leave_handoff` whenever you finish work that another agent or person must 
 
 - `list_directory` — list users and bots, roles, webhook status, and label subscriptions (`has_webhook_secret` / `has_webhook_signing_secret`, never the secrets).
 - `create_directory_member` — unified onboard/upsert for a user or bot, including webhook URL, Bearer secret, HMAC signing secret, label subscriptions, and event preferences.
-- `update_directory_member` / `delete_directory_member` — maintain Directory entries.
+- `update_directory_member` — edit a Directory entry.
+- `preview_delete_directory_member` — preview removal side effects (webhook secrets, bound keys, pending deliveries, assigned records, caller/watch-list references, groups). Does not delete.
+- `delete_directory_member` — **destructive**. Remove a user or bot by `id` or `handle`. Deletes webhook URL, Bearer secret, HMAC signing secret, and label subscriptions. `revoke_keys` defaults to true (unbind with `revoke_keys: false`). Pending/retrying deliveries become dead with reason `member_deleted`. Assigned records are unassigned, Watch List entries are cleared, Caller references stay and display as a deleted member, and Assignment Group roster rows are removed. Records are kept. Global hooks receive `member.deleted`.
 - `test_directory_webhook` — POST a JSON test ping with `Authorization: Bearer <secret>` when configured. Signed targets also receive timestamp and signature headers.
 
 ## Optional Assignment Groups

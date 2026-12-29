@@ -65,6 +65,21 @@ describe("@open-mcp/core", () => {
     await db.close();
   });
 
+  it("commits and rolls back withTransaction", async () => {
+    await db.query("create table if not exists tx_probe (id text primary key)");
+    await db.withTransaction(async (tx) => {
+      await tx.query("insert into tx_probe (id) values ($1)", ["kept"]);
+    });
+    await expect(
+      db.withTransaction(async (tx) => {
+        await tx.query("insert into tx_probe (id) values ($1)", ["rolled"]);
+        throw new Error("boom");
+      }),
+    ).rejects.toThrow("boom");
+    const rows = await db.query<{ id: string }>("select id from tx_probe order by id");
+    expect(rows.rows.map((row) => row.id)).toEqual(["kept"]);
+  });
+
   it("handles CORS preflight, initialize, ping, and tools/list", async () => {
     const optRes = await handler(new Request("http://localhost:3000/mcp", { method: "OPTIONS" }));
     expect(optRes.status).toBe(204);

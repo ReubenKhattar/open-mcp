@@ -826,10 +826,34 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
     }
   });
 
+  app.get("/api/directory/:id/delete-preview", async (c) => {
+    const preview = await notesStore.previewDeleteMember(c.req.param("id"));
+    if (!preview) return c.json({ error: "Directory member not found" }, 404);
+    return c.json({ preview });
+  });
+
   app.delete("/api/directory/:id", async (c) => {
-    const deleted = await notesStore.deleteMember(c.req.param("id"));
+    const query = (c.req.query("revoke_keys") ?? "").trim().toLowerCase();
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const bodyFlag = body.revoke_keys ?? body.revokeKeys;
+    const revokeKeys = query
+      ? !(query === "false" || query === "0" || query === "no")
+      : bodyFlag === undefined
+        ? true
+        : !(bodyFlag === false || bodyFlag === "false" || bodyFlag === 0 || bodyFlag === "0");
+    const deleted = await notesStore.deleteMember(c.req.param("id"), {
+      revokeKeys,
+      actor: {
+        actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
+        actor: body.actor ? String(body.actor) : undefined,
+      },
+    });
     if (!deleted) return c.json({ error: "Directory member not found" }, 404);
-    return c.json({ deleted });
+    return c.json({
+      deleted: deleted.member,
+      revokeKeys: deleted.revokeKeys,
+      preview: deleted.preview,
+    });
   });
 
   app.post("/api/directory/:id/test-webhook", async (c) => {

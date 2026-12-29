@@ -244,4 +244,20 @@ export const NOTES_MIGRATIONS: DbMigration[] = [
       alter table note_hooks add column if not exists webhook_labels text not null default '[]';
     `,
   },
+  {
+    id: "notes_0008_caller_snapshots",
+    sql: `
+      alter table board_notes add column if not exists caller_name text not null default '';
+      alter table board_notes add column if not exists caller_handle text not null default '';
+      alter table board_notes add column if not exists caller_kind text not null default '';
+
+      update board_notes n
+         set caller_name = m.name,
+             caller_handle = m.handle,
+             caller_kind = m.kind
+        from directory_members m
+       where n.caller_id = m.id
+         and coalesce(n.caller_name, '') = '';
+    `,
+  },
 ];

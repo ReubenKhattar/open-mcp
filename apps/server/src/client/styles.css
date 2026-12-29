@@ -755,6 +755,11 @@ table.data-table td.title-cell {
   flex: 1;
 }
 
+.modal-actions {
+  padding: 0.75rem 1rem calc(0.85rem + env(safe-area-inset-bottom));
+  border-top: 1px solid var(--border);
+}
+
 .drawer-meta {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1091,6 +1096,18 @@ pre.code-block code,
   box-shadow: var(--shadow);
 }
 
+.member-actions button {
+  min-height: 36px;
+  touch-action: manipulation;
+}
+
+.remove-effects {
+  margin: 0.6rem 0 0;
+  padding-left: 1.15rem;
+}
+
+.remove-effects li { margin: 0.28rem 0; }
+
 .member-avatar {
   width: 32px;
   height: 32px;
@@ -1220,6 +1237,19 @@ pre.code-block code,
     background: var(--surface);
   }
   .acting-as span { display: none; }
+  .member-actions button,
+  .modal-panel button {
+    min-height: 44px;
+  }
+  .modal-panel {
+    width: calc(100vw - 1rem);
+    height: calc(100dvh - 1rem - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+    max-height: calc(100dvh - 1rem - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+    overflow: hidden;
+  }
+  .modal-body {
+    padding-bottom: calc(1.1rem + env(safe-area-inset-bottom));
+  }
   .mobile-meta {
     display: flex;
     flex-wrap: wrap;

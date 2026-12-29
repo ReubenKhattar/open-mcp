@@ -21,7 +21,7 @@ export default defineConfig({
     },
     {
       name: "iphone",
-      testMatch: /mobile-nav\.spec\.ts/,
+      testMatch: /(mobile-nav|directory-remove)\.spec\.ts/,
       use: {
         ...devices["iPhone 13"],
         browserName: "chromium",
