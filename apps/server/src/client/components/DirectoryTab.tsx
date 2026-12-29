@@ -243,7 +243,7 @@ export function DirectoryTab({
           </span>
           <span className="pill">{member.hasWebhookSecret ? "Secret set" : "No secret"}</span>
           <span className="pill">{member.hasWebhookSigningSecret ? "Signing set" : "No signing"}</span>
-          {member.webhookLabels.map((label) => <span key={label} className="pill accent">{label}</span>)}
+          {member.webhookLabels.map((label) => <span key={label} className={`pill ${label.startsWith("-") ? "danger" : "accent"}`}>{label}</span>)}
           {member.lanHttpGrandfathered && <span className="pill warn">LAN http – grandfathered</span>}
         </div>
         {member.webhookUrl && <div className="muted" style={{ marginTop: 6, wordBreak: "break-all" }}>{member.webhookUrl}</div>}
@@ -340,7 +340,7 @@ export function DirectoryTab({
             </div>
             <div className="field" style={{ flex: 2 }}>
               <label>Label subscriptions</label>
-              <input value={form.webhookLabels} onChange={(e) => setForm((prev) => ({ ...prev, webhookLabels: e.target.value }))} placeholder="for:local-agent, for:cloud-agent" />
+              <input value={form.webhookLabels} onChange={(e) => setForm((prev) => ({ ...prev, webhookLabels: e.target.value }))} placeholder="for:local-agent, -watchdog" />
             </div>
           </div>
           <label className="row" style={{ gap: 8, marginBottom: 12 }}>
@@ -386,7 +386,7 @@ export function DirectoryTab({
 
       <details className="card firehose-panel" open={showFirehose} onToggle={(e) => setShowFirehose((e.target as HTMLDetailsElement).open)}>
         <summary><Webhook size={14} /> Optional global firehose webhook</summary>
-        <p className="muted">Member webhooks are the default routing path. This firehose is an optional audit hook for every record change.</p>
+        <p className="muted">Member webhooks are the default routing path. This firehose is an optional audit hook. With no label filters it receives every record change.</p>
         <form onSubmit={handleAddHook}>
           <div className="row">
             <div className="field">
@@ -406,16 +406,22 @@ export function DirectoryTab({
               <input type="password" value={hookSigningSecret} onChange={(e) => setHookSigningSecret(e.target.value)} />
             </div>
             <div className="field">
-              <label>Labels</label>
-              <input value={hookLabels} onChange={(e) => setHookLabels(e.target.value)} placeholder="for:local-agent" />
+              <label htmlFor="global-hook-label-filters">Label filters</label>
+              <input id="global-hook-label-filters" value={hookLabels} onChange={(e) => setHookLabels(e.target.value)} placeholder="for:local-agent, -watchdog" />
             </div>
           </div>
+          <p className="muted">Leave empty to receive every record change. Plain labels such as <code>for:alfred</code> are includes: the hook fires only when the record has at least one included label. Prefix with <code>-</code> to exclude, for example <code>-watchdog</code>. Excludes win over includes. Filters use the record labels at event time, including the labels after a label change.</p>
           <button type="submit">Save firehose webhook</button>
         </form>
         <ul className="plain-list">
           {hooks.map((hook) => (
             <li key={hook.id} className="row space-between">
-              <span>{hook.name} · {hook.url}{hook.hasSigningSecret ? " · signing set" : ""}{hook.webhookLabels.length ? ` · ${hook.webhookLabels.join(", ")}` : ""}{hook.lanHttpGrandfathered ? " · LAN http – grandfathered" : ""}</span>
+              <span>
+                {hook.name} · {hook.url}{hook.hasSigningSecret ? " · signing set" : ""}{hook.lanHttpGrandfathered ? " · LAN http – grandfathered" : ""}
+                {hook.webhookLabels.length === 0 ? <span className="pill" style={{ marginLeft: 6 }}>all records</span> : hook.webhookLabels.map((label) => (
+                  <span key={label} className={`pill ${label.startsWith("-") ? "danger" : "accent"}`} style={{ marginLeft: 6 }}>{label}</span>
+                ))}
+              </span>
               <button type="button" className="danger sm" onClick={() => void apiFetch(`/api/hooks/${hook.id}`, { method: "DELETE" }).then(loadHooks)}>Delete</button>
             </li>
           ))}

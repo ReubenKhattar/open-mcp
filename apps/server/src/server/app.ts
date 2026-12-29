@@ -1029,6 +1029,7 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
         signingSecret?: string;
         generateSigningSecret?: boolean;
         webhookLabels?: string[];
+        webhook_labels?: string[];
         environment?: "preview" | "production" | "all";
       };
       notesStore.lastGeneratedSigningSecret = "";
@@ -1039,7 +1040,11 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
         bearer: body.bearer,
         signingSecret: body.signingSecret,
         generateSigningSecret: body.generateSigningSecret === true,
-        webhookLabels: Array.isArray(body.webhookLabels) ? body.webhookLabels.map(String) : undefined,
+        webhookLabels: Array.isArray(body.webhookLabels)
+          ? body.webhookLabels.map(String)
+          : Array.isArray(body.webhook_labels)
+            ? body.webhook_labels.map(String)
+            : undefined,
         environment: body.environment ?? "all",
       });
       const signingSecret = notesStore.lastGeneratedSigningSecret || undefined;

@@ -340,7 +340,7 @@ async function main() {
         console.log(`Assignment group: ${createdGroup.name} (${createdGroup.status})`);
       }
       console.log("Next            : onboard bots in Directory, then assign records with caller / assigned_to.");
-      console.log("Webhooks        : optional HMAC signing secrets, label subscriptions, delivery ids, and a persistent retry queue.");
+      console.log("Webhooks        : optional HMAC signing secrets, label subscriptions, global hook filters such as -watchdog, delivery ids, and a persistent retry queue.");
       console.log("LAN HTTP        : off by default. OPEN_MCP_ALLOW_LAN_HTTP only governs plain HTTP; HTTPS to private/loopback is allowed.");
       console.log("Grandfathering  : stored LAN HTTP targets keep working after LAN HTTP is turned off until revoked.");
       console.log("Board UI        : Light/Dark/System theme, live SSE refresh, due dates, and parent/subtask links.");

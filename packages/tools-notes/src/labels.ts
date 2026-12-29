@@ -48,3 +48,72 @@ export function labelsIntersect(subscribed: string[], record: string[]): boolean
   const have = new Set(record.map((item) => normalizeLabel(item)).filter(Boolean));
   return subscribed.some((label) => have.has(normalizeLabel(label)));
 }
+
+export interface LabelFilters {
+  include: string[];
+  exclude: string[];
+  entries: string[];
+}
+
+function rawLabelEntries(value: unknown): unknown[] {
+  if (Array.isArray(value)) return value;
+  if (typeof value === "string" && value.trim()) {
+    try {
+      const parsed = JSON.parse(value) as unknown;
+      return Array.isArray(parsed) ? parsed : value.split(",");
+    } catch {
+      return value.split(",");
+    }
+  }
+  return [];
+}
+
+export function parseLabelFilterEntry(value: unknown): string | null {
+  const raw = String(value ?? "").trim();
+  if (!raw) return null;
+  const exclude = raw.startsWith("-");
+  const label = normalizeLabel(exclude ? raw.slice(1) : raw);
+  if (!label) return null;
+  return exclude ? `-${label}` : label;
+}
+
+export function parseLabelFilters(value: unknown, options: { strict?: boolean } = {}): LabelFilters {
+  const include: string[] = [];
+  const exclude: string[] = [];
+  const entries: string[] = [];
+  for (const item of rawLabelEntries(value)) {
+    const parsed = parseLabelFilterEntry(item);
+    if (!parsed) {
+      if (options.strict && String(item ?? "").trim()) {
+        throw new Error(`Invalid label filter "${String(item).trim()}". Use a label such as for:alfred or an exclude such as -watchdog.`);
+      }
+      continue;
+    }
+    if (entries.includes(parsed)) continue;
+    entries.push(parsed);
+    if (parsed.startsWith("-")) exclude.push(parsed.slice(1));
+    else include.push(parsed);
+    if (entries.length >= 32) break;
+  }
+  return { include, exclude, entries };
+}
+
+export function serializeLabelFilters(value: unknown, options: { strict?: boolean } = {}): string {
+  return JSON.stringify(parseLabelFilters(value, options).entries);
+}
+
+export function globalHookMatchesLabels(filters: unknown, record: string[]): boolean {
+  const parsed = parseLabelFilters(filters);
+  const have = new Set(record.map((item) => normalizeLabel(item)).filter(Boolean));
+  if (parsed.exclude.some((label) => have.has(label))) return false;
+  if (parsed.include.length === 0) return true;
+  return parsed.include.some((label) => have.has(label));
+}
+
+export function subscriptionMatchesLabels(subscribed: unknown, record: string[]): boolean {
+  const parsed = parseLabelFilters(subscribed);
+  const have = new Set(record.map((item) => normalizeLabel(item)).filter(Boolean));
+  if (parsed.exclude.some((label) => have.has(label))) return false;
+  if (parsed.include.length === 0) return false;
+  return parsed.include.some((label) => have.has(label));
+}
