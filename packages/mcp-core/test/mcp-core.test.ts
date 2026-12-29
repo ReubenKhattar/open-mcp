@@ -80,6 +80,39 @@ describe("@open-mcp/core", () => {
     expect(rows.rows.map((row) => row.id)).toEqual(["kept"]);
   });
 
+  it("reuses the outer transaction for nested withTransaction calls", async () => {
+    await db.query("create table if not exists tx_nested (id text primary key)");
+    await db.withTransaction(async (tx) => {
+      await tx.query("insert into tx_nested (id) values ($1)", ["outer"]);
+      await db.withTransaction(async (inner) => {
+        await inner.query("insert into tx_nested (id) values ($1)", ["inner"]);
+      });
+    });
+    const rows = await db.query<{ id: string }>("select id from tx_nested order by id");
+    expect(rows.rows.map((row) => row.id)).toEqual(["inner", "outer"]);
+  });
+
+  it("keeps concurrent writes out of an open PGlite transaction", async () => {
+    await db.query("create table if not exists tx_concurrent (id text primary key, note text not null)");
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const txPromise = db.withTransaction(async (tx) => {
+      await tx.query("insert into tx_concurrent (id, note) values ($1, $2)", ["inside", "tx"]);
+      await held;
+      const mid = await tx.query<{ id: string }>("select id from tx_concurrent where id = 'outside'");
+      expect(mid.rows).toHaveLength(0);
+    });
+    const outside = db.query("insert into tx_concurrent (id, note) values ($1, $2)", ["outside", "parallel"]);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    release();
+    await txPromise;
+    await outside;
+    const after = await db.query<{ id: string }>("select id from tx_concurrent order by id");
+    expect(after.rows.map((row) => row.id)).toEqual(["inside", "outside"]);
+  });
+
   it("handles CORS preflight, initialize, ping, and tools/list", async () => {
     const optRes = await handler(new Request("http://localhost:3000/mcp", { method: "OPTIONS" }));
     expect(optRes.status).toBe(204);

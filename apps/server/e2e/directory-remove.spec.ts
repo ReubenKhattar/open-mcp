@@ -3,10 +3,9 @@ import { expect, test, type Page } from "@playwright/test";
 import { adminJson as json, signInUi } from "./admin";
 
 async function openDirectory(page: Page) {
-  const menu = page.getByRole("button", { name: "Open navigation" });
-  if (await menu.isVisible()) {
-    await menu.tap();
-    await page.locator(".sidebar.open .nav-item").filter({ hasText: "Directory" }).tap();
+  const phoneTab = page.getByRole("button", { name: "Directory" });
+  if (await page.locator(".bottom-nav").isVisible()) {
+    await phoneTab.tap();
   } else {
     await page.getByTitle("Directory").click();
   }

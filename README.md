@@ -52,7 +52,17 @@ pnpm run setup -- --non-interactive --owner "Roob" --bot "Alfred" --bot-role "Ch
 - **Dual authentication:** Labeled, individually revocable `omcp_` Bearer API keys (with per-key call audit logs) plus OAuth 2.1 + PKCE discovery and dynamic client registration. Keys can optionally bind to a Directory member so MCP mutations attribute `actor_id` automatically.
 - **Encrypted webhooks:** AES-256-GCM encrypted Bearer and HMAC signing secrets at rest. Directory member webhooks are the default delivery path. The global webhook remains an optional firehose/audit hook. A global hook with no label filters still receives every record change. Includes such as `for:alfred` limit it to matching records; excludes such as `-watchdog` skip those records and win over includes. Delivery logs never store secrets or Authorization headers.
 - **Changed-since polling:** `GET /api/changes` and MCP `list_changes` return records after an opaque sequence cursor, filterable by assignee, label, and group.
-- **Responsive Web UI:** Full-width workspace with Light / Dark / System theme, live SSE refresh, Acting as, Assigned to Me / Opened by Me / My Groups' Work / Unassigned, Directory + Delivery Log, Board list and Kanban with bulk actions, record detail drawer with Activity Timeline, parent/subtasks/dependencies, due dates, Groups & Projects with rosters, API Keys & Connect with member binding, and Setup.
+- **Responsive Web UI:** Full-width workspace with Light / Dark / System theme, live SSE refresh, Acting as, Assigned to Me / Opened by Me / My Groups' Work / Unassigned, Directory + Delivery Log, Board list and Kanban with bulk actions, record detail drawer with Activity Timeline, parent/subtasks/dependencies, due dates, Groups & Projects with rosters, API Keys & Connect with member binding, and Setup. Phone widths use a bottom tab bar, card lists, and full-screen sheets.
+
+## Add to Home Screen
+
+Board can be installed as a standalone web app. Serve it over **HTTPS** (or localhost). Plain HTTP on a LAN address will not meet installability checks in Safari or Chrome.
+
+**iOS Safari:** open the Board URL, tap Share, then **Add to Home Screen**. The installed app uses the Board icon and opens without Safari chrome.
+
+**Android Chrome:** open the Board URL, open the browser menu, then **Install app** or **Add to Home screen**.
+
+The service worker caches only the static app shell. `/api/*`, `/mcp`, SSE, and auth responses are never cached. If the device is offline, Board shows an offline page instead of stale records. When a new version is ready, the UI asks you to reload.
 
 ## Default Board workflow
 

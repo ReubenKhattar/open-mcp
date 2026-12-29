@@ -16,7 +16,7 @@ export default defineConfig({
   projects: [
     {
       name: "desktop",
-      testIgnore: /mobile-nav\.spec\.ts/,
+      testIgnore: /(mobile-nav|mobile-pwa)\.spec\.ts/,
       use: { viewport: { width: 1440, height: 900 } },
     },
     {
@@ -26,6 +26,26 @@ export default defineConfig({
         ...devices["iPhone 13"],
         browserName: "chromium",
         defaultBrowserType: "chromium",
+      },
+    },
+    {
+      name: "iphone-se",
+      testMatch: /mobile-pwa\.spec\.ts/,
+      use: {
+        browserName: "chromium",
+        viewport: { width: 375, height: 667 },
+        isMobile: true,
+        hasTouch: true,
+      },
+    },
+    {
+      name: "iphone-15-pro-max",
+      testMatch: /mobile-pwa\.spec\.ts/,
+      use: {
+        browserName: "chromium",
+        viewport: { width: 430, height: 932 },
+        isMobile: true,
+        hasTouch: true,
       },
     },
   ],

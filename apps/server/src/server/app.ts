@@ -46,6 +46,7 @@ const MIME_TYPES: Record<string, string> = {
   ".svg": "image/svg+xml",
   ".png": "image/png",
   ".json": "application/json; charset=utf-8",
+  ".webmanifest": "application/manifest+json; charset=utf-8",
   ".ico": "image/x-icon",
 };
 
@@ -1251,10 +1252,11 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       if (!existsSync(target)) return c.text("Not found", 404);
       const ext = extname(target);
       const content = readFileSync(target);
-      return new Response(content, {
-        status: 200,
-        headers: { "Content-Type": MIME_TYPES[ext] ?? "application/octet-stream" },
-      });
+      const headers: Record<string, string> = { "Content-Type": MIME_TYPES[ext] ?? "application/octet-stream" };
+      if (safeRel === "sw.js" || safeRel === "sw-policy.js" || safeRel === "manifest.webmanifest") {
+        headers["Cache-Control"] = "no-cache";
+      }
+      return new Response(content, { status: 200, headers });
     });
   } else {
     app.get("/", (c) =>

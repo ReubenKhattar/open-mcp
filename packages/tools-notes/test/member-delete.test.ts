@@ -110,6 +110,52 @@ describe("directory member removal", () => {
     expect(await store.listGroupMembers(group.id)).toEqual([]);
   });
 
+  it("does not unassign a different member that shares a display name", async () => {
+    const first = await store.createMember({ name: "Alex", handle: "alex-one", kind: "bot" });
+    const second = await store.createMember({ name: "Alex", handle: "alex-two", kind: "user" });
+    const owned = await store.createNote({
+      title: "Owned by first Alex",
+      body: "keep assignment",
+      kind: "task",
+      assignedToId: first.id,
+      claimedBy: "alex-one",
+    });
+    const other = await store.createNote({
+      title: "Owned by second Alex",
+      body: "must stay assigned",
+      kind: "task",
+      assignedToId: second.id,
+      claimedBy: "Alex",
+    });
+    const leftoverName = await store.createNote({
+      title: "Name-only claim",
+      body: "ambiguous",
+      kind: "task",
+    });
+    await db.query("update board_notes set assigned_to_id = '', claimed_by = $2 where id = $1", [leftoverName.id, "Alex"]);
+    await store.deleteMember(first.id, { revokeKeys: false });
+    expect((await store.getNoteById(owned.id))?.assignedToId).toBe("");
+    expect((await store.getNoteById(other.id))?.assignedToId).toBe(second.id);
+    expect((await store.getNoteById(other.id))?.claimedBy).toBe("Alex");
+    expect((await store.getNoteById(leftoverName.id))?.claimedBy).toBe("Alex");
+  });
+
+  it("keeps parallel writes consistent while a member delete transaction runs", async () => {
+    const bot = await store.createMember({ name: "Parallel Bot", handle: "parallel-bot", kind: "bot" });
+    const note = await store.createNote({
+      title: "Parallel assignment",
+      body: "race",
+      kind: "task",
+      assignedToId: bot.id,
+    });
+    const deleting = store.deleteMember(bot.id);
+    const writing = store.createNote({ title: "Written during delete", body: "ok", kind: "note" });
+    await Promise.all([deleting, writing]);
+    expect(await store.getMemberById(bot.id)).toBeNull();
+    expect((await store.getNoteById(note.id))?.assignedToId).toBe("");
+    expect((await store.listAllNotes()).some((item) => item.title === "Written during delete")).toBe(true);
+  });
+
   it("unbinds keys when revoke_keys is false and  returns null for unknown members", async () => {
     const bot = await store.createMember({ name: "Unbind Bot", handle: "unbind-bot", kind: "bot" });
     const bound = await keys.createKey({ label: "unbind-bot", memberId: bot.id });

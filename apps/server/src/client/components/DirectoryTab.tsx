@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { usePhoneLayout } from "../lib/phone";
 import { Bot, Pencil, Plus, Send, Trash2, UserRound, Webhook } from "lucide-react";
 import {
   apiFetch,
@@ -63,6 +64,7 @@ export function DirectoryTab({
   const [previewError, setPreviewError] = useState("");
   const [revokeKeys, setRevokeKeys] = useState(true);
   const [removingBusy, setRemovingBusy] = useState(false);
+  const phone = usePhoneLayout();
 
   const users = useMemo(() => members.filter((m) => m.kind === "user"), [members]);
   const bots = useMemo(() => members.filter((m) => m.kind === "bot"), [members]);
@@ -519,7 +521,26 @@ export function DirectoryTab({
             Replay all failed
           </button>
         </div>
-        <div className="table-wrap">
+        {phone && <div className="phone-card-list" aria-label="Delivery cards">
+          {deliveries.length === 0 ? <p className="muted">No webhook deliveries recorded yet.</p> : deliveries.map((d) => (
+            <article key={d.id} className="record-card">
+              <div className="row space-between">
+                <strong>{d.targetName || d.targetId || d.targetType}</strong>
+                <span className={`pill ${d.status === "delivered" ? "ok" : d.status === "retrying" || d.status === "pending" ? "warn" : "danger"}`}>{d.status}</span>
+              </div>
+              <div className="muted">{d.event} · {d.targetType}</div>
+              <div className="muted">{d.errorMessage || d.deadReason || d.targetUrl}</div>
+              {d.status !== "delivered" && (
+                <button type="button" className="secondary sm" onClick={() => {
+                  void apiFetch(`/api/webhooks/deliveries/${d.id}/retry`, { method: "POST" })
+                    .then(() => loadDeliveries())
+                    .catch((err) => setError(err instanceof Error ? err.message : "Retry failed"));
+                }}>Replay</button>
+              )}
+            </article>
+          ))}
+        </div>}
+        {!phone && <div className="table-wrap desktop-table">
           <table className="data-table delivery-table">
             <thead>
               <tr>
@@ -571,7 +592,7 @@ export function DirectoryTab({
               ))}
             </tbody>
           </table>
-        </div>
+        </div>}
       </div>
 
       <div className="card" style={{ marginTop: 16 }}>
