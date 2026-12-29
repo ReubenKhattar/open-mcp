@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createDbClient } from "@open-mcp/core";
 import { createOpenMcpApp, type OpenMcpAppInstance } from "../src/server/app.js";
+import { TEST_ADMIN_PASSWORD, adminHeaders } from "./admin-auth.js";
 
 describe("global hook label filter REST and MCP", () => {
   let instance: OpenMcpAppInstance;
@@ -12,6 +13,7 @@ describe("global hook label filter REST and MCP", () => {
       pgliteDataDir: "memory://",
       publicUrl: "http://127.0.0.1:3000",
       hookSecret: "unit-test-secret-encryption-key-2026",
+      adminPassword: TEST_ADMIN_PASSWORD,
     });
   });
 
@@ -22,7 +24,7 @@ describe("global hook label filter REST and MCP", () => {
   async function json(path: string, init?: RequestInit) {
     const res = await instance.app.request(`http://127.0.0.1:3000${path}`, {
       ...init,
-      headers: { "content-type": "application/json", ...(init?.headers ?? {}) },
+      headers: { ...adminHeaders(), ...(init?.headers ?? {}) },
     });
     return { res, body: await res.json() as Record<string, unknown> };
   }

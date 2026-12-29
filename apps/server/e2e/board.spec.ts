@@ -1,14 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { expect, test } from "@playwright/test";
 
-async function json(baseURL: string, path: string, init?: RequestInit) {
-  const res = await fetch(`${baseURL}${path}`, {
-    ...init,
-    headers: { "content-type": "application/json", ...(init?.headers ?? {}) },
-  });
-  const body = await res.json();
-  return { res, body };
-}
+import { adminJson as json, signInUi } from "./admin";
 
 test.describe("Board Directory workflow", () => {
   test("Directory CRUD, ping, board views, and ownership slices", async ({ page, baseURL }) => {
@@ -37,6 +30,7 @@ test.describe("Board Directory workflow", () => {
 
     try {
       const origin = baseURL!;
+      await signInUi(page, origin);
       const directory = await json(origin, "/api/directory");
       const owner = (directory.body.members as { id: string; handle: string; kind: string }[]).find((m) => m.handle === "roob");
       expect(owner).toBeTruthy();

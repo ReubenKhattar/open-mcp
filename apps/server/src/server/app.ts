@@ -106,18 +106,52 @@ export async function createOpenMcpApp(
   });
 
   const adminSecret = config.adminToken || config.adminPassword || "";
+  const insecureOpenAdmin = Boolean(config.insecureOpenAdmin) && !adminSecret;
+  const adminLocked = !adminSecret && !insecureOpenAdmin;
   const sessionToken = adminSecret ? sha256Hex(`open-mcp-session:${adminSecret}`) : "";
+  const loginLimiter = new AuthRateLimiter({ maxAttempts: 10, windowMs: 60_000 });
+
+  if (insecureOpenAdmin) {
+    console.warn(
+      [
+        "[open-mcp] WARNING: OPEN_MCP_INSECURE_OPEN_ADMIN is enabled.",
+        "[open-mcp] The Board UI and admin API are open to anyone who can reach this port.",
+        "[open-mcp] Docker, host.docker.internal, and reverse proxies such as Tailscale Serve can reach a loopback bind.",
+        "[open-mcp] Set ADMIN_PASSWORD or ADMIN_TOKEN and unset OPEN_MCP_INSECURE_OPEN_ADMIN.",
+      ].join("\n"),
+    );
+  } else if (adminLocked) {
+    console.warn(
+      "[open-mcp] Admin UI and API are locked because ADMIN_PASSWORD and ADMIN_TOKEN are unset. Run pnpm run setup or set ADMIN_PASSWORD, then restart.",
+    );
+  }
+
+  function secretsMatch(provided: string, expected: string): boolean {
+    if (!provided || !expected) return false;
+    return timingSafeEqualStr(sha256Hex(provided), sha256Hex(expected));
+  }
 
   function isAdminAuthorized(c: Parameters<Parameters<Hono["use"]>[1]>[0]): boolean {
-    if (!adminSecret) return true; // Open local dev mode by default
+    if (insecureOpenAdmin) return true;
+    if (!adminSecret) return false;
     const header = c.req.header("authorization") ?? "";
     const bearer = /^Bearer\s+(\S+)$/i.exec(header)?.[1] ?? "";
-    if (bearer && timingSafeEqualStr(bearer, adminSecret)) return true;
+    if (bearer && secretsMatch(bearer, adminSecret)) return true;
     const xAdmin = c.req.header("x-admin-token") ?? "";
-    if (xAdmin && timingSafeEqualStr(xAdmin, adminSecret)) return true;
+    if (xAdmin && secretsMatch(xAdmin, adminSecret)) return true;
     const cookie = getCookie(c, "omcp_admin") ?? "";
-    if (cookie && sessionToken && timingSafeEqualStr(cookie, sessionToken)) return true;
+    if (cookie && sessionToken && secretsMatch(cookie, sessionToken)) return true;
     return false;
+  }
+
+  function adminDenied(c: Parameters<Parameters<Hono["use"]>[1]>[0]) {
+    if (adminLocked) {
+      return c.json({
+        error: "Admin is locked",
+        message: "Set ADMIN_PASSWORD or ADMIN_TOKEN, or re-run pnpm run setup, then restart the server.",
+      }, 403);
+    }
+    return c.json({ error: "Unauthorized" }, 401);
   }
 
   const app = new Hono();
@@ -197,7 +231,7 @@ button{background:#2563eb;color:#fff;border:none;font-weight:600;cursor:pointer}
 <input type="hidden" name="state" value="${escapeHtml(state)}" />
 <input type="hidden" name="code_challenge" value="${escapeHtml(codeChallenge)}" />
 <label>Label / User ID<input name="user_id" value="workspace-user" required /></label>
-${adminSecret ? '<label>Admin Password<input type="password" name="password" required /></label>' : ""}
+${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name="password" required /></label>' : ""}
 <button type="submit">Approve Access</button>
 </form></div></body></html>`;
     return c.html(html);
@@ -215,9 +249,12 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
       }
     }
 
+    if (adminLocked) {
+      return c.text("Admin is locked. Set ADMIN_PASSWORD or ADMIN_TOKEN, then restart.", 403);
+    }
     if (adminSecret) {
       const pass = body.password ?? "";
-      if (!pass || !timingSafeEqualStr(pass, adminSecret)) {
+      if (!pass || !secretsMatch(pass, adminSecret)) {
         return c.text("Unauthorized", 401);
       }
     }
@@ -286,8 +323,10 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
       publicUrl: origin,
       mcpUrl: `${origin}/mcp`,
       driver: db.driver,
-      authRequired: Boolean(adminSecret),
+      authRequired: Boolean(adminSecret) || adminLocked,
       authenticated: isAdminAuthorized(c),
+      adminLocked,
+      insecureOpenAdmin,
       defaultProject: config.defaultProject,
       toolCount: registry.listDescriptors().length,
       modules: registry.listModules().map((m) => ({
@@ -300,11 +339,23 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
   });
 
   app.post("/api/auth/login", async (c) => {
+    if (adminLocked) {
+      return c.json({
+        error: "Admin is locked",
+        message: "Set ADMIN_PASSWORD or ADMIN_TOKEN, or re-run pnpm run setup, then restart the server.",
+      }, 403);
+    }
     if (!adminSecret) return c.json({ ok: true });
+    const ip = c.req.header("x-forwarded-for")?.split(",")[0]?.trim() || c.req.header("x-real-ip") || "unknown";
+    if (loginLimiter.isLimited(ip)) {
+      return c.json({ error: "Too many login attempts. Try again later." }, 429);
+    }
     const body = (await c.req.json().catch(() => ({}))) as { password?: string };
-    if (!body.password || !timingSafeEqualStr(body.password, adminSecret)) {
+    if (!body.password || !secretsMatch(body.password, adminSecret)) {
+      loginLimiter.recordFailure(ip);
       return c.json({ error: "Invalid credentials" }, 401);
     }
+    loginLimiter.clear(ip);
     setCookie(c, "omcp_admin", sessionToken, {
       httpOnly: true,
       sameSite: "Lax",
@@ -320,60 +371,15 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
   });
 
   // ---- Admin API Guard ----
-  app.use("/api/board/*", async (c, next) => {
-    if (!isAdminAuthorized(c)) return c.json({ error: "Unauthorized" }, 401);
-    await next();
-  });
-  app.use("/api/board", async (c, next) => {
-    if (!isAdminAuthorized(c)) return c.json({ error: "Unauthorized" }, 401);
-    await next();
-  });
-  app.use("/api/groups*", async (c, next) => {
-    if (!isAdminAuthorized(c)) return c.json({ error: "Unauthorized" }, 401);
-    await next();
-  });
-  app.use("/api/projects*", async (c, next) => {
-    if (!isAdminAuthorized(c)) return c.json({ error: "Unauthorized" }, 401);
-    await next();
-  });
-  app.use("/api/keys*", async (c, next) => {
-    if (!isAdminAuthorized(c)) return c.json({ error: "Unauthorized" }, 401);
-    await next();
-  });
-  app.use("/api/hooks*", async (c, next) => {
-    if (!isAdminAuthorized(c)) return c.json({ error: "Unauthorized" }, 401);
-    await next();
-  });
-  app.use("/api/directory*", async (c, next) => {
-    if (!isAdminAuthorized(c)) return c.json({ error: "Unauthorized" }, 401);
-    await next();
-  });
-  app.use("/api/directory", async (c, next) => {
-    if (!isAdminAuthorized(c)) return c.json({ error: "Unauthorized" }, 401);
-    await next();
-  });
-  app.use("/api/webhooks*", async (c, next) => {
-    if (!isAdminAuthorized(c)) return c.json({ error: "Unauthorized" }, 401);
-    await next();
-  });
-  app.use("/api/webhooks", async (c, next) => {
-    if (!isAdminAuthorized(c)) return c.json({ error: "Unauthorized" }, 401);
-    await next();
-  });
-  app.use("/api/changes", async (c, next) => {
-    if (!isAdminAuthorized(c)) return c.json({ error: "Unauthorized" }, 401);
-    await next();
-  });
-  app.use("/api/settings*", async (c, next) => {
-    if (!isAdminAuthorized(c)) return c.json({ error: "Unauthorized" }, 401);
-    await next();
-  });
-  app.use("/api/settings", async (c, next) => {
-    if (!isAdminAuthorized(c)) return c.json({ error: "Unauthorized" }, 401);
-    await next();
-  });
-  app.use("/api/events", async (c, next) => {
-    if (!isAdminAuthorized(c)) return c.json({ error: "Unauthorized" }, 401);
+  // Public: /api/health, /api/config, /api/auth/login, /api/auth/logout.
+  // Every other /api route, including SSE, settings, hooks, keys, directory, and delivery replay, requires admin.
+  app.use("/api/*", async (c, next) => {
+    const path = c.req.path;
+    if (path === "/api/health" || path === "/api/config" || path === "/api/auth/login" || path === "/api/auth/logout") {
+      await next();
+      return;
+    }
+    if (!isAdminAuthorized(c)) return adminDenied(c);
     await next();
   });
 

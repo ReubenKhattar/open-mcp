@@ -1,15 +1,10 @@
 import { expect, test } from "@playwright/test";
 
-async function json(baseURL: string, path: string, init?: RequestInit) {
-  const res = await fetch(`${baseURL}${path}`, {
-    ...init,
-    headers: { "content-type": "application/json", ...(init?.headers ?? {}) },
-  });
-  return { res, body: await res.json() };
-}
+import { adminJson as json, signInUi } from "./admin";
 
 test("global hook form and include/exclude chips", async ({ page, baseURL }) => {
   const origin = baseURL!;
+  await signInUi(page, origin);
   const created = await json(origin, "/api/hooks", {
     method: "POST",
     body: JSON.stringify({
@@ -21,6 +16,7 @@ test("global hook form and include/exclude chips", async ({ page, baseURL }) => 
   expect(created.res.ok).toBeTruthy();
 
   await page.goto(`${origin}/#directory`);
+  await page.getByTitle("Directory").click();
   const firehose = page.locator(".firehose-panel");
   if (!(await firehose.evaluate((el) => (el as HTMLDetailsElement).open))) {
     await page.getByText("Optional global firehose webhook").click();

@@ -45,12 +45,12 @@ pnpm install
 pnpm run setup -- --non-interactive --owner "<owner-name>" --bot "<bot-name>" --bot-role "<role>" --label <your-agent-handle> --port 3000
 pnpm start
 ```
-The Node server binds `127.0.0.1` by default and prints the actual bound host and port. Set `HOST=0.0.0.0` only when LAN or container access is required, and set `ADMIN_PASSWORD` whenever `HOST` is not loopback.
+The Node server binds `127.0.0.1` by default and prints the actual bound host and port. Set `HOST=0.0.0.0` only when LAN or container access is required. `ADMIN_PASSWORD` is required for the Board UI and admin API on every bind, including loopback. Agents use an `omcp_` API key on `/mcp`, not the admin password.
 
 Useful `pnpm run setup` flags: `--owner <name>`, `--owner-handle <handle>`, `--bot <name>`, `--bot-handle <handle>`, `--bot-role <role>`, `--bot-webhook <url>`, `--bot-secret <value>`, `--label <name>`, `--group <name>` (optional), `--port <port>`, `--base-url <url>`, `--data-dir <path>`, `--env-file <path>`, `--non-interactive`.
 
 What `pnpm run setup` does automatically:
-1. Creates `.env` from `.env.example` with a fresh 64-hex-character `OPEN_MCP_HOOK_KEY` (never overwrites an existing `.env`).
+1. Creates `.env` from `.env.example` with a fresh 64-hex-character `OPEN_MCP_HOOK_KEY` and a random `ADMIN_PASSWORD` (never overwrites an existing secret). If an existing `.env` has no admin secret, setup appends a generated `ADMIN_PASSWORD`. The password is printed once and stored in `.env`.
 2. Builds all workspace packages (`pnpm build`).
 3. Runs database migrations on PGlite (or `DATABASE_URL` if set).
 4. Seeds the human Directory owner (`kind: user`) and optionally onboards a bot with webhook URL/secret in one step.
@@ -78,7 +78,7 @@ cd open-mcp
 cp .env.example .env
 # Generate a 64-hex-char hook encryption key and append it to .env:
 node -e "console.log('OPEN_MCP_HOOK_KEY=' + require('crypto').randomBytes(32).toString('hex'))" >> .env
-# Required: Docker binds 0.0.0.0 inside the container.
+# Required: admin stays locked without ADMIN_PASSWORD, and Docker binds 0.0.0.0.
 node -e "console.log('ADMIN_PASSWORD=' + require('crypto').randomBytes(18).toString('base64url'))" >> .env
 docker compose up -d --build
 ```
@@ -102,7 +102,7 @@ If other machines or cloud agents need to reach this server:
 1. Determine the reachable URL (e.g. `http://192.168.1.50:3000`, `https://board.tailnet.ts.net`, or your reverse proxy URL).
 2. Set `OPEN_MCP_BASE_URL=<reachable-url>` in `.env` (or pass `--base-url <reachable-url>` to `pnpm run setup`) and restart the server. This ensures OAuth 2.1 metadata and the Web UI's copy-paste MCP snippets use the real reachable URL.
 3. Set `HOST=0.0.0.0` in `.env` so the process listens beyond loopback, then restart.
-4. Set `ADMIN_PASSWORD=<strong-secret>` in `.env`. Non-loopback binds refuse to start without `ADMIN_PASSWORD` or `ADMIN_TOKEN`. This protects the Web UI and `/api/*` management endpoints. MCP `/mcp` always requires an `omcp_` key or OAuth 2.1 access token.
+4. Set `ADMIN_PASSWORD=<strong-secret>` in `.env` if setup did not already generate one. Admin routes stay locked when no admin secret is set, including on loopback, because Docker and reverse proxies can still reach the port. `OPEN_MCP_INSECURE_OPEN_ADMIN=1` reopens admin without a password and is unsafe. MCP `/mcp` always requires an `omcp_` key or OAuth 2.1 access token. Agents do not use the admin password.
 
 ---
 

@@ -30,6 +30,9 @@ export default defineConfig({
       OPEN_MCP_WEBHOOK_RETRY_MS: "1",
       OPEN_MCP_WEBHOOK_MAX_ATTEMPTS: "3",
       OPEN_MCP_SLA_SWEEP_MS: "0",
+      ADMIN_PASSWORD: process.env.E2E_ADMIN_PASSWORD || "e2e-admin-password-not-a-secret",
+      ADMIN_TOKEN: "",
+      OPEN_MCP_INSECURE_OPEN_ADMIN: "",
     },
   },
 });

@@ -1,12 +1,6 @@
 import { expect, test } from "@playwright/test";
 
-async function json(baseURL: string, path: string, init?: RequestInit) {
-  const res = await fetch(`${baseURL}${path}`, {
-    ...init,
-    headers: { "content-type": "application/json", ...(init?.headers ?? {}) },
-  });
-  return { res, body: await res.json() };
-}
+import { adminJson as json, signInUi } from "./admin";
 
 test.describe("Board PR6 UX", () => {
   test("theme, live refresh, dependencies, overdue, bulk, and shortcuts", async ({ page, baseURL }) => {
@@ -17,6 +11,7 @@ test.describe("Board PR6 UX", () => {
     });
 
     const origin = baseURL!;
+    await signInUi(page, origin);
     const parent = await json(origin, "/api/board", {
       method: "POST",
       body: JSON.stringify({ title: "PR6 parent", kind: "task", body: "Parent record" }),

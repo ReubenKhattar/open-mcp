@@ -291,17 +291,34 @@ export function App() {
     return <div className="login-shell"><p className="muted">Loading workspace…</p></div>;
   }
 
+  if (config.adminLocked) {
+    return (
+      <div className="login-shell">
+        <div className="card login-card locked-card">
+          <h2>{appTitle} — Admin locked</h2>
+          <p>No admin password is configured, so the Board UI and admin API are closed. Loopback is not treated as trusted: Docker, <code>host.docker.internal</code>, and reverse proxies such as Tailscale Serve can still reach this port.</p>
+          <ol className="locked-steps">
+            <li>Re-run <code>pnpm run setup</code> to generate <code>ADMIN_PASSWORD</code> in <code>.env</code>, or set <code>ADMIN_PASSWORD</code> yourself.</li>
+            <li>Restart the server.</li>
+            <li>Sign in with that password. Agents keep using an <code>omcp_</code> API key on <code>/mcp</code>, not the admin password.</li>
+          </ol>
+          <p className="muted">Windows, macOS, and Linux: set <code>ADMIN_PASSWORD</code> in <code>.env</code>. Docker: set <code>ADMIN_PASSWORD</code> in <code>.env</code> and run <code>docker compose up -d --build</code>. <code>OPEN_MCP_INSECURE_OPEN_ADMIN=1</code> reopens admin without a password and is unsafe.</p>
+        </div>
+      </div>
+    );
+  }
+
   if (config.authRequired && !config.authenticated) {
     return (
       <div className="login-shell">
         <div className="card login-card">
           <h2>{appTitle} — Sign In</h2>
-          <p className="muted">Admin protection is enabled for this deployment.</p>
+          <p className="muted">Enter the admin password from <code>.env</code> (<code>ADMIN_PASSWORD</code>) or <code>ADMIN_TOKEN</code>. Agents use an <code>omcp_</code> API key, not this password.</p>
           {authError && <div className="error-banner">{authError}</div>}
           <form onSubmit={handleLogin}>
             <div className="field">
-              <label>Admin Password / Token</label>
-              <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} required />
+              <label htmlFor="admin-password">Admin Password / Token</label>
+              <input id="admin-password" type="password" value={password} onChange={(e) => setPassword(e.target.value)} required />
             </div>
             <button type="submit" style={{ width: "100%" }}>Sign In</button>
           </form>
@@ -348,6 +365,11 @@ export function App() {
           searchInputRef={searchInputRef}
         />
         <main className="workspace-body">
+          {config.insecureOpenAdmin && (
+            <div className="error-banner insecure-admin-banner" role="alert">
+              Insecure open admin is enabled. Anyone who can reach this port can use the Board UI and admin API. Set ADMIN_PASSWORD and unset OPEN_MCP_INSECURE_OPEN_ADMIN.
+            </div>
+          )}
           {error && <div className="error-banner">{error}</div>}
           {boardView && (
             <BoardWorkspace

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -224,12 +224,28 @@ async function main() {
       content = setVar(content, "OPEN_MCP_BASE_URL", baseUrl);
       content = setVar(content, "PGLITE_DATA_DIR", dataDir);
       content = setVar(content, "OPEN_MCP_HOOK_KEY", hookKey);
+      const adminPassword = randomBytes(24).toString("base64url");
+      content = setVar(content, "ADMIN_PASSWORD", adminPassword);
 
-      writeFileSync(envPath, content, "utf8");
+      writeFileSync(envPath, content, { encoding: "utf8", mode: 0o600 });
+      try { chmodSync(envPath, 0o600); } catch { /* Windows may ignore POSIX modes. */ }
       createdEnv = true;
-      console.log(`[open-mcp setup] Created ${envPath} with generated 64-char OPEN_MCP_HOOK_KEY.`);
+      console.log(`[open-mcp setup] Created ${envPath} with generated 64-char OPEN_MCP_HOOK_KEY and ADMIN_PASSWORD.`);
+      console.log(`[open-mcp setup] Admin password (shown once): ${adminPassword}`);
+      console.log(`[open-mcp setup] Stored in ${envPath}. Use it to sign in to the Board UI. Agents use the omcp_ API key, not this password.`);
     } else {
       console.log(`[open-mcp setup] Using existing env file: ${envPath} (not overwritten).`);
+      const existing = readEnvFile(envPath);
+      if (!existing.ADMIN_PASSWORD && !existing.ADMIN_TOKEN) {
+        const adminPassword = randomBytes(24).toString("base64url");
+        const current = readFileSync(envPath, "utf8");
+        writeFileSync(envPath, `${current.trimEnd()}\nADMIN_PASSWORD=${adminPassword}\n`, { encoding: "utf8", mode: 0o600 });
+        try { chmodSync(envPath, 0o600); } catch { /* Windows may ignore POSIX modes. */ }
+        console.log(`[open-mcp setup] Added ADMIN_PASSWORD to ${envPath}.`);
+        console.log(`[open-mcp setup] Admin password (shown once): ${adminPassword}`);
+        console.log(`[open-mcp setup] Stored in ${envPath}. Use it to sign in to the Board UI. Agents use the omcp_ API key, not this password.`);
+      }
+      try { chmodSync(envPath, 0o600); } catch { /* Windows may ignore POSIX modes. */ }
     }
 
     const fileEnv = readEnvFile(envPath);
@@ -347,7 +363,8 @@ async function main() {
       console.log(`Server port     : ${fileEnv.PORT || port}`);
       console.log(`Health check    : ${effectiveBaseUrl}/api/health`);
       console.log(`MCP endpoint    : ${mcpUrl}`);
-      console.log("Bind default    : HOST=127.0.0.1 (set HOST=0.0.0.0 and ADMIN_PASSWORD for LAN/Docker)");
+      console.log("Bind default    : HOST=127.0.0.1 (set HOST=0.0.0.0 for LAN/Docker; ADMIN_PASSWORD is always required for the UI)");
+      console.log("Admin UI        : sign in with ADMIN_PASSWORD from the env file. Agents use the omcp_ API key on /mcp.");
       console.log(`API key label   : ${key.label}`);
       console.log(`API key (once)  : ${token}`);
       console.log("\nCopy-paste MCP client config:");

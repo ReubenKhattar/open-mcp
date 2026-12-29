@@ -18,10 +18,24 @@ export interface ServerConfig {
   globalWebhookUrl?: string;
   adminPassword?: string;
   adminToken?: string;
+  insecureOpenAdmin: boolean;
   defaultProject: string;
   allowQueryToken: boolean;
   allowLanHttp: boolean;
   revokeGrandfatheredLanHttp: boolean;
+}
+
+export function envFlagEnabled(value: string | undefined): boolean {
+  return ["1", "true", "yes", "on"].includes(String(value ?? "").trim().toLowerCase());
+}
+
+export function insecureOpenAdminWarning(): string {
+  return [
+    "[open-mcp] WARNING: OPEN_MCP_INSECURE_OPEN_ADMIN is enabled.",
+    "[open-mcp] The Board UI and admin API are open to anyone who can reach this port.",
+    "[open-mcp] Docker, host.docker.internal, and reverse proxies such as Tailscale Serve can reach a loopback bind.",
+    "[open-mcp] Set ADMIN_PASSWORD or ADMIN_TOKEN and unset OPEN_MCP_INSECURE_OPEN_ADMIN.",
+  ].join("\n");
 }
 
 function loadDotEnvIfPresent(env: NodeJS.ProcessEnv): void {
@@ -114,11 +128,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     globalWebhookUrl: env.OPEN_MCP_WEBHOOK_URL?.trim() || undefined,
     adminPassword: env.ADMIN_PASSWORD?.trim() || undefined,
     adminToken: env.ADMIN_TOKEN?.trim() || undefined,
+    insecureOpenAdmin: envFlagEnabled(env.OPEN_MCP_INSECURE_OPEN_ADMIN),
     defaultProject: env.DEFAULT_PROJECT?.trim() || "Inbox",
     allowQueryToken: env.ALLOW_QUERY_TOKEN === "true",
-    allowLanHttp: ["1", "true", "yes", "on"].includes(String(env.OPEN_MCP_ALLOW_LAN_HTTP ?? "").trim().toLowerCase()),
-    revokeGrandfatheredLanHttp: ["1", "true", "yes", "on"].includes(
-      String(env.OPEN_MCP_REVOKE_GRANDFATHERED_LAN_HTTP ?? "").trim().toLowerCase(),
-    ),
+    allowLanHttp: envFlagEnabled(env.OPEN_MCP_ALLOW_LAN_HTTP),
+    revokeGrandfatheredLanHttp: envFlagEnabled(env.OPEN_MCP_REVOKE_GRANDFATHERED_LAN_HTTP),
   };
 }
