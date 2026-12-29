@@ -163,7 +163,7 @@ Shown only when first-run state is not `done` and not `skipped`, or when the ope
 
 #### Locked and login
 
-- No UI password hash, no `ADMIN_PASSWORD`, and no `ADMIN_TOKEN`, and insecure mode off: locked page. On a phone the locked page offers Set admin password only when the request is loopback. From any other host it tells the operator to set the password on the PC or to enable the one-time phone setup described in section 5.1. No Board data.
+- No UI password hash, no `ADMIN_PASSWORD`, and no `ADMIN_TOKEN`, and insecure mode off: locked page. A local request, as defined in section 5.1, may set the password on that page. Any other request, including a phone through Tailscale Serve, must enter the single-use setup code from section 5.1 before the password form opens. No Board data is shown before that.
 - A password is configured and there is no valid session: login page.
 - Insecure open-admin: Board loads, with the banner in section 4.4. The banner's button opens the set-password form.
 
@@ -226,12 +226,13 @@ Auto-detect, in order:
 
 1. If the browser request host is a loopback name or address, default the chooser to Same machine, and also offer Container because a container on this machine cannot use `127.0.0.1` to mean the host.
 2. If the request host is `host.docker.internal`, default to Container.
-3. If the request is HTTPS and the host is not loopback, default to Other devices, and fill that choice with the Public URL when Public URL is set, otherwise with the request origin.
+3. If the request is HTTPS and the host is not loopback, default to Other devices. That choice uses the Public URL. If Public URL is unset, Other devices is unavailable and Connect says to set Public URL. The chooser does not fall back to the request origin.
 4. The operator can override the chooser. The override is remembered in `localStorage` for that browser only.
 
 Public URL setting:
 
 - UI label: Public URL. Stored in `board_settings` as `public_url`.
+- Setup and deploy register the reachable host. `pnpm run setup --base-url` and a Docker first boot that receives `OPEN_MCP_BASE_URL` add that host to the allowed-host list. A phone on the tailnet cannot open the Board until that host is registered. `host.docker.internal` is an allowed host for container clients.
 - Environment, read at process start: `OPEN_MCP_BASE_URL`, then `OPEN_MCP_PUBLIC_URL`, then `PUBLIC_URL`. The UI value wins when it is non-empty, so an operator can fix deep links without a restart. Clearing the UI value falls back to the environment.
 - Validation: absolute `http` or `https` URL, host required, no path other than `/`, no query, no fragment, no credentials. Trailing slash is stripped. `http` is accepted only for loopback, or for a private host when LAN HTTP is enabled. A public host must be `https`.
 - Used for: OAuth metadata, webhook payload `record_url`, notification deep links, and the Other devices snippet when the chooser is on that option.
@@ -293,14 +294,14 @@ Each journey starts from the screen the operator is on. Failure branches are par
 
 ### 2.1 Factory reset, then first run
 
-A fresh install is one whose `board_settings` row `install_kind` is `fresh`. `pnpm run setup` writes `install_kind=fresh` and `first_run.status=in_progress`, even though setup also seeds the owner and a key. An upgrade writes `install_kind=upgrade` and does not open the wizard. Journey 2.11.
+A fresh install is one whose `board_settings` row `install_kind` is `fresh`. Setup writes `install_kind=fresh` only when the database was empty before setup ran. Rerunning setup to upgrade an existing database does not write `fresh` and does not restart onboarding. A Docker first boot on an empty database is also fresh. The first v2 migration persists `install_kind` when it is missing, so an install that stops on an intermediate PR still shows the wizard once the first-run screens ship. An upgrade writes `install_kind=upgrade` and does not open the wizard. Journey 2.11.
 
 Preconditions: fresh install. The operator may arrive with no password while open admin is on, or with a password already set by setup.
 
 1. Open the Board URL from the phone. If no password is configured and open admin is on, the Board opens on `#/first-run` with the banner. If a password is configured, the login page comes first. Input: admin password. Output: server-side session, redirect to `#/first-run`.
 2. Failure: wrong password shows "Invalid credentials" and stays on login. After the per-address or global failure cap, login returns 429 with `Retry-After`. A correct password during lockout still returns 429. Recovery is journey 2.10.
 3. Failure: no password and insecure mode off. Locked page. No first run until a password is set.
-4. First run, step A, password if none is stored: enter the new password and confirm it. Output: Argon2id hash saved, open admin turns off, this phone stays signed in with a new session. Other open phones drop to login. Failure: passwords differ, or the password is shorter than 12 characters.
+4. First run, step A, password if none is stored: enter the new password and confirm it. Then confirm that `OPEN_MCP_HOOK_KEY` is saved somewhere other than the backup folder, such as a password manager. The key itself is not shown again on the phone. Output: Argon2id hash saved, open admin disabled permanently, this phone stays signed in with a new session. Other open phones drop to login. Failure: passwords differ, the password is shorter than 12 characters, or the hook-key confirmation is unchecked.
 5. Step B: confirm or rename the owner, confirm the Board timezone, and create or rename Spaces. The default Space can be renamed. Example names in the form placeholder are Personal and Work. Output: owner, timezone, and Space names saved.
 6. Step C, path choice:
    - "Add a bot and connect it" continues to step D.
@@ -309,19 +310,9 @@ Preconditions: fresh install. The operator may arrive with no password while ope
 8. Step E: create a key in the current Space, label defaulting to the bot handle, bound to that member when one was created, access read-write, all projects and labels in that Space. Output: secret shown once, copy button, warning "This key is shown once. Store it in the client. Board cannot show it again."
 9. Step F: endpoint chooser and client tab. Copy snippet. Test connection. Output: the exact endpoint and result.
 10. Done. First-run state `done`. Land on Work.
-11. Skip, on any step after the password step: state `skipped`, land on Work. Settings shows Resume first run. Skip is unavailable until a password exists, unless the operator is on loopback.
+11. Skip, on any step after the password step: state `skipped`, land on Work. Settings shows Resume first run. Skip is unavailable until a password exists.
 12. Resume: reopen `#/first-run` at the first incomplete step. Progress is stored server-side in `board_settings` key `first_run` as JSON `{ status, step, memberId, keyId, updatedAt }`. The secret is never stored in that JSON. If the operator resumes after dismissing the secret, step E says the key exists and offers Create another key.
 13. Restart first run, from Settings: confirm "Restart first run? Existing members and keys stay. The guide starts again." State returns to `in_progress` at step A. The password step is skipped when a password already exists.
-5. Step B, path choice:
-   - "Add a bot and connect it" continues to step C.
-   - "I already have a client. I just need a key." skips bot creation, goes to step D with bind left optional.
-6. Step C: name, handle, role, optional webhook URL. Output: bot member. Failure: duplicate handle, inline error, stay on the step.
-7. Step D: create a key in the default Space, label defaulting to the bot handle, bound to that member when one was created, access read-write, all projects and labels in that Space. Output: secret shown once, copy button, warning "This key is shown once. Store it in the client. Board cannot show it again."
-8. Step E: endpoint chooser and client tab. Copy snippet. Test connection. Output: the exact endpoint and result.
-9. Done. First-run state `done`. Land on Work.
-10. Skip, on any step: state `skipped`, land on Work. Settings shows Resume first run.
-11. Resume: reopen `#/first-run` at the first incomplete step. Progress is stored server-side in `board_settings` key `first_run` as JSON `{ status, step, memberId, keyId, updatedAt }`. The secret is never stored in that JSON. If the operator resumes after dismissing the secret, step D says the key exists and offers Create another key.
-12. Restart first run, from Settings: confirm "Restart first run? Existing members and keys stay. The guide starts again." State returns to `in_progress` at step A.
 
 ### 2.2 Add a bot
 
@@ -391,18 +382,18 @@ Revoke without rotation: same confirm, without the rotation warning. A revoked k
 
 Rate-limit lockout: login returns 429. An existing server-side session still works, and `ADMIN_TOKEN` on admin routes still works. Wait for the window, or use a browser that still has the session.
 
-Forgotten password, from the phone: the login page cannot reset it. Recovery is on the PC, section 5.1. The operator runs the local recovery command, which clears the UI password hash, signs out every session, and leaves `ADMIN_PASSWORD` as the login secret if that variable is set. If `ADMIN_PASSWORD` is unset, recovery leaves the Board locked until a new password is set on loopback.
+Forgotten password, from the phone: the login page cannot reset it. Recovery is on the PC, section 5.1. The operator runs the local recovery command, which clears the UI password hash, signs out every session, and leaves `ADMIN_PASSWORD` as the login secret if that variable is set. Recovery does not turn open admin back on, even if `OPEN_MCP_INSECURE_OPEN_ADMIN` is still set. If `ADMIN_PASSWORD` is unset, recovery leaves the Board locked until a new password is set from a local request or with a new setup code.
 
 Change password, from the phone, while signed in: Settings → Security → Change password. Inputs: current password, new password, confirm. Output: new hash, other devices signed out, this phone stays signed in.
 
-Insecure mode: `OPEN_MCP_INSECURE_OPEN_ADMIN=1` opens admin with no password only while no UI hash and no `ADMIN_PASSWORD` exist. Saving a password turns open admin off immediately, even if the environment flag is still set. The banner button opens the set-password form. Until a password is saved, every Settings mutation is available to anyone who can reach the UI, which is why the banner stays visible.
+Insecure mode: `OPEN_MCP_INSECURE_OPEN_ADMIN=1` opens admin with no password only while open admin has never been disabled and no UI hash and no `ADMIN_PASSWORD` exist. Saving a password sets `open_admin_disabled` and turns open admin off immediately, even if the environment flag is still set. Recovery does not clear `open_admin_disabled`. The banner button opens the set-password form. Until a password is saved, every Settings mutation is available to anyone who can reach the UI, which is why the banner stays visible.
 
 ### 2.11 Upgrade an existing install
 
 1. Operator pulls the new version and restarts. Before any pending migration, Board writes a pre-migration backup into the backup list (section 5.12). Each migration then runs in its own transaction. On success the process listens.
 2. Failure: the failed migration rolls back. Earlier successful migrations in this boot stay applied. The process does not listen and exits non-zero. The log names the migration id, the error, and the backup file. The database stays on the last successfully committed schema. Restore path: start the previous Board version against that database, or restore the pre-migration backup from the backup list after starting a version that can read the backup format. Section 5.13.
 3. First browser load: old hashes redirect (section 1.4). The Space switcher stays hidden because migration placed every existing row in the default Space.
-4. Upgrade detection does not look at whether a member or key exists, because setup seeds both. Setup runs migrations and then writes `install_kind=fresh`. A later boot that finds schema-version rows and no `install_kind` writes `install_kind=upgrade`. An upgrade sets first-run to `done` and does not show the wizard. A fresh install is only one that setup marked `install_kind=fresh`.
+4. Upgrade detection does not look at whether a member or key exists, because setup seeds both. Setup writes `install_kind=fresh` only when the database was empty before setup. Rerunning setup on an existing database leaves an existing `install_kind` unchanged, and writes `upgrade` if the marker is missing and the database already had data. A Docker first boot on an empty database writes `fresh`. The first v2 migration writes the marker when it is absent. An upgrade sets first-run to `done` and does not show the wizard.
 5. What the operator sees: Work with the All chip, the same records, Members with the same people and bots, Connect with the same keys (prefix and last used already stored, access read-write, all projects and labels, default Space), Settings with existing LAN HTTP and delivery values, timezone unset until the operator confirms it. Until timezone is confirmed, due dates display in UTC and Settings shows "Confirm timezone". If the install was on open admin, the banner offers Set admin password.
 6. Keys, webhooks, HMAC secrets, and MCP clients keep working. No key rotation is required by the upgrade. Existing keys gain the default Space and read-write scope during migration. Existing bots that omit `expected_version` receive the conflict error with the current version, so the bot can reload and retry. Section 5.16.
 7. If the upgrade succeeds and a later problem appears, rollback is section 5.17. A pre-migration backup does not contain writes made after the upgrade.
@@ -410,8 +401,8 @@ Insecure mode: `OPEN_MCP_INSECURE_OPEN_ADMIN=1` opens admin with no password onl
 
 ### 2.12 Add a second Space
 
-1. Settings → Spaces → Add Space, or first run. Inputs: name, slug. Placeholder examples are Personal and Work. Output: empty Space with its own Inbox project and a Space lead, defaulting to the owner. The switcher appears on phone and desktop.
-2. Switch to the new Space. Work, Members, Connect, global hooks, and the delivery log show only that Space. The default Space still holds the personal bots. A write into the other Space requires switching to it first. A request from one Space to another is a Space-lead request, section 5.11.
+1. Settings → Spaces → Add Space, or first run. Inputs: name, slug. Placeholder examples are Personal and Work. Output: empty Space with its own Inbox project. The switcher appears on phone and desktop.
+2. Switch to the new Space. Work, Members, Connect, global hooks, and the delivery log show only that Space. The default Space still holds the personal bots. A write into the other Space requires switching to it first. Copying a record into another Space is an explicit admin action, section 5.11.
 3. Create a member and a key in the new Space. That key's MCP calls cannot read the default Space. A record id from the default Space returns 404.
 4. Failure: duplicate slug, inline error. Deleting a Space is journey-level destructive and uses the confirm text in section 3.10.
 
@@ -481,7 +472,7 @@ Labels today are free text on records and in webhook subscriptions. There is no 
 | --- | --- | --- | --- | --- |
 | Create | Work → Manage, or by typing a new label on a record | `POST /api/labels` **new** | `create_label` **new** | Normalized lowercase |
 | Rename | Work → Manage | `PATCH /api/labels/:name` **new** | `rename_label` **new** | Rewrites the label on every record, rewrites matching include and exclude entries on member, group, and global subscriptions, and rewrites key label restrictions. Affected records bump `version`. |
-| Delete | Work → Manage | `DELETE /api/labels/:name` **new** | `delete_label` **new** | Removes the label from records and bumps those record versions. Does not delete records. If the label was a hook's last include or last exclude, the hook is disabled and Settings shows a warning. If the label was a key's last restricted label, the key keeps an empty deny-all restriction and does not widen to every label. |
+| Delete | Work → Manage | `DELETE /api/labels/:name` **new** | `delete_label` **new** | Removes the label from records and bumps those record versions. Does not delete records. If the label was a hook's last include or last exclude, the hook is disabled, its queued deliveries are cancelled, and Settings shows a warning. If the label was a key's last restricted label, the key keeps an empty deny-all restriction and does not widen to every label. |
 
 Rename confirm: "Rename label urgent to priority? 8 records change. 2 webhook subscriptions that include urgent or exclude -urgent change to the new name. 1 key restriction changes to the new name."
 
@@ -523,7 +514,9 @@ Edited only on the member page or the group page. REST and MCP are the member an
 
 New member and group webhooks generate an HMAC secret by default and show it once. The operator can clear it later.
 
-HMAC rotate confirm: "Rotate the HMAC secret for alfred? The new secret is shown once. The previous secret keeps verifying for 24 hours, then stops."
+HMAC rotate confirm: "Rotate the HMAC secret for alfred? The new secret is shown once. For 24 hours Board sends a signature for both secrets. After that it sends only the new signature."
+
+Disabling or deleting a hook cancels its queued deliveries. A delivery whose destination is missing or disabled is marked dead with reason `destination_unavailable`.
 
 ### 3.8 Global hooks
 
@@ -536,19 +529,21 @@ HMAC rotate confirm: "Rotate the HMAC secret for alfred? The new secret is shown
 
 Today hooks can be created and deleted, not edited. v2 adds edit so a URL or filter change does not require delete and recreate.
 
-Delete confirm: "Delete global hook Audit log? Board stops sending events to https://hooks.example/audit. Delivery history for this hook stays."
+Delete confirm: "Delete global hook Audit log? Board stops sending events to https://hooks.example/audit and cancels its queued deliveries. Delivery history for this hook stays."
+
+The environment firehose `OPEN_MCP_WEBHOOK_URL` is the only hook that is not a Space row. It receives events from the default Space only.
 
 ### 3.9 Settings
 
 | Action | UI | REST | MCP | Side effects |
 | --- | --- | --- | --- | --- |
 | Read | Settings | `GET /api/settings`, `GET /api/config` | no settings MCP tool today. `get_settings` **new** | |
-| Update Public URL, LAN HTTP, delivery limits, retention | Settings | `PATCH /api/settings` | `update_settings` **new** | Public URL change affects later deep links and OAuth metadata |
+| Update Public URL, LAN HTTP, delivery limits, retention | Settings | `PATCH /api/settings` | `update_settings` **new** | A Public URL change asks for confirmation that names the current phone host and the new host. Saving without that confirmation is rejected, so the change cannot lock out the phone that is making it. The new host is added to the allowed-host list. |
 | Revoke grandfathered LAN HTTP | Settings → Network | `POST /api/webhooks/revoke-grandfathered-lan-http` | `revoke_grandfathered_lan_http` | Stops delivery to stored LAN HTTP targets |
 
 Revoke confirm: "Revoke grandfathered LAN HTTP targets? 2 stored webhook URLs stop receiving deliveries until they are changed to HTTPS or LAN HTTP is turned back on."
 
-Admin password is set and changed in Settings → Security and in first run. `POST /api/auth/password` **new** accepts the new password and confirmation. Changing an existing password also requires the current password. The route is admin-session only. MCP has no password tool, so a bot key cannot change the admin password.
+Admin password is set and changed in Settings → Security and in first run. `POST /api/auth/password` **new** accepts the new password and confirmation. The first password may be set during open admin, or with a valid setup code when the Board is locked. Changing an existing password requires an admin session and the current password. MCP has no password tool, so a bot key cannot change the admin password.
 
 Timezone and backup schedule are Settings updates on the same `PATCH /api/settings` and `update_settings` path. Changing them writes an audit row.
 
@@ -562,7 +557,7 @@ Spaces are managed in Settings. The UI may show only the default Space until the
 | Rename | Settings → Spaces | `PATCH /api/spaces/:id` **new** | `update_space` **new**, admin token only | Name and slug change. Ids of records and members stay |
 | Delete | Settings → Spaces | `GET /api/spaces/:id/delete-preview` **new**, `DELETE /api/spaces/:id` **new** | `preview_delete_space`, `delete_space` **new**, both admin token only and described as destructive | Writes an encrypted Space backup first. If that backup fails, the delete aborts and nothing is removed. Then cancels in-flight deliveries, and deletes that Space's records, members, groups, projects, labels, hooks, keys, deliveries, change log, key-call log, OAuth tokens, and Space audit rows. A Board-level audit row remains. The default Space cannot be deleted. |
 
-Create and rename require a unique slug. Handles, project slugs, group slugs, and label names are unique inside one Space and may repeat in another Space. Each Space has one Space lead, a member of that Space.
+Create and rename require a unique slug. Handles, project slugs, group slugs, and label names are unique inside one Space and may repeat in another Space.
 
 Delete confirm, typed with the Space name: "Delete Space Work? Type Work to confirm. Board saves an encrypted backup of this Space first, then deletes its records, members, groups, projects, labels, hooks, and API keys. Other Spaces stay. A Board audit entry remains. This cannot be undone except by restoring that backup."
 
@@ -637,11 +632,14 @@ When `OPEN_MCP_INSECURE_OPEN_ADMIN=1`:
 
 - Password sources, in order: the UI hash if one is stored, otherwise `ADMIN_PASSWORD`. `ADMIN_TOKEN` is a separate machine credential for admin routes. It does not replace the UI password and is not accepted on the login form.
 - The UI hash is Argon2id with memory 19456 KiB, 2 iterations, parallelism 1, and a 16-byte random salt. The stored value records the algorithm and parameters so a later release can raise them and rehash on the next successful login.
-- Setting a password from first run or Settings → Security stores the hash, turns open admin off, and creates a session for the current browser. Other browsers lose access on their next request.
+- Setting a password from first run or Settings → Security stores the hash, sets `open_admin_disabled=true`, and creates a session for the current browser. Other browsers lose access on their next request. `open_admin_disabled` stays true after recovery.
 - Changing the password signs out every other session and keeps the current session.
-- Local recovery on the PC: `pnpm run admin:recover`, run on the machine that holds the data directory. It clears the UI hash, deletes every session, and writes an audit row. It does not print or change `ADMIN_PASSWORD`. After recovery, login uses `ADMIN_PASSWORD` if set. If that variable is unset, the Board stays locked until a password is set from loopback.
+- A request is local only when all of these are true: the `Host` header is a loopback name or address, and the request has none of `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Forwarded-Port`, `Tailscale-User-Login`, `Tailscale-User-Name`, `Tailscale-User-Profile-Pic`, or `Tailscale-Headers-Info`. Tailscale Serve connects from loopback, so a Serve request is never local.
+- Local recovery on the PC: `pnpm run admin:recover`, run on the machine that holds the data directory. It clears the UI hash, deletes every session, and writes an audit row. It does not print or change `ADMIN_PASSWORD`, and it does not clear `open_admin_disabled`. After recovery, login uses `ADMIN_PASSWORD` if set. If that variable is unset, the Board stays locked until a password is set from a local request or with a setup code.
+- Setup code: `pnpm run admin:setup-code`, run locally, prints a single-use code that expires after 10 minutes. The phone submits it to `POST /api/auth/setup-code`. A valid code opens the password form for that browser only. A used or expired code is rejected. The code is stored hashed.
 - Non-loopback bind refuses to start when there is no UI hash, no `ADMIN_PASSWORD`, and no `ADMIN_TOKEN`, unless insecure mode is on and no password exists.
-- Sessions are server-side rows: id, created, last seen, expiry, user agent, and a hash of the cookie value. The cookie `omcp_admin` is HttpOnly, SameSite=Lax, Path=/, and Secure when the request is HTTPS. Expiry is 14 days and is enforced on the server. An expired row is rejected even if the browser still sends the cookie.
+- Sessions are server-side rows: id, created, last seen, expiry, user agent, and a hash of the cookie value. The cookie `omcp_admin` is HttpOnly, SameSite=Lax, and Path=/. It sets `Secure` when the allowed origin for that `Host` is HTTPS, including when Tailscale Serve terminates TLS and the Node process sees plain HTTP. Trust proxy stays off by default and is not required for the Secure flag. Expiry is 14 days and is enforced on the server. An expired row is rejected even if the browser still sends the cookie.
+- Passkey registration and login are pre-session routes: `POST /api/auth/passkey/register/options`, `POST /api/auth/passkey/register`, `POST /api/auth/passkey/login/options`, and `POST /api/auth/passkey/login`. Login options and login do not require an existing session. Registration requires an admin session.
 - Settings → Security lists devices and offers Sign out and Sign out all devices. Logout deletes the server row and clears the cookie.
 - Passkeys are optional. After a password exists, the operator may register a platform passkey, including Face ID or a device PIN, through WebAuthn. User verification is required. The password remains the fallback. Passkey login creates the same server-side session.
 - `ADMIN_TOKEN` authorizes admin routes through the `Authorization` header. It is not stored in the browser.
@@ -651,11 +649,11 @@ When `OPEN_MCP_INSECURE_OPEN_ADMIN=1`:
 
 ### 5.2 CSRF, hosts, and cookies
 
-Every browser-reachable mutation checks `Origin`, including open-admin mutations, login, logout, password set, `/oauth/authorize` POST, and consent. The Origin must match an allowed host. A missing Origin on those requests is rejected. Requests authorized only by `ADMIN_TOKEN`, `MCP_TOKEN`, or an MCP key are not browser cookie requests and do not use this check.
+Every browser-reachable mutation checks `Origin`, including open-admin mutations, login, logout, password set, setup-code submit, passkey routes, `/oauth/authorize` POST, and consent. The Origin must match an allowed host. A missing Origin on those requests is rejected. `POST /oauth/token` and `POST /oauth/register` are server-to-server and are exempt from the Origin check. Requests authorized only by `ADMIN_TOKEN`, `MCP_TOKEN`, or an MCP key are not browser cookie requests and do not use this check.
 
-Allowed hosts: loopback names, the Public URL host, and hosts listed in `OPEN_MCP_ALLOWED_HOSTS`. A request whose `Host` is outside that list is rejected with 400 before auth. With trust proxy on, the forwarded host must also be on the list.
+Allowed hosts: loopback names, `host.docker.internal`, the Public URL host, the host registered by setup or deploy, and hosts listed in `OPEN_MCP_ALLOWED_HOSTS`. A request whose `Host` is outside that list is rejected with 400 before auth. Forwarded host headers are ignored while trust proxy is off. With trust proxy on, the forwarded host must also be on the list.
 
-The session cookie sets `Secure` when the browser request is HTTPS, including when trust proxy reports HTTPS.
+The session cookie sets `Secure` when the allowed origin for the request `Host` is HTTPS. A Serve-style proxy test sends `Host: board.tailnet.example`, connects from loopback, and asserts the `Set-Cookie` header includes `Secure`.
 
 ### 5.3 Keys and secrets
 
@@ -677,13 +675,13 @@ UI: Settings → Audit log. Filters: Space, actor, action, entity type, date ran
 
 Retention: default 180 days, editable in Settings → Delivery next to delivery-log retention. A daily sweep deletes older rows. Minimum 7 days, maximum 3650.
 
-REST: `GET /api/audit?space=&actor=&action=&entity=&from=&to=&cursor=&limit=` **new**, admin only. `limit` defaults to 50 and caps at 100. An admin session may pass `space`, including `board`, or omit it to see every scope.
+REST: `GET /api/audit?actor=&action=&entity=&from=&to=&cursor=&limit=` **new**, admin only. `limit` defaults to 50 and caps at 100. The Space comes from `X-Open-MCP-Space`. The value `board` is allowed only on this route. Omitting the header returns rows from every scope.
 
 MCP: `list_admin_audit` **new**, same filters, admin only, cursor pagination.
 
 ### 5.5 Danger zone
 
-Export is admin-only. `GET /api/board/export?scope=space|board&space_id=` and MCP `export_board` reject an `omcp_` key with `admin_required`. A key that needs its records uses list and search, which are filtered by Space, project, and label.
+Export is admin-only. `GET /api/board/export?scope=space|board` takes the Space from `X-Open-MCP-Space` when scope is `space`. MCP `export_board` uses `space`. Both reject an `omcp_` key with `admin_required`. A key that needs its records uses list and search, which are filtered by Space, project, and label.
 
 Included: format version, exported time, scope, Space ids and names, projects, labels, groups and rosters, members without webhook secrets, records including archived, comments and activity, global hook names and URLs and label filters without secrets, key metadata (id, label, note, prefix, fingerprint, status, member id, Space, access, project ids, label names, created, last used) without hashes or secrets, non-secret settings (Public URL, timezone, LAN HTTP flag, delivery limits, retention). A Space export includes only that Space's rows. A Board export includes every Space.
 
@@ -704,7 +702,9 @@ Import, `POST /api/board/import` extended, MCP `import_board`:
 - Backup restore is replace, not merge. Section 5.12.
 - Scope: a Space import writes only into the Space named in the request. Ids that already exist in another Space are rejected. A Board import may create missing Spaces.
 - Import and restore suppress per-record webhooks. They emit one `import.completed` or `restore.completed` event for that Space after commit.
-- On the phone, export and backup download use the browser download of the admin response. Import and restore use a file picker. The phone shows the dry-run preview before the confirm.
+- On the phone, export and backup download use the browser download of the admin response. Import uses a file picker. Restore on a fresh install uses the admin upload route in section 5.12, then the preview. The phone shows the dry-run preview before the confirm.
+- A replace restore keeps keys that are revoked now, even if the backup has them active. Revocation is a security action taken after the backup, and restoring the old row would undo it. The preview lists those keys as "stays revoked".
+- Pending deliveries inside a backup are restored as `held`. They are not sent until an admin replays them.
 
 Reset accepts `scope=space` or `scope=board`.
 
@@ -740,7 +740,7 @@ MCP tools that do not belong in the Web UI stay: `pickup`, `briefing`, `recall`,
 
 Every MCP tool description states that results are limited to the caller's Space. Admin-token MCP calls accept `space`. An `omcp_` key that passes a different `space` receives the not-found error in section 5.11. Key scope requirements are the matrix in section 5.11.
 
-REST routes accept `space_id` on create and `space` on list. A key's REST calls are scoped the same way as its MCP calls. The Web UI uses the admin session and the Space switcher.
+Every Space-scoped admin REST route takes the Space from one header, `X-Open-MCP-Space`. It does not take `space` or `space_id` query or body fields. A missing header returns `space_required`. MCP admin calls use the `space` argument only. A key ignores both and uses its own Space. The Web UI sends the switcher's Space in that header. The audit list may send `X-Open-MCP-Space: board`. No other route accepts `board`.
 
 ### 5.8 Data migration
 
@@ -756,7 +756,8 @@ Each migration is idempotent and runs inside one transaction. Before the first p
 - `admin_audit_log`, with Board-wide rows using scope `board`
 - `admin_sessions`, `admin_password` hash row, optional `admin_passkeys`
 - `labels` registry, backfilled per Space from distinct record tags and subscription labels
-- `board_settings` keys: `public_url`, `timezone`, `first_run`, `install_kind`, `audit_retention_days`, `delivery_retention_days`, `backup_interval`, `backup_retention`, `backup_mirror_dir`
+- `board_settings` keys: `public_url`, `timezone`, `first_run`, `install_kind`, `open_admin_disabled`, `hook_key_saved`, `audit_retention_days`, `delivery_retention_days`, `backup_interval`, `backup_retention`, `backup_mirror_dir`
+- The first v2 migration writes `install_kind` when it is missing: `fresh` if the database had no Board rows before that migration, otherwise `upgrade`
 - `MCP_TOKEN`, when set, is bound to `OPEN_MCP_MCP_TOKEN_SPACE`, defaulting to `spc_default`. It is not Board-wide. Unsetting `MCP_TOKEN` disables it
 - Permanent-delete support does not need a column. Archive continues to use `trashed_at`
 - Key fingerprint is computed on read from the stored hash. No new secret column
@@ -798,9 +799,10 @@ Isolation:
 - Records, members, groups, projects, labels, member hooks, group hooks, global hooks, keys, delivery rows, and audit rows each store exactly one `space_id`.
 - An `omcp_` key is bound to one Space at creation. Every `/mcp` tool and every REST route called with that key adds `space_id = key.space_id` to the query. The client cannot widen that scope.
 - An id that exists in another Space returns HTTP 404 with `{ "error": "not_found", "code": "not_found" }`. The body does not say the id exists elsewhere. MCP returns JSON-RPC error `-32004`, message `Not found.`
-- The admin session and `ADMIN_TOKEN` can see every Space. A Space-scoped admin read or write that omits `space` returns HTTP 400 `{ "error": "Space required.", "code": "space_required" }` or MCP `-32602` with the same message and `data.code` `space_required`. Board-wide admin routes, including Space list, backup list, password, and settings, do not take `space`.
-- Writing into a Space requires the admin switcher to be on that Space, or an explicit `space` that matches the target. There is no silent cross-Space write.
-- A request from one Space to another creates a Space-lead request. The target Space lead accepts or declines it. Accepting creates the record in the target Space. Declining creates nothing. The source Space cannot assign a member who belongs to another Space.
+- The admin session and `ADMIN_TOKEN` can see every Space. A Space-scoped admin REST call that omits `X-Open-MCP-Space` returns HTTP 400 `{ "error": "Space required.", "code": "space_required" }`. A Space-scoped admin MCP call that omits `space` returns `-32602` with the same message and `data.code` `space_required`. Board-wide admin routes, including Space list, backup list, password, and settings, do not take the Space header.
+- Writing into a Space requires the admin header `X-Open-MCP-Space` to match that Space. There is no silent cross-Space write.
+- v2 has no cross-Space request workflow. Only an explicit admin copy moves a record into another Space: `POST /api/board/:id/copy` with `X-Open-MCP-Space` set to the source and body `target_space_id`. The copy gets a new id in the target Space. The source record stays. Confirm: "Copy record Fix login redirect to Space Work? The original stays in Personal." A later design may add requests, and that design must include owner approval.
+- Project and label restrictions apply to record reads, changes, comments, links, subtasks, SSE events, and conflict responses. A restricted key does not receive a 409 body for a record outside its scope. That case returns 404.
 - MCP admin calls authenticate with `ADMIN_TOKEN` and pass `space`. `MCP_TOKEN` is bound to one Space and behaves like a write key for that Space. It cannot pass a different `space`. A normal key that passes `space` equal to its own Space is accepted. A normal key that passes any other `space` receives `-32004`.
 - An OAuth access token and its pending authorization code are bound to one Space when the operator approves consent. The consent screen names that Space. The token then follows the same Space and scope rules as an `omcp_` key.
 - Assignee, group, project, parent, links, watchers, and a key's bound member must belong to the same Space as the row. The database enforces this with composite foreign keys. The API also checks before write and returns 404 for a cross-Space id.
@@ -837,8 +839,10 @@ Scope matrix. "read" means `read` or `write`. "write" means `write` only. "admin
 | `GET /api/board`, `GET /api/board/:id`, `GET /api/board/:id/activity`, `GET /api/board/:id/links`, `GET /api/board/:id/subtasks`, `GET /api/directory`, `GET /api/groups`, `GET /api/groups/:id/members`, `GET /api/projects`, `GET /api/labels`, `GET /api/changes`, `GET /api/settings`, `GET /api/events` | read |
 | `create_note`, `update_note`, `append_to_note`, `add_to_named_note`, `capture`, `leave_handoff`, `claim`, `complete`, `reopen_note`, `add_comment`, `set_project`, `set_tags`, `add_watcher`, `remove_watcher`, `link_records`, `unlink_records`, `delete_note`, `restore_note`, `bulk_update_notes`, `open_daily_note` | write |
 | `POST /api/board`, `PATCH /api/board/:id`, `POST /api/board/:id/comment`, `POST /api/board/:id/reopen`, `POST /api/board/:id/links`, `POST /api/board/:id/unlink`, `POST /api/board/:id/trash`, `POST /api/board/:id/restore`, `POST /api/board/bulk` | write |
-| `GET /api/health`, `GET /api/config`, `POST /api/auth/login`, `POST /api/auth/logout`, `POST /api/auth/password`, `GET /oauth/authorize`, `POST /oauth/authorize`, `POST /oauth/token`, `POST /oauth/register`, `GET /.well-known/oauth-protected-resource`, `GET /.well-known/oauth-authorization-server` | public or session, not a key scope |
-| `GET /api/keys`, `POST /api/keys`, `PATCH /api/keys/:id`, `POST /api/keys/:id/revoke`, `DELETE /api/keys/:id`, `POST /api/keys/:id/rotate`, `POST /api/connect/test`, `GET /api/directory/:id/delete-preview`, `POST /api/directory`, `PATCH /api/directory/:id`, `DELETE /api/directory/:id`, `POST /api/directory/owner`, `POST /api/directory/:id/ping`, `POST /api/groups`, `PATCH /api/groups/:id`, `DELETE /api/groups/:id`, `POST /api/groups/:id/members`, `DELETE /api/groups/:id/members/:memberId`, `POST /api/projects`, `PATCH /api/projects/:id`, `POST /api/projects/:id/archive`, `POST /api/projects/:id/restore`, `POST /api/labels`, `PATCH /api/labels/:name`, `DELETE /api/labels/:name`, `POST /api/hooks`, `PATCH /api/hooks/:id`, `DELETE /api/hooks/:id`, `POST /api/webhooks/deliveries/:id/retry`, `POST /api/webhooks/deliveries/replay-failed`, `PATCH /api/settings`, `POST /api/webhooks/revoke-grandfathered-lan-http`, `GET /api/spaces`, `POST /api/spaces`, `PATCH /api/spaces/:id`, `GET /api/spaces/:id/delete-preview`, `DELETE /api/spaces/:id`, `GET /api/backups`, `POST /api/backups`, `GET /api/backups/:id/download`, `POST /api/backups/:id/restore`, `DELETE /api/backups/:id`, `POST /api/board/reset`, `GET /api/sessions`, `DELETE /api/sessions`, `DELETE /api/sessions/:id` | admin |
+| `GET /api/health`, `GET /api/config`, `POST /api/auth/login`, `POST /api/auth/logout`, `POST /api/auth/setup-code`, `POST /api/auth/passkey/login/options`, `POST /api/auth/passkey/login`, `GET /oauth/authorize`, `POST /oauth/authorize`, `POST /oauth/token`, `POST /oauth/register`, `GET /.well-known/oauth-protected-resource`, `GET /.well-known/oauth-authorization-server` | public, not a key scope |
+| `POST /api/auth/password` | open-admin setup, a valid setup code, or an admin session when changing an existing password |
+| `POST /api/auth/passkey/register/options`, `POST /api/auth/passkey/register`, `GET /api/first-run`, `PATCH /api/first-run` | admin session |
+| `GET /api/keys`, `POST /api/keys`, `PATCH /api/keys/:id`, `POST /api/keys/:id/revoke`, `DELETE /api/keys/:id`, `POST /api/keys/:id/rotate`, `POST /api/connect/test`, `GET /api/directory/:id/delete-preview`, `POST /api/directory`, `PATCH /api/directory/:id`, `DELETE /api/directory/:id`, `POST /api/directory/owner`, `POST /api/directory/:id/ping`, `POST /api/groups`, `PATCH /api/groups/:id`, `DELETE /api/groups/:id`, `POST /api/groups/:id/members`, `DELETE /api/groups/:id/members/:memberId`, `POST /api/projects`, `PATCH /api/projects/:id`, `POST /api/projects/:id/archive`, `POST /api/projects/:id/restore`, `POST /api/labels`, `PATCH /api/labels/:name`, `DELETE /api/labels/:name`, `POST /api/hooks`, `PATCH /api/hooks/:id`, `DELETE /api/hooks/:id`, `POST /api/webhooks/deliveries/:id/retry`, `POST /api/webhooks/deliveries/replay-failed`, `PATCH /api/settings`, `POST /api/webhooks/revoke-grandfathered-lan-http`, `GET /api/spaces`, `POST /api/spaces`, `PATCH /api/spaces/:id`, `GET /api/spaces/:id/delete-preview`, `DELETE /api/spaces/:id`, `GET /api/backups`, `POST /api/backups`, `GET /api/backups/:id/download`, `POST /api/backups/:id/restore`, `DELETE /api/backups/:id`, `POST /api/backups/upload`, `POST /api/board/:id/copy`, `POST /api/board/reset`, `GET /api/sessions`, `DELETE /api/sessions`, `DELETE /api/sessions/:id` | admin |
 | `export_board`, `import_board`, `purge_note`, `list_admin_audit`, `list_webhook_deliveries`, `list_global_webhooks`, `preview_delete_directory_member`, `test_directory_webhook`, `test_group_webhook`, `test_global_webhook`, `sweep_overdue` | admin |
 | `GET /api/board/export`, `POST /api/board/import`, `DELETE /api/board/:id`, `GET /api/audit`, `GET /api/webhooks/deliveries`, `GET /api/hooks`, `POST /api/directory/:id/test-webhook`, `POST /api/groups/:id/test-webhook`, `POST /api/hooks/:id/test`, `POST /api/board/sweep-overdue` | admin |
 | `create_directory_member`, `update_directory_member`, `delete_directory_member`, `create_group`, `update_group`, `delete_group`, `add_group_member`, `remove_group_member`, `create_project`, `update_project`, `archive_project`, `restore_project`, `create_label`, `rename_label`, `delete_label`, `create_global_webhook`, `update_global_webhook`, `delete_global_webhook`, `retry_webhook_delivery`, `replay_failed_webhook_deliveries`, `revoke_grandfathered_lan_http`, `update_settings`, `create_api_key`, `update_api_key`, `revoke_api_key`, `delete_api_key`, `rotate_api_key` | admin |
@@ -859,16 +863,18 @@ Settings → Backups:
 - Retention is per backup type and per Space. Scheduled and manual backups keep the newest 14 by default. `pre_restore` backups keep the newest 7. `pre_reset`, `pre_delete`, and `pre_migration` backups are protected and are not removed by retention. An admin can delete a protected backup only with the confirm "Delete protected backup from <time>? Restore will no longer be able to use this file."
 - Storage: `backups/` under `PGLITE_DATA_DIR` for embedded mode, or `OPEN_MCP_BACKUP_DIR` when set. Postgres installs use the same directory. Optional second location: `OPEN_MCP_BACKUP_MIRROR_DIR`, a filesystem path such as a mounted NAS directory. After a successful local write, Board copies the encrypted file there. A mirror failure marks the backup warning in Settings and does not delete the local file. The directory is not served as static files. Download goes through an admin route.
 - Public exports stay redacted. A backup is an encrypted full snapshot. It includes key hashes, webhook Bearer secrets, and HMAC secrets, still encrypted at rest inside the snapshot, plus the Space data. It excludes the admin password hash, session rows, `ADMIN_TOKEN`, and `MCP_TOKEN`.
-- Encryption: AES-256-GCM. The key is HKDF-SHA256 of `OPEN_MCP_HOOK_KEY` with info `open-mcp-backup-v1`. The file stores the nonce and auth tag. If `OPEN_MCP_HOOK_KEY` is lost, backups cannot be decrypted. Settings says to keep that key with the backup location. Restore with the wrong key fails and writes nothing.
+- Encryption: AES-256-GCM. The key is HKDF-SHA256 of `OPEN_MCP_HOOK_KEY` with info `open-mcp-backup-v1`. The file stores the nonce, auth tag, and `key_id`, the first 8 hex characters of SHA-256 of the hook key. A later rotation can keep the previous key in `OPEN_MCP_HOOK_KEY_PREVIOUS` so older backups still decrypt. If the matching key is lost, that backup cannot be decrypted. Settings tells the operator to store `OPEN_MCP_HOOK_KEY` separately from the backups, for example in a password manager. Setup and first run require a confirmation that the key was saved. Restore with the wrong key fails and writes nothing.
+- Full backups are refused while the built-in development fallback key `open-mcp-local-dev-hook-encryption-key` is in use. Settings shows "Set OPEN_MCP_HOOK_KEY before backing up."
 - Every backup is taken from one consistent snapshot: a single database transaction at repeatable-read, or the PGlite equivalent, so a backup never mixes rows from before and after a concurrent write.
 - The list shows time, scope, reason (`scheduled`, `manual`, `pre_reset`, `pre_delete`, `pre_migration`, `pre_restore`), size, and protected or not.
-- Actions: Download, Restore, Delete. Restore runs a dry-run preview first. If the preview's following `pre_restore` backup fails, restore aborts. Restore replaces the target scope. It does not merge. A Space restore replaces that Space. A Board restore replaces every Space.
+- Actions: Download, Restore, Delete. Restore runs a dry-run preview first. If the preview's following `pre_restore` backup fails, restore aborts. Restore replaces the target scope. It does not merge. A Space restore replaces that Space. A Board restore replaces every Space. Current key revocations stay revoked. Restored pending deliveries are stored as `held`.
+- Phone restore on a fresh install: `POST /api/backups/upload` accepts the file from the picker, stores it in the backup list, and returns a preview id. Nothing is applied until the admin confirms the preview.
 - If a deleted Space's slug was reused, Space restore stops until the operator renames the Space that now holds the slug.
 - Reset, Space delete, and restore abort when their pre-backup fails.
 - Failure: the backup row is marked failed, Settings shows "Backup failed" with the time and a short error, and the audit log records `backup_failed`. The Board keeps serving. The next interval tries again.
 - CLI restore, for when the server will not start: `pnpm run restore -- --file <backup>`. It requires `OPEN_MCP_HOOK_KEY`, refuses to run while the server holds the data directory, decrypts, shows the preview counts, and restores only with `--yes`. This path is tested in CI with the server stopped.
 
-Routes, all admin and **new**: `GET /api/backups`, `POST /api/backups`, `GET /api/backups/:id/download`, `POST /api/backups/:id/restore?dry_run=1`, `DELETE /api/backups/:id`. MCP: `list_backups`, `create_backup`, `restore_backup`, `delete_backup`, admin token only. `restore_backup` is described as destructive.
+Routes, all admin and **new**: `GET /api/backups`, `POST /api/backups`, `POST /api/backups/upload`, `GET /api/backups/:id/download`, `POST /api/backups/:id/restore?dry_run=1`, `DELETE /api/backups/:id`. MCP: `list_backups`, `create_backup`, `restore_backup`, `delete_backup`, admin token only. `restore_backup` is described as destructive.
 
 ### 5.13 Upgrade failure
 
@@ -969,19 +975,19 @@ Import with the same version and different content is a conflict, section 5.5. I
 
 PRs land on `dev` in this order. Each PR leaves `dev` deployable. A second Space cannot be created until Space enforcement is on `dev`.
 
-1. PGlite transaction serialization and unique-name unassign. No schema change that older code cannot read.
-2. Space schema, default Space backfill, composite foreign keys, and Space filters on queries, SSE, search, counts, and sweeps. The UI still shows one Space. Add Space stays disabled.
-3. Admin password hash, server-side sessions, Origin and host checks, and the open-admin to password path.
+1. PGlite transaction serialization, unique-name unassign, encrypted backups, the pre-migration backup, and CLI restore. No later migration PR lands before this backup path exists.
+2. Space schema, default Space backfill, composite foreign keys, and Space filters on queries, SSE, search, counts, and sweeps. The current UI keeps working on the default Space through an adapter that supplies the default Space when the old UI sends no Space header. Add Space stays disabled. The pre-migration backup from PR 1 runs before this schema change.
+3. Admin password hash, server-side sessions, Origin and host checks, setup code, and the open-admin to password path.
 4. Key scopes, admin-only export, import, and purge, and the CI check that every route and tool has a scope.
 5. Record versions, 409 conflicts, and atomic claim. Existing bots start receiving the conflict error.
-6. Encrypted backups, retention, mirror path, and CLI restore.
+6. Backup retention UI, mirror path, and phone upload. The encrypted format itself already shipped in PR 1.
 7. Webhook Space payload, HMAC default and overlap, fair per-Space queues, and delivery Space checks.
-8. v2 screens, first run, pagination, mobile standards, and PWA cleanup. Add Space turns on.
+8. v2 screens, first run, pagination, mobile standards, and PWA cleanup. Add Space turns on. The default-Space adapter is removed.
 9. Documentation pass if any earlier PR left a doc gap. Each earlier PR still updates the docs it changes.
 
-Rollback after a successful upgrade: export or back up with the new version first if those writes must be kept. Then stop the server, restore the pre-migration backup with `pnpm run restore`, and start the previous version. Writes made after migration are not in the pre-migration backup. If the new version still starts, prefer a forward fix.
+Rollback after a successful upgrade: export or back up with the new version first if those writes must be kept. Stop the server. Run `pnpm run restore -- --file <pre-migration backup> --yes`. Restore replaces the database with the snapshot, including the `schema_migrations` rows that were current when the backup was taken. Start the previous Board version. That version sees its original migration history and does not re-run migrations it already applied. Writes made after migration are not in the pre-migration backup. CI tests this full rollback: migrate, write a row, restore the pre-migration backup, start the previous version, and assert the new row is gone and the old version serves the restored data. If the new version still starts, prefer a forward fix.
 
-Docs updated by the PRs that change the behavior: `README.md`, `AGENTS.md`, `docs/SKILL.md`, `scripts/setup.mjs`, `.env.example`, and MCP tool descriptions. They cover Spaces, key scopes, `expected_version`, admin password and recovery, `MCP_TOKEN` Space binding, encrypted backups, and CLI restore. Setup writes `install_kind=fresh` and the initial first-run state.
+Docs updated by the PRs that change the behavior: `README.md`, `AGENTS.md`, `docs/SKILL.md`, `scripts/setup.mjs`, `.env.example`, and MCP tool descriptions. They cover Spaces, key scopes, `expected_version`, admin password, setup code, and recovery, `MCP_TOKEN` Space binding, encrypted backups, hook-key storage, and CLI restore. Setup writes `install_kind=fresh` only for an empty database.
 
 ### 5.18 Webhooks per Space
 
@@ -989,8 +995,10 @@ Docs updated by the PRs that change the behavior: `README.md`, `AGENTS.md`, `doc
 - Delivery routes are stored with `space_id`. Send, retry, and replay check that the delivery and the destination hook still share that Space. A mismatch marks the delivery dead with reason `space_mismatch`.
 - Space delete and Space reset cancel in-flight retries for that Space before deleting rows.
 - Import and restore suppress per-record webhooks and emit one completion event.
-- Deleting a label that was a hook's last include or last exclude disables the hook and shows a warning. Delivery does not widen.
-- New hooks get an HMAC secret by default. Rotation keeps the previous secret valid for 24 hours. Both signatures are accepted during that window. After 24 hours only the new secret verifies.
+- Deleting a label that was a hook's last include or last exclude disables the hook, cancels its queued deliveries, and shows a warning. Delivery does not widen.
+- New hooks get an HMAC secret by default. During the 24-hour overlap after rotation, Board sends two signatures over the same timestamp and body. `X-Open-MCP-Signature` is `t=<unix>,v1=<hex>` using the new secret. `X-Open-MCP-Signature-Previous` is `t=<unix>,v1=<hex>` using the previous secret, with the same `t`. Receivers accept either header. When the overlap ends, Board stops sending `X-Open-MCP-Signature-Previous`.
+- Disabling or deleting a hook cancels its queued deliveries. A delivery whose destination is missing or disabled is marked dead with reason `destination_unavailable`.
+- The environment firehose `OPEN_MCP_WEBHOOK_URL` is an explicit exception to per-Space hook rows. It receives events from the default Space only.
 - The delivery queue is fair across Spaces. Each Space has its own queue, and the worker takes one due delivery from each Space in turn. One Space cannot starve another.
 
 ## 6. Mobile design standards
@@ -1094,16 +1102,17 @@ At iPhone SE and iPhone 15 Pro Max, and a desktop viewport for the unchanged des
 - XSS: the payload corpus in section 5.15 is stored, rendered, exported, and placed in a webhook body. Rendered HTML matches the allowlist. Export and webhook bodies contain the raw source and no script execution path on the Board origin.
 - Concurrency: stale `If-Match` returns 409 with the current record. MCP stale `expected_version` returns `-32009`. Two claims on one open record: one succeeds, the other receives the claim conflict. Bulk update reports per-id conflicts and does not apply the conflicting ids.
 - Time: date-only due dates, DST gap and overlap, and overdue agreement between the API, the Overdue chip, and a webhook payload.
-- Backups: scheduled backup appears in the list, secrets are absent from the file, restore preview writes nothing, restore writes a backup first, a failed backup writes Settings state and an audit row. Pre-migration and pre-reset backups appear in the same list.
+- Backups: scheduled backup appears in the list. The encrypted file exposes no key hash, webhook secret, or record body. A decrypted restore brings back key hashes and hook secrets. Restore preview writes nothing. Restore writes a backup first. A key revoked after the backup stays revoked. Restored pending deliveries are `held`. A failed backup writes Settings state and an audit row. Pre-migration and pre-reset backups appear in the same list. Full backup is refused while the development fallback hook key is in use.
 - Migration failure: a forced failing migration rolls back, the process exits non-zero, and the schema version stays at the previous migration.
+- Rollback: after a successful migration, restore the pre-migration backup, start the previous version, and assert the original migration history and data.
 - Playwright desktop: each journey in section 2 that a browser can perform, including first run, key create and rotate, member remove, archive and restore, danger-zone dry run, Space create, conflict dialog, and backup restore preview.
 - Playwright iPhone SE and 15 Pro Max: section 6.5, plus first run, bottom bar, record sheet, bulk select mode, compact insecure banner, and the Space switcher once a second Space exists.
 - First-run E2E: setup-seeded database, open admin, set password from the phone viewport, confirm timezone, rename or add a Space, add bot, create key, copy is available, test connection against the test server, land on Work. Second run: reload resumes. Skip lands on Work. Restart from Settings returns to step A.
 - Dead-button crawl: every button, tab, chip, and link on Work, Members, Connect, Settings, first run, and login either changes state, navigates, or is disabled with a visible reason.
-- CI: typecheck, unit tests, build, Playwright. A v2 PR is not ready until those pass. Security tests are part of CI acceptance: Space isolation, scope denial, unlisted route denial, CSRF Origin, host allowlist, XSS corpus, backup encryption and wrong-key restore, CLI restore with the server stopped, open-admin to password, session expiry, and rate-limit 429.
+- CI: typecheck, unit tests, build, Playwright. A v2 PR is not ready until those pass. Security tests are part of CI acceptance: Space isolation, scope denial, unlisted route denial, CSRF Origin, host allowlist, Serve-style proxy Secure cookie, local-request detection, recovery that does not reopen admin, XSS corpus, encrypted backup opacity, decrypted restore of keys and hooks, CLI restore with the server stopped, full rollback to the previous version, open-admin to password, session expiry, and rate-limit 429.
 - Adversarial cases: cross-Space assignee and link, admin call with no Space, `MCP_TOKEN` used against another Space, label delete that would widen a key or a hook, import over 20 MB, restore when the slug was reused, webhook retry after Space delete, and a phone download and upload of a backup.
 - PWA tests: logout clears memory and SSE, drafts stay inside their Space, old caches are deleted on update, a second phone drops to login after the password is saved, and a push subscription is removed on sign-out.
-- First-run E2E uses a database that setup seeded, and still shows the wizard because `install_kind` is `fresh`. An upgraded database does not show the wizard.
+- First-run E2E uses a database that was empty before setup, and still shows the wizard because `install_kind` is `fresh`. Rerunning setup on that database does not restart onboarding after first run is done. An upgraded database does not show the wizard.
 
 ---
 
@@ -1176,7 +1185,7 @@ The changelog below records the passes. Each finding was resolved in the body be
 
 ### Open questions for the owner
 
-None. Decisions that could have been questions are recorded in the body: UI Public URL overrides environment, the UI password hash overrides `ADMIN_PASSWORD`, backups are encrypted with a key derived from `OPEN_MCP_HOOK_KEY`, public exports stay redacted, backup restore replaces and export import merges, the default Space cannot be deleted, `MCP_TOKEN` is bound to one Space, web push is a later phase, projects are archived and kept, permanent record delete is allowed only from Archived, record images are not rendered, migrations are transactional with a pre-migration backup, and date-only due dates store the original date.
+None. Decisions that could have been questions are recorded in the body: UI Public URL overrides environment, the UI password hash overrides `ADMIN_PASSWORD`, backups are encrypted with a key derived from `OPEN_MCP_HOOK_KEY` and that key is stored separately from the backups, public exports stay redacted, backup restore replaces and keeps current key revocations, export import merges, the default Space cannot be deleted, `MCP_TOKEN` is bound to one Space, cross-Space copy is an explicit admin action, web push is a later phase, projects are archived and kept, permanent record delete is allowed only from Archived, record images are not rendered, migrations are transactional with a pre-migration backup, and date-only due dates store the original date.
 
 ---
 
@@ -1325,3 +1334,43 @@ Found:
 - Backup key loss, slug reuse on Space restore, and CLI restore with the server stopped needed explicit failure behavior.
 
 Resolved: section 1.6 sends the page secret once and does not store it. The banner may grow so the button fits. Add Space stays in Settings and first run. Date-only values store the original date. Section 5.17 defines rollback and the lost-write warning. Section 5.12 defines key loss, slug reuse, and CLI restore. No open question remained that the plan could decide.
+
+### Pass 12 — review pass 3 items
+
+Found:
+
+- Schema migrations in PRs 2 through 5 landed before encrypted backups.
+- The phone endpoint chooser could fall back to a request origin that the host allowlist rejects.
+- Recovery could reopen admin, and Serve requests from loopback could count as local.
+- The backup key guidance stored the key beside the backups.
+- Replace restore could revive revoked keys and replay pending deliveries.
+- Space-lead requests had no schema or approval path.
+- The scope table mixed public and session routes, and Space selection used more than one parameter.
+- A duplicate first-run wizard remained, and setup could mark an upgrade as fresh.
+- HMAC overlap did not say that Board sends both signatures.
+
+Resolved: sections 1.3, 1.6, 2.1, 2.10, 2.11, 2.12, 3.4, 3.7, 3.8, 3.9, 5.1, 5.2, 5.5, 5.7, 5.8, 5.11, 5.12, 5.17, 5.18, and 7.4.
+
+### Pass 13 — contradictions after those edits
+
+Found:
+
+- Audit and export still selected a Space with query parameters after the plan chose one header.
+- Section 5.11 still described the omitted Space as `space` on REST.
+- First-run skip still treated loopback as enough to skip the password.
+- Label delete disabled a hook but did not say its queued deliveries are cancelled.
+- The duplicate wizard removal left the next heading attached to the previous paragraph.
+
+Resolved: audit and export use `X-Open-MCP-Space`. REST omission refers to that header. Skip requires a password. Label delete cancels queued deliveries. The heading spacing is restored.
+
+### Pass 14 — restore, rollback, and host edges
+
+Found:
+
+- Rollback had to restore the original migration history, not only the data.
+- A phone on a fresh install needed an upload route before restore preview.
+- The development fallback hook key had to block full backups.
+- `board` had to stay limited to the audit table and the audit list.
+- Project and label restrictions had to cover conflict responses, or a 409 could leak a record outside the key's scope.
+
+Resolved: section 5.17 restores `schema_migrations` and requires a full rollback test. Section 5.12 adds upload-and-preview and refuses the fallback key. Section 5.11 limits `board` to audit and returns 404 for an out-of-scope conflict. No open question remained that the plan could decide.
