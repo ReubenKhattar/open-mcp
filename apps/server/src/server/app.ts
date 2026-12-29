@@ -79,6 +79,7 @@ export async function createOpenMcpApp(
     hookSecret: config.hookSecret,
     globalWebhookUrl: config.globalWebhookUrl,
     allowLanHttp: config.allowLanHttp,
+    revokeGrandfatheredLanHttp: config.revokeGrandfatheredLanHttp,
     onChange: (event) => bus.emit(event.type, event.recordId),
   });
   if ((await notesStore.listMembers()).length === 0) {
@@ -1121,12 +1122,24 @@ ${adminSecret ? '<label>Admin Password<input type="password" name="password" req
 
   app.get("/api/settings", async (c) => c.json({ settings: await notesStore.getSettings() }));
 
+  app.post("/api/webhooks/revoke-grandfathered-lan-http", async (c) => {
+    try {
+      const result = await notesStore.revokeGrandfatheredLanHttp();
+      return c.json(result);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Failed to revoke grandfathered LAN HTTP" }, 400);
+    }
+  });
+
   app.patch("/api/settings", async (c) => {
     try {
       const body = (await c.req.json()) as Record<string, unknown>;
       const settings = await notesStore.updateSettings({
         ...(body.allowLanHttp !== undefined || body.allow_lan_http !== undefined
           ? { allowLanHttp: Boolean(body.allowLanHttp ?? body.allow_lan_http) }
+          : {}),
+        ...(body.revokeGrandfatheredLanHttp !== undefined || body.revoke_grandfathered_lan_http !== undefined
+          ? { revokeGrandfatheredLanHttp: Boolean(body.revokeGrandfatheredLanHttp ?? body.revoke_grandfathered_lan_http) }
           : {}),
         ...(body.webhookMaxAttempts !== undefined || body.webhook_max_attempts !== undefined
           ? { webhookMaxAttempts: Number(body.webhookMaxAttempts ?? body.webhook_max_attempts) }

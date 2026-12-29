@@ -38,9 +38,9 @@ describe("@open-mcp/tools-notes", () => {
     await db.close();
   });
 
-  it("registers all 58 expected MCP tools", () => {
+  it("registers all 59 expected MCP tools", () => {
     const names = registry.listDescriptors().map((t) => t.name).sort();
-    expect(names).toHaveLength(58);
+    expect(names).toHaveLength(59);
     const expected = [
       "add_comment",
       "add_group_member",
@@ -88,6 +88,7 @@ describe("@open-mcp/tools-notes", () => {
       "reopen_note",
       "restore_note",
       "retry_webhook_delivery",
+      "revoke_grandfathered_lan_http",
       "search_notes",
       "set_project",
       "set_tags",

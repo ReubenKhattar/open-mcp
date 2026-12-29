@@ -9,7 +9,10 @@ import {
   NOTES_MIGRATIONS,
   NotesStore,
   assertSafeWebhookDestination,
+  normalizeMemberWebhookUrl,
   normalizeWebhookUrl,
+  postWebhookJson,
+  setWebhookLookupForTests,
   signWebhookBody,
   verifyWebhookSignature,
 } from "../src/index.js";
@@ -292,9 +295,65 @@ describe("reliable Board queue, signatures, labels, and polling", () => {
     );
     expect(normalizeWebhookUrl("http://example.com/hook", { allowLanHttp: true })).toBeNull();
     expect(normalizeWebhookUrl("http://8.8.8.8/hook", { allowLanHttp: true })).toBeNull();
+    expect(normalizeWebhookUrl("http://0.0.0.0/hook", { allowLanHttp: true })).toBeNull();
+    expect(normalizeWebhookUrl("http://0.1.2.3/hook", { allowLanHttp: true })).toBeNull();
+    expect(normalizeWebhookUrl("https://0.0.0.0/hook")).toBeNull();
+    expect(normalizeWebhookUrl("http://[::]/hook", { allowLanHttp: true })).toBeNull();
+    expect(normalizeWebhookUrl("https://[::]/hook")).toBeNull();
+    expect(normalizeWebhookUrl("http://[::ffff:0.0.0.0]/hook", { allowLanHttp: true })).toBeNull();
+    expect(normalizeWebhookUrl("http://[::ffff:10.0.0.8]/hook")).toBeNull();
+    expect(normalizeWebhookUrl("http://[::ffff:10.0.0.8]/hook", { allowLanHttp: true })).toBeTruthy();
+    expect(normalizeMemberWebhookUrl("http://192.168.1.20/hook")).toBeNull();
+    expect(normalizeMemberWebhookUrl("http://192.168.1.20/hook", true)).toBe("http://192.168.1.20/hook");
 
     await expect(assertSafeWebhookDestination("http://127.0.0.1:9/ok")).resolves.toContain("127.0.0.1");
     await expect(assertSafeWebhookDestination("http://example.com/hook", { allowLanHttp: true })).rejects.toThrow();
+    await expect(assertSafeWebhookDestination("http://0.0.0.0/hook", { allowLanHttp: true })).rejects.toThrow();
+  });
+
+  it("pins the first validated DNS answer and ignores a later flipped resolution", async () => {
+    await withHookServer(async (port, received) => {
+      let calls = 0;
+      setWebhookLookupForTests(async () => {
+        calls += 1;
+        if (calls === 1) return [{ address: "127.0.0.1", family: 4 }];
+        return [{ address: "8.8.8.8", family: 4 }];
+      });
+      try {
+        const result = await postWebhookJson(
+          `http://pinned.local:${port}/pinned`,
+          "",
+          JSON.stringify({ ok: true }),
+          4000,
+          { urlPolicy: { allowLanHttp: true, grandfatherStoredLanHttp: false } },
+        );
+        expect(result.ok, result.text).toBe(true);
+        expect(received.length).toBe(1);
+        expect(calls).toBe(1);
+      } finally {
+        setWebhookLookupForTests();
+      }
+    });
+  });
+
+  it("flags grandfathered LAN HTTP targets and revokes them", async () => {
+    await store.updateSettings({ allowLanHttp: true, revokeGrandfatheredLanHttp: false });
+    const member = await store.createMember({
+      name: "Lan Bot",
+      handle: "lan-bot",
+      kind: "bot",
+      webhookUrl: "http://192.168.10.20:8787/hook",
+      upsert: true,
+    });
+    await store.updateSettings({ allowLanHttp: false });
+    const listed = await store.listMembers();
+    expect(listed.find((item) => item.id === member.id)?.lanHttpGrandfathered).toBe(true);
+
+    const revoked = await store.revokeGrandfatheredLanHttp();
+    expect(revoked.settings.revokeGrandfatheredLanHttp).toBe(true);
+    const after = await store.listMembers();
+    expect(after.find((item) => item.id === member.id)?.lanHttpGrandfathered).toBe(false);
+    await store.updateSettings({ revokeGrandfatheredLanHttp: false, allowLanHttp: false });
   });
 
   it("keeps old Bearer-only webhook configs working", async () => {

@@ -44,7 +44,7 @@ pnpm run setup -- --non-interactive --owner "Roob" --bot "Alfred" --bot-role "Ch
 
 - **Zero-config local run:** Works immediately on embedded PGlite with no database install. Set `DATABASE_URL` to switch to PostgreSQL automatically.
 - **Modular MCP architecture:** `@open-mcp/core` handles the HTTP JSON-RPC transport (protocol `2025-03-26` and `2024-11-05`, batching, CORS, optional SSE), pluggable tool modules, API keys, OAuth 2.1 + PKCE, rate limiting, and audit logs.
-- **Board module (`@open-mcp/tools-notes`):** 58 MCP tools covering Directory users/bots, notes, handoffs, optional assignment groups and rosters, projects, activity timeline, signed webhook delivery queue, label routing, changed-since polling, parent/subtask and dependency links, due dates/SLAs, search, daily notes, trash/restore, and JSON export/import.
+- **Board module (`@open-mcp/tools-notes`):** 59 MCP tools covering Directory users/bots, notes, handoffs, optional assignment groups and rosters, projects, activity timeline, signed webhook delivery queue, label routing, changed-since polling, parent/subtask and dependency links, due dates/SLAs, search, daily notes, trash/restore, and JSON export/import.
 - **Directory + webhook-first routing:** Onboard a user or bot in one step (name, handle, role, webhook URL, Bearer secret, optional HMAC signing secret, label subscriptions, event preferences). Records default to **Caller**, **Assigned To**, and optional **Watch List**. Create/assign/reassign/reopen notify the assignee and any Assignment Group roster; resolve/close/block/status/comments notify Caller and Watch List. Targets can also subscribe to record labels such as `for:local-agent`. The acting member never receives their own webhook. A target that matches more than one route still gets one delivery per event.
 - **Reliable webhook queue:** Deliveries are persisted before send. Failures (connection refused, timeout, 5xx, 429) retry with exponential backoff and jitter until the configured attempt/age limit, then become dead. The queue survives restart. Delivery is **at-least-once**; order per target is best-effort. Receivers should drop duplicate `X-Open-MCP-Delivery` ids.
 - **Webhook Delivery Log:** Every delivery is recorded with status (`pending` / `retrying` / `delivered` / `dead`), attempt count, next attempt time, last error, delivery id, and event id. Replay a single delivery or all failed deliveries for a target.
@@ -115,6 +115,7 @@ Keep the new module's public name distinct from `open-mcp` and from Board.
 | `OPEN_MCP_WEBHOOK_RETRY_MS` | `500` | Base delay for exponential backoff with jitter |
 | `OPEN_MCP_WEBHOOK_MAX_AGE_MS` | `86400000` | Max age of a queued delivery before it is marked dead |
 | `OPEN_MCP_ALLOW_LAN_HTTP` | `false` | Allow plain HTTP webhook targets on RFC1918, link-local, `.local`, and `host.docker.internal`. Loopback HTTP is always allowed. Public hosts still require HTTPS. |
+| `OPEN_MCP_REVOKE_GRANDFATHERED_LAN_HTTP` | `false` | Stop delivering to already-stored LAN HTTP targets after LAN HTTP is turned off. Default keeps those grandfathered targets working. |
 | `ADMIN_PASSWORD` / `ADMIN_TOKEN` | *(unset)* | Web UI & admin API protection. Optional on loopback; required when `HOST` is not `127.0.0.1`, `::1`, or `localhost`. |
 | `DEFAULT_PROJECT` | `Inbox` | Default project name when omitted |
 | `ALLOW_QUERY_TOKEN` | `false` | Set to `true` to allow `?token=` auth on `/mcp` |
@@ -154,7 +155,8 @@ Use this when a self-hosted agent on the same LAN shares Board with cloud agents
    - Reject timestamps older than **5 minutes**. Bearer auth can be used together with signatures.
 3. **Drop duplicates.** Every delivery includes stable `X-Open-MCP-Delivery` and `X-Open-MCP-Event-Id` headers (also `delivery_id` / `event_id` in the JSON). The delivery id stays the same across retries.
 4. **Poll if the runtime was offline.** Call MCP `list_changes` or `GET /api/changes?cursor=...&assigned_to=...&label=for:local-agent`. Persist `next_cursor`. The cursor is sequence-based, so same-millisecond writes are not missed.
-5. **LAN HTTP is opt-in.** Loopback `http://127.0.0.1` is always allowed. Private LAN / Docker / `.local` HTTP requires `OPEN_MCP_ALLOW_LAN_HTTP=true` or the Directory setting. Public hosts still require HTTPS. Board re-resolves DNS at send time and refuses HTTP if the name resolves to a public address.
+5. **LAN HTTP is opt-in.** Loopback `http://127.0.0.1` is always allowed. Private LAN / Docker / `.local` HTTP requires `OPEN_MCP_ALLOW_LAN_HTTP=true` or the Directory setting. Public hosts still require HTTPS. Board resolves DNS once per send, pins the validated addresses, and refuses HTTP if the name resolves to a public address.
+6. **Grandfathered LAN HTTP.** Turning LAN HTTP off does not stop already-stored private HTTP targets. Those targets are marked `lan_http_grandfathered` / **LAN http – grandfathered**. Revoke them with `OPEN_MCP_REVOKE_GRANDFATHERED_LAN_HTTP=true`, the Directory toggle, `POST /api/webhooks/revoke-grandfathered-lan-http`, or MCP `revoke_grandfathered_lan_http`. Revoked deliveries become dead with reason `grandfathered_lan_http_revoked`.
 
 Node verification:
 

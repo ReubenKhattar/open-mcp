@@ -133,6 +133,47 @@ test.describe("Board reliable queue UX", () => {
       await page.locator(".card").filter({ has: page.getByRole("heading", { name: "LAN webhook settings" }) }).screenshot({
         path: "/opt/cursor/artifacts/lan-http-setting-dark.png",
       });
+
+      await json(origin, "/api/settings", { method: "PATCH", body: JSON.stringify({ allowLanHttp: true, revokeGrandfatheredLanHttp: false }) });
+      const lan = await json(origin, "/api/directory", {
+        method: "POST",
+        body: JSON.stringify({
+          name: "Grandfathered Runtime",
+          handle: "grandfathered-runtime",
+          kind: "bot",
+          webhookUrl: "http://192.168.10.20:8787/hook",
+          upsert: true,
+        }),
+      });
+      expect(lan.res.ok).toBeTruthy();
+      await json(origin, "/api/settings", { method: "PATCH", body: JSON.stringify({ allowLanHttp: false }) });
+      await json(origin, `/api/directory/${(lan.body.member as { id: string }).id}/test-webhook`, { method: "POST", body: "{}" });
+
+      await applyTheme("light");
+      await page.goto(`${origin}/#directory`);
+      await page.reload();
+      await page.getByText("LAN http – grandfathered").first().waitFor();
+      await expect(page.getByLabel("Allow plain HTTP webhooks to LAN / Docker / .local targets")).not.toBeChecked();
+      await page.locator(".member-card").filter({ hasText: "Grandfathered Runtime" }).screenshot({
+        path: "/opt/cursor/artifacts/grandfathered-badge-directory-light.png",
+      });
+      await page.getByRole("heading", { name: "Webhook Delivery Log" }).scrollIntoViewIfNeeded();
+      await page.locator(".delivery-table").screenshot({ path: "/opt/cursor/artifacts/grandfathered-badge-delivery-log-light.png" });
+      await page.getByRole("heading", { name: "LAN webhook settings" }).scrollIntoViewIfNeeded();
+      await page.locator(".card").filter({ has: page.getByRole("heading", { name: "LAN webhook settings" }) }).screenshot({
+        path: "/opt/cursor/artifacts/revoke-grandfathered-setting-light.png",
+      });
+
+      await applyTheme("dark");
+      await page.locator(".member-card").filter({ hasText: "Grandfathered Runtime" }).screenshot({
+        path: "/opt/cursor/artifacts/grandfathered-badge-directory-dark.png",
+      });
+      await page.getByRole("heading", { name: "Webhook Delivery Log" }).scrollIntoViewIfNeeded();
+      await page.locator(".delivery-table").screenshot({ path: "/opt/cursor/artifacts/grandfathered-badge-delivery-log-dark.png" });
+      await page.getByRole("heading", { name: "LAN webhook settings" }).scrollIntoViewIfNeeded();
+      await page.locator(".card").filter({ has: page.getByRole("heading", { name: "LAN webhook settings" }) }).screenshot({
+        path: "/opt/cursor/artifacts/revoke-grandfathered-setting-dark.png",
+      });
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

@@ -1,4 +1,5 @@
 import { isSealedSecret, openSecret, sealSecret } from "@open-mcp/core";
+import { Agent, fetch as undiciFetch } from "undici";
 import type { MemberWebhookPayload, NoteNotice } from "./types.js";
 import {
   webhookSignatureHeaders,
@@ -6,10 +7,12 @@ import {
   WEBHOOK_EVENT_ID_HEADER,
 } from "./signing.js";
 import {
-  assertSafeWebhookDestination,
   envAllowsLanHttp,
+  envRevokesGrandfatheredLanHttp,
   normalizeWebhookUrl,
+  resolvePinnedWebhookDestination,
   webhookUrlError,
+  type PinnedWebhookDestination,
   type WebhookUrlPolicy,
 } from "./webhook-url.js";
 
@@ -41,6 +44,7 @@ export function defaultWebhookUrlPolicy(overrides: WebhookUrlPolicy = {}): Webho
   return {
     allowLanHttp: overrides.allowLanHttp ?? envAllowsLanHttp(),
     grandfatherStoredLanHttp: overrides.grandfatherStoredLanHttp,
+    revokeGrandfatheredLanHttp: overrides.revokeGrandfatheredLanHttp ?? envRevokesGrandfatheredLanHttp(),
   };
 }
 
@@ -158,8 +162,28 @@ export interface WebhookSendOptions {
   urlPolicy?: WebhookUrlPolicy;
 }
 
+function pinnedDispatcher(destination: PinnedWebhookDestination): Agent | undefined {
+  if (destination.addresses.length === 0) return undefined;
+  return new Agent({
+    connect: {
+      lookup(_hostname, options, callback) {
+        const records = destination.addresses.map((item) => ({
+          address: item.address,
+          family: item.family,
+        }));
+        if (options && typeof options === "object" && "all" in options && options.all) {
+          callback(null, records);
+          return;
+        }
+        const first = records[0];
+        callback(null, first.address, first.family);
+      },
+    },
+  });
+}
+
 async function postJson(url: string, body: string, options: WebhookSendOptions = {}): Promise<Response> {
-  const safeUrl = await assertSafeWebhookDestination(url, defaultWebhookUrlPolicy({
+  const destination = await resolvePinnedWebhookDestination(url, defaultWebhookUrlPolicy({
     ...options.urlPolicy,
     grandfatherStoredLanHttp: options.urlPolicy?.grandfatherStoredLanHttp ?? true,
   }));
@@ -174,13 +198,20 @@ async function postJson(url: string, body: string, options: WebhookSendOptions =
     }),
   };
   if (options.bearer) headers.authorization = `Bearer ${options.bearer}`;
-  return fetch(safeUrl, {
-    method: "POST",
-    headers,
-    body,
-    signal: AbortSignal.timeout(options.timeoutMs ?? 4000),
-    redirect: "manual",
-  });
+  const dispatcher = pinnedDispatcher(destination);
+  try {
+    const res = await undiciFetch(destination.url, {
+      method: "POST",
+      headers,
+      body,
+      signal: AbortSignal.timeout(options.timeoutMs ?? 4000),
+      redirect: "manual",
+      ...(dispatcher ? { dispatcher } : {}),
+    });
+    return res as unknown as Response;
+  } finally {
+    await dispatcher?.close();
+  }
 }
 
 export async function postWebhookJson(
@@ -310,7 +341,7 @@ export async function testWebhookEndpoint(
   extra: Omit<WebhookSendOptions, "bearer"> = {},
 ): Promise<{ ok: boolean; status?: number; text: string }> {
   const policy = defaultWebhookUrlPolicy(extra.urlPolicy);
-  const normalized = normalizeHookUrl(url, policy);
+  const normalized = normalizeHookUrl(url, { ...policy, grandfatherStoredLanHttp: policy.grandfatherStoredLanHttp ?? true });
   if (!normalized) {
     return { ok: false, text: webhookUrlError(policy) };
   }

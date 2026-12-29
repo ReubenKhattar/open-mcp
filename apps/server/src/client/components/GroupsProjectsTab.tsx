@@ -251,6 +251,7 @@ export function GroupsProjectsTab({
               </div>
               <div className="muted">{g.description || g.slug}</div>
               <div className="muted" style={{ marginTop: 6 }}>{g.webhookUrl || "No group webhook"}{g.hasWebhookSigningSecret ? " · signing set" : ""}{g.webhookLabels?.length ? ` · ${g.webhookLabels.join(", ")}` : ""}</div>
+              {g.lanHttpGrandfathered && <span className="pill warn">LAN http – grandfathered</span>}
               {ping[g.id] && <div className="muted" style={{ marginTop: 4 }}>{ping[g.id]}</div>}
               <div className="row" style={{ marginTop: 10 }}>
                 {roster.length === 0 ? <span className="muted">No members yet</span> : roster.map((member) => (

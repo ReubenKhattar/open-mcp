@@ -341,7 +341,8 @@ async function main() {
       }
       console.log("Next            : onboard bots in Directory, then assign records with caller / assigned_to.");
       console.log("Webhooks        : optional HMAC signing secrets, label subscriptions, delivery ids, and a persistent retry queue.");
-      console.log("LAN HTTP        : off by default. Set OPEN_MCP_ALLOW_LAN_HTTP=true only for trusted loopback/LAN/Docker targets.");
+      console.log("LAN HTTP        : off by default. Set OPEN_MCP_ALLOW_LAN_HTTP=true only for trusted LAN/Docker targets.");
+      console.log("Grandfathering  : stored LAN HTTP targets keep working after LAN HTTP is turned off until revoked.");
       console.log("Board UI        : Light/Dark/System theme, live SSE refresh, due dates, and parent/subtask links.");
       console.log(`Server port     : ${fileEnv.PORT || port}`);
       console.log(`Health check    : ${effectiveBaseUrl}/api/health`);

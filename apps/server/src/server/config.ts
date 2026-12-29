@@ -21,6 +21,7 @@ export interface ServerConfig {
   defaultProject: string;
   allowQueryToken: boolean;
   allowLanHttp: boolean;
+  revokeGrandfatheredLanHttp: boolean;
 }
 
 function loadDotEnvIfPresent(env: NodeJS.ProcessEnv): void {
@@ -116,5 +117,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     defaultProject: env.DEFAULT_PROJECT?.trim() || "Inbox",
     allowQueryToken: env.ALLOW_QUERY_TOKEN === "true",
     allowLanHttp: ["1", "true", "yes", "on"].includes(String(env.OPEN_MCP_ALLOW_LAN_HTTP ?? "").trim().toLowerCase()),
+    revokeGrandfatheredLanHttp: ["1", "true", "yes", "on"].includes(
+      String(env.OPEN_MCP_REVOKE_GRANDFATHERED_LAN_HTTP ?? "").trim().toLowerCase(),
+    ),
   };
 }
