@@ -32,7 +32,7 @@ pnpm run setup
 pnpm start
 ```
 
-`pnpm run setup` creates `.env` with a generated 64-char `OPEN_MCP_HOOK_KEY`, builds the workspace, runs migrations on embedded PGlite, seeds the Directory owner, optionally onboards a bot, mints your first `omcp_` API key, and prints ready-to-paste MCP config snippets. Assignment Groups are optional. The Node server binds `127.0.0.1` by default. If you do not pass `--port` or `PORT` and `3000` is already in use, setup selects a free port and writes it to `.env`. An explicit `--port` or `PORT` that is already taken fails immediately with a collision message. Open `http://127.0.0.1:3000` for the Web UI (first boot walks through Directory owner + bot onboarding) or connect directly to `http://127.0.0.1:3000/mcp`, using the port printed by setup if it changed. `/mcp` requires a valid `omcp_` Bearer token or OAuth access token.
+`pnpm run setup` creates `.env` with a generated 64-char `OPEN_MCP_HOOK_KEY` and a random `ADMIN_PASSWORD`, builds the workspace, runs migrations on embedded PGlite, seeds the Directory owner, optionally onboards a bot, mints your first `omcp_` API key, and prints ready-to-paste MCP config snippets. The admin password is printed once and stored in `.env`. Agents use the `omcp_` API key on `/mcp`, not the admin password. Assignment Groups are optional. The Node server binds `127.0.0.1` by default. If you do not pass `--port` or `PORT` and `3000` is already in use, setup selects a free port and writes it to `.env`. An explicit `--port` or `PORT` that is already taken fails immediately with a collision message. Open `http://127.0.0.1:3000` for the Web UI (first boot walks through Directory owner + bot onboarding) or connect directly to `http://127.0.0.1:3000/mcp`, using the port printed by setup if it changed. `/mcp` requires a valid `omcp_` Bearer token or OAuth access token.
 
 Non-interactive bootstrap (great for scripts & bots):
 
@@ -116,9 +116,26 @@ Keep the new module's public name distinct from `open-mcp` and from Board.
 | `OPEN_MCP_WEBHOOK_MAX_AGE_MS` | `86400000` | Max age of a queued delivery before it is marked dead |
 | `OPEN_MCP_ALLOW_LAN_HTTP` | `false` | Allow plain HTTP webhook targets on RFC1918, link-local, `.local`, and `host.docker.internal`. Loopback HTTP is always allowed. Public hosts still require HTTPS. |
 | `OPEN_MCP_REVOKE_GRANDFATHERED_LAN_HTTP` | `false` | Stop delivering to already-stored LAN HTTP targets after LAN HTTP is turned off. Default keeps those grandfathered targets working. |
-| `ADMIN_PASSWORD` / `ADMIN_TOKEN` | *(unset)* | Web UI & admin API protection. Optional on loopback; required when `HOST` is not `127.0.0.1`, `::1`, or `localhost`. |
+| `ADMIN_PASSWORD` / `ADMIN_TOKEN` | *(unset)* | Web UI and admin API protection. Required. If both are unset, admin routes stay locked. Setup generates `ADMIN_PASSWORD` when it is missing. |
+| `OPEN_MCP_INSECURE_OPEN_ADMIN` | *(unset)* | Dangerous last resort. Set to `1` to reopen the admin UI and API with no password. Loopback is not a safe exception. |
+| `OPEN_MCP_TRUST_PROXY` | *(unset)* | Set to `1` only behind a trusted reverse proxy. Admin rate limits then use the rightmost `X-Forwarded-For` hop. Leave off for Tailscale Serve and most local proxies, which connect from loopback. |
+| `OPEN_MCP_ADMIN_LOGIN_MAX_FAILURES` | `10` | Failed admin password/token attempts allowed per client IP in the window |
+| `OPEN_MCP_ADMIN_LOGIN_GLOBAL_MAX_FAILURES` | `30` | Failed admin password/token attempts allowed across all IPs in the window. Then login, OAuth authorize, and presented admin credentials return 429 with `Retry-After`. |
+| `OPEN_MCP_ADMIN_LOGIN_WINDOW_MS` | `60000` | Window for the per-IP and global admin failure caps |
 | `DEFAULT_PROJECT` | `Inbox` | Default project name when omitted |
 | `ALLOW_QUERY_TOKEN` | `false` | Set to `true` to allow `?token=` auth on `/mcp` |
+
+## Upgrading
+
+Existing installs with no `ADMIN_PASSWORD` or `ADMIN_TOKEN` lock the Board UI and every admin API after this upgrade. `/mcp` API-key auth is unchanged.
+
+1. **Linux / macOS:** from the repo root, run `pnpm run setup`. If `.env` has no admin secret, setup appends a generated `ADMIN_PASSWORD` and prints it once. Restart with `pnpm start`.
+2. **Windows PowerShell:** run `pnpm run setup`, then restart the server. Or set `$env:ADMIN_PASSWORD` and add `ADMIN_PASSWORD=...` to `.env`.
+3. **Docker:** put `ADMIN_PASSWORD` in `.env` (setup can generate it on the host), then `docker compose up -d --build`. Compose already requires `ADMIN_PASSWORD`.
+4. Sign in to the Web UI with that password. Agents keep using their `omcp_` key.
+5. `OPEN_MCP_INSECURE_OPEN_ADMIN=1` restores the old open admin behavior and is unsafe. Use it only as a last resort, then set a password and unset the flag.
+
+The locked page in the Web UI shows the same steps.
 
 ## Running on Windows (PowerShell)
 
@@ -135,7 +152,7 @@ Invoke-RestMethod -Uri "http://localhost:3000/api/health"
 
 ```bash
 cp .env.example .env
-# Set ADMIN_PASSWORD in .env — required because the container binds 0.0.0.0
+# Set ADMIN_PASSWORD in .env — required for the admin UI on every bind, including Docker
 docker compose up -d --build
 ```
 

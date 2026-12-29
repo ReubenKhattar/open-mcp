@@ -1037,6 +1037,10 @@ pre.code-block code,
 }
 
 .login-card { width: min(420px, 100%); }
+.locked-card { width: min(560px, 100%); }
+.locked-steps { padding-left: 1.2rem; }
+.locked-steps li { margin: 0.4rem 0; }
+.insecure-admin-banner { position: sticky; top: 0; z-index: 20; }
 
 .mobile-only { display: none; }
 .desktop-only { display: inline-flex; }

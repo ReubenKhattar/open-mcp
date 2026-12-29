@@ -128,7 +128,7 @@ export function KeysConnectTab({ mcpUrl, serverName, members, refreshToken = 0 }
               <Copy size={12} /> {copied === "snippet" ? "Copied" : "Copy JSON"}
             </button>
           </div>
-          <p className="muted">Endpoint: <code>{mcpUrl}</code></p>
+          <p className="muted">Endpoint: <code>{mcpUrl}</code>. Agents use an <code>omcp_</code> API key here. The admin password is only for this Web UI.</p>
           <div className="sub-tabs">
             <button type="button" className={`sub-tab ${clientKind === "generic" ? "active" : ""}`} onClick={() => setClientKind("generic")}>HTTP MCP</button>
             <button type="button" className={`sub-tab ${clientKind === "cursor" ? "active" : ""}`} onClick={() => setClientKind("cursor")}>Cursor</button>

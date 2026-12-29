@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createDbClient } from "@open-mcp/core";
 import { createOpenMcpApp, type OpenMcpAppInstance } from "../src/server/app.js";
+import { TEST_ADMIN_PASSWORD, adminHeaders } from "./admin-auth.js";
 
 describe("PR6 REST API, SSE, bulk, and links", () => {
   let instance: OpenMcpAppInstance;
@@ -13,6 +14,7 @@ describe("PR6 REST API, SSE, bulk, and links", () => {
       pgliteDataDir: "memory://",
       publicUrl: "http://127.0.0.1:3000",
       hookSecret: "unit-test-secret-encryption-key-2026",
+      adminPassword: TEST_ADMIN_PASSWORD,
     });
   });
 
@@ -23,7 +25,7 @@ describe("PR6 REST API, SSE, bulk, and links", () => {
   async function json(path: string, init?: RequestInit) {
     const res = await instance.app.request(`http://127.0.0.1:3000${path}`, {
       ...init,
-      headers: { "content-type": "application/json", ...(init?.headers ?? {}) },
+      headers: { ...adminHeaders(), ...(init?.headers ?? {}) },
     });
     return { res, body: (await res.json()) as Record<string, unknown> };
   }
@@ -31,7 +33,10 @@ describe("PR6 REST API, SSE, bulk, and links", () => {
   it("emits SSE invalidation events on REST and MCP mutations", async () => {
     const events: string[] = [];
     const controller = new AbortController();
-    const res = await instance.app.request("http://127.0.0.1:3000/api/events", { signal: controller.signal });
+    const res = await instance.app.request("http://127.0.0.1:3000/api/events", {
+      signal: controller.signal,
+      headers: adminHeaders(),
+    });
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toContain("text/event-stream");
     const reader = res.body!.getReader();

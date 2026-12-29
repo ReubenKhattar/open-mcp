@@ -2,6 +2,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createDbClient } from "@open-mcp/core";
 import { createOpenMcpApp, type OpenMcpAppInstance } from "../src/server/app.js";
+import { TEST_ADMIN_PASSWORD, adminHeaders } from "./admin-auth.js";
 
 describe("directory REST API", () => {
   let instance: OpenMcpAppInstance;
@@ -12,6 +13,7 @@ describe("directory REST API", () => {
       db,
       pgliteDataDir: "memory://",
       publicUrl: "http://127.0.0.1:3000",
+      adminPassword: TEST_ADMIN_PASSWORD,
       hookSecret: "unit-test-secret-encryption-key-2026",
     });
   });
@@ -23,7 +25,7 @@ describe("directory REST API", () => {
   async function json(path: string, init?: RequestInit) {
     const res = await instance.app.request(`http://127.0.0.1:3000${path}`, {
       ...init,
-      headers: { "content-type": "application/json", ...(init?.headers ?? {}) },
+      headers: { ...adminHeaders(), ...(init?.headers ?? {}) },
     });
     return { res, body: await res.json() as Record<string, unknown> };
   }

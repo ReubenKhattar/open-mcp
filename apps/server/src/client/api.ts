@@ -6,6 +6,8 @@ export interface AppConfig {
   driver: "postgres" | "pglite";
   authRequired: boolean;
   authenticated: boolean;
+  adminLocked?: boolean;
+  insecureOpenAdmin?: boolean;
   defaultProject: string;
   toolCount: number;
   modules: { name: string; version: string; description: string; toolCount: number }[];

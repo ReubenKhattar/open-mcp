@@ -184,7 +184,7 @@ export function SetupTab({
               <span className="pill ok">Ready</span>
             </div>
             <p className="muted" style={{ marginTop: 0 }}>
-              Supports Streamable HTTP JSON-RPC, Bearer API keys, and OAuth 2.1 + PKCE discovery.
+              Supports Streamable HTTP JSON-RPC, Bearer API keys, and OAuth 2.1 + PKCE discovery. Agents authenticate to <code>/mcp</code> with an <code>omcp_</code> API key. The admin password unlocks this Web UI only.
             </p>
             <div className="row">
               <code style={{ padding: "0.45rem 0.7rem", wordBreak: "break-all" }}>{config.mcpUrl}</code>

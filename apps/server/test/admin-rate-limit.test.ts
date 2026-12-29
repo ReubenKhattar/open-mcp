@@ -1,0 +1,150 @@
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createDbClient } from "@open-mcp/core";
+import { createOpenMcpApp, type OpenMcpAppInstance } from "../src/server/app.js";
+import { TEST_ADMIN_PASSWORD } from "./admin-auth.js";
+
+async function failedLogin(instance: OpenMcpAppInstance, headers: Record<string, string> = {}) {
+  return instance.app.request("http://127.0.0.1:3000/api/auth/login", {
+    method: "POST",
+    headers: { "content-type": "application/json", ...headers },
+    body: JSON.stringify({ password: "wrong-password" }),
+  });
+}
+
+describe("admin login rate limits", () => {
+  let noTrust: OpenMcpAppInstance;
+  let trust: OpenMcpAppInstance;
+  let globalApp: OpenMcpAppInstance;
+
+  beforeAll(async () => {
+    noTrust = await createOpenMcpApp({
+      db: await createDbClient({ pgliteDataDir: "memory://" }),
+      pgliteDataDir: "memory://",
+      adminPassword: TEST_ADMIN_PASSWORD,
+      trustProxy: false,
+      adminLoginMaxFailures: 3,
+      adminLoginGlobalMaxFailures: 30,
+      adminLoginWindowMs: 60_000,
+    });
+    trust = await createOpenMcpApp({
+      db: await createDbClient({ pgliteDataDir: "memory://" }),
+      pgliteDataDir: "memory://",
+      adminPassword: TEST_ADMIN_PASSWORD,
+      trustProxy: true,
+      adminLoginMaxFailures: 3,
+      adminLoginGlobalMaxFailures: 30,
+      adminLoginWindowMs: 60_000,
+    });
+    globalApp = await createOpenMcpApp({
+      db: await createDbClient({ pgliteDataDir: "memory://" }),
+      pgliteDataDir: "memory://",
+      adminPassword: TEST_ADMIN_PASSWORD,
+      trustProxy: true,
+      adminLoginMaxFailures: 10,
+      adminLoginGlobalMaxFailures: 5,
+      adminLoginWindowMs: 60_000,
+    });
+  });
+
+  afterAll(async () => {
+    await noTrust.close();
+    await trust.close();
+    await globalApp.close();
+  });
+
+  it("does not let rotating X-Forwarded-For reset the per-IP limit when trust proxy is off", async () => {
+    for (let i = 0; i < 3; i += 1) {
+      const res = await failedLogin(noTrust, { "x-forwarded-for": `203.0.113.${i}` });
+      expect(res.status).toBe(401);
+    }
+    const limited = await failedLogin(noTrust, { "x-forwarded-for": "198.51.100.9" });
+    expect(limited.status).toBe(429);
+    expect(limited.headers.get("retry-after")).toBeTruthy();
+  });
+
+  it("uses the rightmost X-Forwarded-For hop when trust proxy is on", async () => {
+    for (let i = 0; i < 3; i += 1) {
+      const res = await failedLogin(trust, { "x-forwarded-for": `spoof-${i}, 203.0.113.10` });
+      expect(res.status).toBe(401);
+    }
+    const sameClient = await failedLogin(trust, { "x-forwarded-for": "other-spoof, 203.0.113.10" });
+    expect(sameClient.status).toBe(429);
+
+    const otherClient = await failedLogin(trust, { "x-forwarded-for": "203.0.113.11" });
+    expect(otherClient.status).toBe(401);
+
+    const ok = await trust.app.request("http://127.0.0.1:3000/api/auth/login", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-forwarded-for": "203.0.113.11" },
+      body: JSON.stringify({ password: TEST_ADMIN_PASSWORD }),
+    });
+    expect(ok.status).toBe(200);
+    const stillLimited = await failedLogin(trust, { "x-forwarded-for": "203.0.113.10" });
+    expect(stillLimited.status).toBe(429);
+  });
+
+  it("trips the global failure cap across distinct client IPs", async () => {
+    for (let i = 0; i < 5; i += 1) {
+      const res = await failedLogin(globalApp, { "x-forwarded-for": `198.51.100.${i}` });
+      expect(res.status).toBe(401);
+    }
+    const limited = await failedLogin(globalApp, { "x-forwarded-for": "198.51.100.99" });
+    expect(limited.status).toBe(429);
+    expect(limited.headers.get("retry-after")).toBeTruthy();
+  });
+
+  it("limits OAuth authorize password failures and presented admin tokens", async () => {
+    const oauthApp = await createOpenMcpApp({
+      db: await createDbClient({ pgliteDataDir: "memory://" }),
+      pgliteDataDir: "memory://",
+      adminPassword: TEST_ADMIN_PASSWORD,
+      trustProxy: false,
+      adminLoginMaxFailures: 2,
+      adminLoginGlobalMaxFailures: 30,
+      adminLoginWindowMs: 60_000,
+    });
+    try {
+      for (let i = 0; i < 2; i += 1) {
+        const res = await oauthApp.app.request("http://127.0.0.1:3000/oauth/authorize", {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-forwarded-for": `192.0.2.${i}` },
+          body: JSON.stringify({ password: "wrong-password" }),
+        });
+        expect(res.status).toBe(401);
+      }
+      const limited = await oauthApp.app.request("http://127.0.0.1:3000/oauth/authorize", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: "wrong-password" }),
+      });
+      expect(limited.status).toBe(429);
+      expect(limited.headers.get("retry-after")).toBeTruthy();
+    } finally {
+      await oauthApp.close();
+    }
+
+    const tokenApp = await createOpenMcpApp({
+      db: await createDbClient({ pgliteDataDir: "memory://" }),
+      pgliteDataDir: "memory://",
+      adminPassword: TEST_ADMIN_PASSWORD,
+      trustProxy: false,
+      adminLoginMaxFailures: 2,
+      adminLoginGlobalMaxFailures: 30,
+      adminLoginWindowMs: 60_000,
+    });
+    try {
+      for (let i = 0; i < 2; i += 1) {
+        const res = await tokenApp.app.request("http://127.0.0.1:3000/api/directory", {
+          headers: { authorization: "Bearer wrong-admin-token", "x-forwarded-for": `192.0.2.${i}` },
+        });
+        expect(res.status).toBe(401);
+      }
+      const limited = await tokenApp.app.request("http://127.0.0.1:3000/api/directory", {
+        headers: { authorization: "Bearer wrong-admin-token" },
+      });
+      expect(limited.status).toBe(429);
+    } finally {
+      await tokenApp.close();
+    }
+  });
+});

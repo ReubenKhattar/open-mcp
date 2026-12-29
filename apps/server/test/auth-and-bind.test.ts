@@ -84,6 +84,7 @@ describe("open-mcp /mcp auth gating", () => {
       db,
       pgliteDataDir: "memory://",
       publicUrl: "http://127.0.0.1:3000",
+      adminPassword: "test-admin-password-not-a-secret",
     });
     const created = await instance.keyStore.createKey({ label: "auth-test" });
     token = created.token;

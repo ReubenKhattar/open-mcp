@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createDbClient } from "@open-mcp/core";
 import { createOpenMcpApp, type OpenMcpAppInstance } from "../src/server/app.js";
+import { TEST_ADMIN_PASSWORD, adminHeaders } from "./admin-auth.js";
 
 describe("board admin REST API", () => {
   let instance: OpenMcpAppInstance;
@@ -11,6 +12,7 @@ describe("board admin REST API", () => {
       db,
       pgliteDataDir: "memory://",
       publicUrl: "http://127.0.0.1:3000",
+      adminPassword: TEST_ADMIN_PASSWORD,
     });
   });
 
@@ -21,7 +23,7 @@ describe("board admin REST API", () => {
   async function json(path: string, init?: RequestInit) {
     const res = await instance.app.request(`http://127.0.0.1:3000${path}`, {
       ...init,
-      headers: { "content-type": "application/json", ...(init?.headers ?? {}) },
+      headers: { ...adminHeaders(), ...(init?.headers ?? {}) },
     });
     return { res, body: await res.json() as Record<string, unknown> };
   }

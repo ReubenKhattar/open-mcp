@@ -7,13 +7,7 @@ type Captured = {
   raw: string;
 };
 
-async function json(baseURL: string, path: string, init?: RequestInit) {
-  const res = await fetch(`${baseURL}${path}`, {
-    ...init,
-    headers: { "content-type": "application/json", ...(init?.headers ?? {}) },
-  });
-  return { res, body: await res.json() };
-}
+import { adminJson as json, signInUi } from "./admin";
 
 test.describe("Board reliable queue UX", () => {
   test("replays after a receiver comes back and shows signing, labels, and LAN settings", async ({ page, baseURL }) => {
@@ -81,9 +75,9 @@ test.describe("Board reliable queue UX", () => {
       }).toBeTruthy();
 
       mkdirSync("/opt/cursor/artifacts", { recursive: true });
-      await page.goto(`${origin}/#directory`);
+      await signInUi(page, origin);
+      await page.getByTitle("Directory").click();
       await page.getByRole("heading", { name: "Webhook Delivery Log" }).waitFor();
-      await page.getByRole("heading", { name: "Webhook Delivery Log" }).scrollIntoViewIfNeeded();
       await page.locator(".delivery-table").screenshot({ path: "/opt/cursor/artifacts/delivery-log-retry-dead-light.png" });
       await page.evaluate(() => {
         localStorage.setItem("open-mcp-theme", "dark");
@@ -150,7 +144,7 @@ test.describe("Board reliable queue UX", () => {
       await json(origin, `/api/directory/${(lan.body.member as { id: string }).id}/test-webhook`, { method: "POST", body: "{}" });
 
       await applyTheme("light");
-      await page.goto(`${origin}/#directory`);
+      await page.getByTitle("Directory").click();
       await page.reload();
       await page.getByText("LAN http – grandfathered").first().waitFor();
       await expect(page.getByLabel("Allow plain HTTP webhooks to LAN / Docker / .local targets")).not.toBeChecked();
