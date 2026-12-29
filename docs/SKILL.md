@@ -18,7 +18,7 @@ Use this skill whenever a user asks to check the **Board** or uses any alias abo
 ## Default Workflow: Directory + webhook-first routing
 
 1. **Discover people and bots:** Call `list_directory`. Use handles such as `roob` or `alfred`. Assignment Groups (`list_groups`) are optional shared queues.
-2. **Onboard a bot in one step:** Call `create_directory_member` with `name`, `kind: "bot"`, `role`, `webhook_url`, and `webhook_secret`. Optionally set `webhook_signing_secret` or `generate_signing_secret`, plus `webhook_labels` such as `["for:local-agent"]`. The member is immediately usable as Caller, Assigned To, and Watch List.
+2. **Onboard a bot in one step:** Call `create_directory_member` with `name`, `kind: "bot"`, `role`, `webhook_url`, and `webhook_secret`. Optionally set `webhook_signing_secret` or `generate_signing_secret`, plus `webhook_labels` such as `["for:local-agent"]` or `["for:local-agent", "-watchdog"]`. The member is immediately usable as Caller, Assigned To, and Watch List.
 3. **Leave work for a member:** Call `leave_handoff` with `assigned_to` (Directory handle/name). `caller` defaults to the actor. `watch_list` is optional. `for` / Assignment Group is optional. Add tags such as `for:local-agent` when a label-subscribed runtime should also receive the event.
 4. **Prefer webhooks when the receiver is reachable.** Create/assign/reassign/reopen POST the assignee webhook and fan out to Assignment Group roster members and label subscribers. Resolve/close/block/status changes and work notes/comments POST Caller and Watch List. A target matching multiple routes gets one delivery per event. If a local runtime may be offline, also poll `list_changes`.
 5. **Actor attribution:** If the `omcp_` key is bound to a Directory member, mutations automatically use that member as `actor_id`. Otherwise include `actor`, `actor_id`, or `actor_handle`. A member never receives a webhook for an action they triggered themselves. Inspect the queue with `list_webhook_deliveries`, `retry_webhook_delivery`, and `replay_failed_webhook_deliveries`.
@@ -85,6 +85,7 @@ Groups remain available for shared queues:
 6. HTTPS to private or loopback addresses is allowed. TLS certificate validation binds identity, so HTTPS skips plain-HTTP DNS allow/deny checks and address pinning. Literal HTTPS IPs in `0.0.0.0/8` or `::` are still rejected.
 7. Plain HTTP sends resolve DNS once and pin the validated addresses.
 8. Turning LAN HTTP off leaves already-stored private HTTP targets working and marks them `lan_http_grandfathered`. Call `revoke_grandfathered_lan_http` to stop those deliveries; they become dead with reason `grandfathered_lan_http_revoked`.
+9. Optional global firehose hooks can filter labels. `create_global_webhook` with `webhook_labels: ["-watchdog"]` skips watchdog chatter and still receives every other record. Includes such as `for:alfred` fire only when the record has that label. Excludes win. Filters use the labels on the record at event time, so removing an excluded label makes the next event eligible. Retries and replays send the already-queued delivery and do not re-apply the filter. Member and group `webhook_labels` accept the same `-label` exclude syntax to suppress a label subscription.
 
 Node:
 

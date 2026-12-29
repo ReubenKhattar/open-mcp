@@ -13,7 +13,14 @@ import {
   toMemberSummary,
 } from "./directory.js";
 import { parseActivityKind, parseJsonObject } from "./activity.js";
-import { labelsIntersect, parseLabelList, recordLabels, serializeLabelList } from "./labels.js";
+import {
+  globalHookMatchesLabels,
+  labelsIntersect,
+  parseLabelFilters,
+  recordLabels,
+  serializeLabelFilters,
+  subscriptionMatchesLabels,
+} from "./labels.js";
 import { normalizeTags, slugify, todayKey } from "./match.js";
 import { isOverdue, isSlaBreached, parseIsoTimestamp } from "./schedule.js";
 import { generateSigningSecret } from "./signing.js";
@@ -251,7 +258,7 @@ function toMember(row: MemberRow): DirectoryMember {
     webhookUrl: row.webhook_url ?? "",
     hasWebhookSecret: Boolean(row.webhook_secret_encrypted),
     hasWebhookSigningSecret: Boolean(row.webhook_signing_secret_encrypted),
-    webhookLabels: parseLabelList(row.webhook_labels ?? "[]"),
+    webhookLabels: parseLabelFilters(row.webhook_labels ?? "[]").entries,
     webhookEvents: parseWebhookEvents(row.webhook_events),
     lanHttpGrandfathered: false,
     createdAt: iso(row.created_at),
@@ -345,7 +352,7 @@ function toGroup(row: GroupRow, members: MemberSummary[] = []): AssignmentGroup 
     webhookUrl: row.webhook_url ?? "",
     hasWebhookBearer: Boolean(row.webhook_bearer_enc),
     hasWebhookSigningSecret: Boolean(row.webhook_signing_secret_enc),
-    webhookLabels: parseLabelList(row.webhook_labels ?? "[]"),
+    webhookLabels: parseLabelFilters(row.webhook_labels ?? "[]").entries,
     lanHttpGrandfathered: false,
     members,
     createdAt: iso(row.created_at),
@@ -447,7 +454,7 @@ function toHook(row: HookRow): NoteHookRecord {
     url: row.url,
     hasBearer: Boolean(row.bearer_enc),
     hasSigningSecret: Boolean(row.signing_secret_enc),
-    webhookLabels: parseLabelList(row.webhook_labels ?? "[]"),
+    webhookLabels: parseLabelFilters(row.webhook_labels ?? "[]").entries,
     lanHttpGrandfathered: false,
     updatedAt: iso(row.updated_at),
   };
@@ -795,7 +802,7 @@ export class NotesStore {
       ? generateSigningSecret()
       : input.webhookSigningSecret?.trim() || "";
     const signingEnc = signingPlain ? encryptHookBearer(signingPlain, this.hookSecret) : "";
-    const labels = serializeLabelList(input.webhookLabels ?? []);
+    const labels = serializeLabelFilters(input.webhookLabels ?? [], { strict: true });
     const events = serializeWebhookEvents(
       input.webhookEvents !== undefined ? parseWebhookEvents(input.webhookEvents) : undefined,
     );
@@ -897,7 +904,7 @@ export class NotesStore {
     }
 
     const nextLabels = input.webhookLabels !== undefined
-      ? serializeLabelList(input.webhookLabels)
+      ? serializeLabelFilters(input.webhookLabels, { strict: true })
       : existing.webhook_labels ?? "[]";
 
     const nextEvents = input.webhookEvents !== undefined
@@ -1289,7 +1296,7 @@ export class NotesStore {
       ? generateSigningSecret()
       : input.webhookSigningSecret?.trim() || "";
     const signingEnc = signingPlain ? encryptHookBearer(signingPlain, this.hookSecret) : "";
-    const labels = serializeLabelList(input.webhookLabels ?? []);
+    const labels = serializeLabelFilters(input.webhookLabels ?? [], { strict: true });
 
     const existing = await this.findGroup(name);
     if (existing) {
@@ -1358,7 +1365,7 @@ export class NotesStore {
         : "";
     }
     const nextLabels = input.webhookLabels !== undefined
-      ? serializeLabelList(input.webhookLabels)
+      ? serializeLabelFilters(input.webhookLabels, { strict: true })
       : existing.webhook_labels ?? "[]";
 
     const res = await this.db.query<GroupRow>(
@@ -1448,7 +1455,7 @@ export class NotesStore {
       if (input.generateSigningSecret || input.signingSecret !== undefined) {
         signingEnc = signingPlain ? encryptHookBearer(signingPlain, this.hookSecret) : "";
       }
-      const labels = input.webhookLabels !== undefined ? serializeLabelList(input.webhookLabels) : row.webhook_labels ?? "[]";
+      const labels = input.webhookLabels !== undefined ? serializeLabelFilters(input.webhookLabels, { strict: true }) : row.webhook_labels ?? "[]";
       const res = await this.db.query<HookRow>(
         `update note_hooks set name = $2, url = $3, bearer_enc = $4, environment = $5,
                 signing_secret_enc = $6, webhook_labels = $7, updated_at = now()
@@ -1467,7 +1474,7 @@ export class NotesStore {
       `insert into note_hooks (id, environment, name, url, bearer_enc, signing_secret_enc, webhook_labels)
        values ($1, $2, $3, $4, $5, $6, $7)
        returning *`,
-      [randomUUID(), environment, name, url, bearerEnc, signingEnc, serializeLabelList(input.webhookLabels ?? [])],
+      [randomUUID(), environment, name, url, bearerEnc, signingEnc, serializeLabelFilters(input.webhookLabels ?? [], { strict: true })],
     );
     if (signingPlain) this.lastGeneratedSigningSecret = signingPlain;
     return this.flagHook(toHook(res.rows[0]));
@@ -1540,8 +1547,8 @@ export class NotesStore {
       const hooks = await this.db.query<HookRow>("select * from note_hooks");
       for (const hook of hooks.rows) {
         if (hook.environment !== "all" && hook.environment !== this.environment) continue;
-        const subscribed = parseLabelList(hook.webhook_labels ?? "[]");
-        const labelMatch = labelsIntersect(subscribed, labels);
+        if (!globalHookMatchesLabels(hook.webhook_labels ?? "[]", labels)) continue;
+        const labelMatch = parseLabelFilters(hook.webhook_labels ?? "[]").entries.length > 0;
         try {
           decryptHookBearer(hook.bearer_enc, this.hookSecret);
         } catch {
@@ -1594,7 +1601,7 @@ export class NotesStore {
       const groups = await this.db.query<GroupRow>("select * from assignment_groups");
       for (const group of groups.rows) {
         if (!group.webhook_url) continue;
-        if (!labelsIntersect(parseLabelList(group.webhook_labels ?? "[]"), labels)) continue;
+        if (!subscriptionMatchesLabels(group.webhook_labels ?? "[]", labels)) continue;
         try {
           decryptHookBearer(group.webhook_bearer_enc, this.hookSecret);
           await enqueue({
@@ -1665,7 +1672,7 @@ export class NotesStore {
     const labels = recordLabels({ tags: input.note.tags, audience: input.note.audience });
     const members = await this.listMembers();
     for (const member of members) {
-      if (labelsIntersect(member.webhookLabels, labels)) mark(member.id, "label");
+      if (subscriptionMatchesLabels(member.webhookLabels, labels)) mark(member.id, "label");
     }
 
     const eventId = input.eventId || randomUUID();

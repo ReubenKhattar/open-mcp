@@ -238,4 +238,10 @@ export const NOTES_MIGRATIONS: DbMigration[] = [
       );
     `,
   },
+  {
+    id: "notes_0007_global_hook_label_filters",
+    sql: `
+      alter table note_hooks add column if not exists webhook_labels text not null default '[]';
+    `,
+  },
 ];

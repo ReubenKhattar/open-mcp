@@ -228,7 +228,7 @@ export function SetupTab({
                 {members.some((m) => m.kind === "bot") && <span className="pill ok">{members.filter((m) => m.kind === "bot").length} bots</span>}
               </div>
               <p className="muted" style={{ marginTop: 0 }}>
-                One form captures name, handle, role, webhook URL, and Bearer secret. After onboarding, add an HMAC signing secret and label subscriptions such as <code>for:local-agent</code> in Directory. LAN HTTP stays off until you enable it in Directory settings. That setting only governs plain HTTP; HTTPS to private or loopback addresses is allowed. Already-stored LAN HTTP targets remain grandfathered until you revoke them.
+                One form captures name, handle, role, webhook URL, and Bearer secret. After onboarding, add an HMAC signing secret and label subscriptions such as <code>for:local-agent</code> in Directory. A global firehose can filter with includes such as <code>for:alfred</code> or excludes such as <code>-watchdog</code>. LAN HTTP stays off until you enable it in Directory settings. That setting only governs plain HTTP; HTTPS to private or loopback addresses is allowed. Already-stored LAN HTTP targets remain grandfathered until you revoke them.
               </p>
               <form onSubmit={handleBot}>
                 <div className="field">

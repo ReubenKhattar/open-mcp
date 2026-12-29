@@ -214,7 +214,7 @@ export function GroupsProjectsTab({
             </div>
             <div className="field">
               <label>Label subscriptions (optional)</label>
-              <input value={gLabels} onChange={(e) => setGLabels(e.target.value)} placeholder="for:local-agent" />
+              <input value={gLabels} onChange={(e) => setGLabels(e.target.value)} placeholder="for:local-agent, -watchdog" />
             </div>
             <button type="submit"><Plus size={14} /> Add Group</button>
           </form>

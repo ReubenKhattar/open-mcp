@@ -7,7 +7,7 @@ import {
   type McpToolResult,
 } from "@open-mcp/core";
 import { parseWatchList, parseWebhookEvents } from "./directory.js";
-import { parseLabelList } from "./labels.js";
+import { parseLabelFilters } from "./labels.js";
 import { alreadyShipped, namesPerson, normalizeTags, slugify, titleScore } from "./match.js";
 import type { NotesStore } from "./store.js";
 import type { BoardNote, MutationActorInput } from "./types.js";
@@ -962,7 +962,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           webhook_bearer: str,
           webhook_signing_secret: { ...str, description: "Optional HMAC signing secret. Stored encrypted; never echoed back." },
           generate_signing_secret: { type: "boolean", description: "Generate a signing secret and return it once." },
-          webhook_labels: { type: "array", items: str, description: "Record labels/tags this group webhook should receive." },
+          webhook_labels: { type: "array", items: str, description: "Record labels this group webhook should receive. Prefix with - to exclude a label from an otherwise matching subscription, e.g. -watchdog." },
         },
         ["name"],
       ),
@@ -975,7 +975,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           webhookBearer: optional(args, "webhook_bearer", 500),
           webhookSigningSecret: optional(args, "webhook_signing_secret", 500) || undefined,
           generateSigningSecret: args.generate_signing_secret === true,
-          webhookLabels: args.webhook_labels !== undefined ? parseLabelList(args.webhook_labels) : undefined,
+          webhookLabels: args.webhook_labels !== undefined ? parseLabelFilters(args.webhook_labels, { strict: true }).entries : undefined,
         });
         const shown = store.lastGeneratedSigningSecret
           ? ` signing_secret (shown once): ${store.lastGeneratedSigningSecret}`
@@ -1015,7 +1015,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           ...(args.webhook_bearer !== undefined ? { webhookBearer: cut(args.webhook_bearer, 500) } : {}),
           ...(args.webhook_signing_secret !== undefined ? { webhookSigningSecret: cut(args.webhook_signing_secret, 500) } : {}),
           ...(args.generate_signing_secret === true ? { generateSigningSecret: true } : {}),
-          ...(args.webhook_labels !== undefined ? { webhookLabels: parseLabelList(args.webhook_labels) } : {}),
+          ...(args.webhook_labels !== undefined ? { webhookLabels: parseLabelFilters(args.webhook_labels, { strict: true }).entries } : {}),
         });
         return {
           text: `Updated assignment group "${updated.name}" (id: ${updated.id}, slug: ${updated.slug}).`,
@@ -1117,7 +1117,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           webhook_secret: { ...str, description: "Optional Bearer secret. Stored encrypted; never echoed back." },
           webhook_signing_secret: { ...str, description: "Optional HMAC-SHA256 signing secret. Stored encrypted; never echoed back." },
           generate_signing_secret: { type: "boolean", description: "Generate a signing secret and return it once in the tool result." },
-          webhook_labels: { type: "array", items: str, description: "Record labels/tags this member should receive, e.g. for:local-agent." },
+          webhook_labels: { type: "array", items: str, description: "Record labels this member should receive, e.g. for:local-agent. Prefix with - to exclude a label, e.g. -watchdog. Excludes win over includes." },
           webhook_events: { type: "array", items: str },
           upsert: { type: "boolean" },
         },
@@ -1134,7 +1134,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           webhookSecret: optional(args, "webhook_secret", 500) || undefined,
           webhookSigningSecret: optional(args, "webhook_signing_secret", 500) || undefined,
           generateSigningSecret: args.generate_signing_secret === true,
-          webhookLabels: args.webhook_labels !== undefined ? parseLabelList(args.webhook_labels) : undefined,
+          webhookLabels: args.webhook_labels !== undefined ? parseLabelFilters(args.webhook_labels, { strict: true }).entries : undefined,
           webhookEvents: args.webhook_events !== undefined ? parseWebhookEvents(args.webhook_events) : undefined,
           upsert: args.upsert !== false,
         });
@@ -1180,7 +1180,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           ...(args.webhook_secret !== undefined ? { webhookSecret: cut(args.webhook_secret, 500) } : {}),
           ...(args.webhook_signing_secret !== undefined ? { webhookSigningSecret: cut(args.webhook_signing_secret, 500) } : {}),
           ...(args.generate_signing_secret === true ? { generateSigningSecret: true } : {}),
-          ...(args.webhook_labels !== undefined ? { webhookLabels: parseLabelList(args.webhook_labels) } : {}),
+          ...(args.webhook_labels !== undefined ? { webhookLabels: parseLabelFilters(args.webhook_labels, { strict: true }).entries } : {}),
           ...(args.webhook_events !== undefined ? { webhookEvents: parseWebhookEvents(args.webhook_events) } : {}),
         });
         const shown = store.lastGeneratedSigningSecret
@@ -1515,14 +1515,14 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
 
     {
       name: "list_global_webhooks",
-      description: "List optional global firehose webhooks. Bearer secrets are never returned; has_bearer indicates whether a secret is stored.",
+      description: "List optional global firehose webhooks and their label filters. Empty filters fire for every record. Includes such as for:alfred limit the hook; excludes such as -watchdog skip matching records and win over includes. Bearer secrets are never returned; has_bearer indicates whether a secret is stored.",
       inputSchema: schema({}),
       async handler(): Promise<McpToolResult> {
         const hooks = await store.listHooks();
         if (hooks.length === 0) return { text: "No global firehose webhooks configured." };
         return {
           text: hooks
-            .map((h) => `- ${h.name} (${h.environment}) ${h.url} | has_bearer: ${h.hasBearer} | has_signing_secret: ${h.hasSigningSecret} | labels: ${h.webhookLabels.join(",") || "none"} | id: ${h.id}`)
+            .map((h) => `- ${h.name} (${h.environment}) ${h.url} | has_bearer: ${h.hasBearer} | has_signing_secret: ${h.hasSigningSecret} | label_filters: ${h.webhookLabels.join(",") || "none"} | id: ${h.id}`)
             .join("\n"),
         };
       },
@@ -1530,7 +1530,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
 
     {
       name: "create_global_webhook",
-      description: "Create or update a global firehose webhook. Secrets are encrypted at rest and never returned.",
+      description: "Create or update a global firehose webhook. webhook_labels accepts include labels such as for:alfred and exclude labels such as -watchdog. Empty filters fire for every record. Excludes win over includes. Secrets are encrypted at rest and never returned.",
       inputSchema: schema(
         {
           name: str,
@@ -1538,7 +1538,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           bearer: str,
           signing_secret: str,
           generate_signing_secret: { type: "boolean" },
-          webhook_labels: { type: "array", items: str },
+          webhook_labels: { type: "array", items: str, description: "Include labels, or excludes prefixed with -, e.g. for:alfred or -watchdog." },
           environment: { ...str, description: "all, preview, or production." },
           id: str,
         },
@@ -1555,7 +1555,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           bearer: optional(args, "bearer", 500) || undefined,
           signingSecret: optional(args, "signing_secret", 500) || undefined,
           generateSigningSecret: args.generate_signing_secret === true,
-          webhookLabels: args.webhook_labels !== undefined ? parseLabelList(args.webhook_labels) : undefined,
+          webhookLabels: args.webhook_labels !== undefined ? parseLabelFilters(args.webhook_labels, { strict: true }).entries : undefined,
           environment,
         });
         const shown = store.lastGeneratedSigningSecret
@@ -1563,7 +1563,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           : "";
         store.lastGeneratedSigningSecret = "";
         return {
-          text: `Global webhook "${hook.name}" saved (id: ${hook.id}, has_bearer: ${hook.hasBearer}, has_signing_secret: ${hook.hasSigningSecret}).${shown}`,
+          text: `Global webhook "${hook.name}" saved (id: ${hook.id}, has_bearer: ${hook.hasBearer}, has_signing_secret: ${hook.hasSigningSecret}, label_filters: ${hook.webhookLabels.join(",") || "none"}).${shown}`,
           target: hook.id,
         };
       },
