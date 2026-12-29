@@ -1,0 +1,250 @@
+import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes } from "node:crypto";
+import {
+  closeSync,
+  existsSync,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join } from "node:path";
+
+export const DEV_FALLBACK_HOOK_KEY = "open-mcp-local-dev-hook-encryption-key";
+export const DENYLIST_VERSION = 1;
+
+export interface DenylistEntry {
+  id: string;
+  tokenHash: string;
+}
+
+export interface DenylistFile {
+  version: number;
+  installId: string;
+  entries: DenylistEntry[];
+}
+
+export interface RevocationContext {
+  stateDir: string;
+  hookKey?: string;
+  mirrorDir?: string;
+}
+
+function denylistPath(stateDir: string): string {
+  return join(stateDir, "revoked-keys.json");
+}
+
+function sleep(ms: number): void {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    // Short retry wait for Windows rename races.
+  }
+}
+
+export function durableWriteJson(filePath: string, value: unknown): void {
+  mkdirSync(dirname(filePath), { recursive: true });
+  const tempPath = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  const fd = openSync(tempPath, "w");
+  try {
+    writeFileSync(fd, `${JSON.stringify(value, null, 2)}\n`);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 8; attempt++) {
+    try {
+      renameSync(tempPath, filePath);
+      lastError = null;
+      break;
+    } catch (err) {
+      lastError = err;
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== "EPERM" && code !== "EBUSY") throw err;
+      sleep(20 * (attempt + 1));
+    }
+  }
+  if (lastError) throw lastError;
+  if (process.platform !== "win32") {
+    const dirFd = openSync(dirname(filePath), "r");
+    try {
+      fsyncSync(dirFd);
+    } finally {
+      closeSync(dirFd);
+    }
+  }
+}
+
+export function readDenylist(stateDir: string): DenylistFile | null {
+  const path = denylistPath(stateDir);
+  if (!existsSync(path)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as DenylistFile;
+    if (!parsed || parsed.version !== DENYLIST_VERSION || !parsed.installId || !Array.isArray(parsed.entries)) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function writeDenylist(stateDir: string, file: DenylistFile): void {
+  durableWriteJson(denylistPath(stateDir), file);
+}
+
+export function unionDenylist(entries: DenylistEntry[]): DenylistEntry[] {
+  const seen = new Set<string>();
+  const out: DenylistEntry[] = [];
+  for (const entry of entries) {
+    const key = `${entry.id}\n${entry.tokenHash}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ id: entry.id, tokenHash: entry.tokenHash });
+  }
+  return out;
+}
+
+export function denylistHas(file: DenylistFile | null, id: string, tokenHash: string): boolean {
+  if (!file) return false;
+  return file.entries.some((entry) => entry.id === id || entry.tokenHash === tokenHash);
+}
+
+export function ensureDenylist(stateDir: string, revoked: DenylistEntry[], fresh: boolean): DenylistFile {
+  const existing = readDenylist(stateDir);
+  if (existing) return existing;
+  const file: DenylistFile = {
+    version: DENYLIST_VERSION,
+    installId: randomBytes(16).toString("hex"),
+    entries: fresh ? [] : unionDenylist(revoked),
+  };
+  writeDenylist(stateDir, file);
+  return file;
+}
+
+export function appendRevocations(ctx: RevocationContext, entries: DenylistEntry[]): DenylistFile {
+  const current = readDenylist(ctx.stateDir);
+  if (!current) {
+    throw new Error("Revoked-key denylist is missing or unreadable");
+  }
+  const next: DenylistFile = {
+    ...current,
+    entries: unionDenylist([...current.entries, ...entries]),
+  };
+  writeDenylist(ctx.stateDir, next);
+  queueMirror(ctx, next);
+  return next;
+}
+
+export function hookKeyId(hookKey: string): string {
+  return createHash("sha256").update(hookKey, "utf8").digest("hex").slice(0, 8);
+}
+
+export function usableHookKey(hookKey: string | undefined): string {
+  const key = hookKey?.trim() || "";
+  if (key.length < 16 || key === DEV_FALLBACK_HOOK_KEY) {
+    throw new Error("Set OPEN_MCP_HOOK_KEY before backing up.");
+  }
+  return key;
+}
+
+function queuePath(stateDir: string): string {
+  return join(stateDir, "denylist-mirror-queue.json");
+}
+
+function queueMirror(ctx: RevocationContext, file: DenylistFile): void {
+  const mirrorDir = ctx.mirrorDir?.trim() || process.env.OPEN_MCP_BACKUP_MIRROR_DIR?.trim();
+  if (!mirrorDir) return;
+  try {
+    writeMirror(ctx, file, mirrorDir);
+    clearMirrorQueue(ctx.stateDir);
+  } catch (err) {
+    durableWriteJson(queuePath(ctx.stateDir), {
+      pending: true,
+      error: err instanceof Error ? err.message : String(err),
+      at: new Date().toISOString(),
+    });
+  }
+}
+
+export function writeMirror(ctx: RevocationContext, file: DenylistFile, mirrorDir: string): void {
+  const hookKey = usableHookKey(ctx.hookKey);
+  mkdirSync(mirrorDir, { recursive: true });
+  const encrypted = encryptMirrorPayload(file, hookKey, file.installId);
+  durableWriteJson(join(mirrorDir, "revoked-keys.json.enc"), encrypted);
+}
+
+function encryptMirrorPayload(value: unknown, hookKey: string, installId: string): unknown {
+  const key = Buffer.from(hkdfSync("sha256", hookKey, Buffer.alloc(0), "open-mcp-backup-v1", 32));
+  const nonce = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", key, nonce);
+  const ciphertext = Buffer.concat([cipher.update(JSON.stringify(value), "utf8"), cipher.final()]);
+  return {
+    format: "open-mcp-denylist-mirror",
+    version: 1,
+    key_id: hookKeyId(hookKey),
+    install_id: installId,
+    nonce: nonce.toString("base64"),
+    tag: cipher.getAuthTag().toString("base64"),
+    ciphertext: ciphertext.toString("base64"),
+  };
+}
+
+export function readMirror(mirrorDir: string, hookKey: string): DenylistFile | null {
+  const path = join(mirrorDir, "revoked-keys.json.enc");
+  if (!existsSync(path)) return null;
+  try {
+    const envelope = JSON.parse(readFileSync(path, "utf8")) as {
+      key_id: string;
+      nonce: string;
+      tag: string;
+      ciphertext: string;
+    };
+    const previous = process.env.OPEN_MCP_HOOK_KEY_PREVIOUS?.trim();
+    const candidates = [hookKey, previous].filter((item): item is string => Boolean(item));
+    for (const candidate of candidates) {
+      if (hookKeyId(candidate) !== envelope.key_id) continue;
+      const key = Buffer.from(hkdfSync("sha256", candidate, Buffer.alloc(0), "open-mcp-backup-v1", 32));
+      const decipher = createDecipheriv("aes-256-gcm", key, Buffer.from(envelope.nonce, "base64"));
+      decipher.setAuthTag(Buffer.from(envelope.tag, "base64"));
+      const plain = Buffer.concat([
+        decipher.update(Buffer.from(envelope.ciphertext, "base64")),
+        decipher.final(),
+      ]).toString("utf8");
+      return JSON.parse(plain) as DenylistFile;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function clearMirrorQueue(stateDir: string): void {
+  const path = queuePath(stateDir);
+  if (existsSync(path)) durableWriteJson(path, { pending: false, at: new Date().toISOString() });
+}
+
+export function mirrorQueuePending(stateDir: string): boolean {
+  const path = queuePath(stateDir);
+  if (!existsSync(path)) return false;
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as { pending?: boolean };
+    return Boolean(parsed.pending);
+  } catch {
+    return true;
+  }
+}
+
+export function flushMirrorQueue(ctx: RevocationContext): void {
+  if (!mirrorQueuePending(ctx.stateDir)) return;
+  const file = readDenylist(ctx.stateDir);
+  const mirrorDir = ctx.mirrorDir?.trim() || process.env.OPEN_MCP_BACKUP_MIRROR_DIR?.trim();
+  if (!file || !mirrorDir) return;
+  try {
+    writeMirror(ctx, file, mirrorDir);
+    clearMirrorQueue(ctx.stateDir);
+  } catch {
+    // Keep the pending marker.
+  }
+}

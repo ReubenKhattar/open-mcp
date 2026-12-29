@@ -1,6 +1,11 @@
 node_modules/
 dist/
 .open-mcp-data/
+.open-mcp-state/
+revoked-keys.json
+revoked-keys.json.enc
+denylist-mirror-queue.json
+server.lock
 .env
 .env.local
 .DS_Store

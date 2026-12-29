@@ -1,4 +1,5 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { extname, join, resolve } from "node:path";
 import { Hono } from "hono";
 import { getCookie, setCookie, deleteCookie } from "hono/cookie";
@@ -14,7 +15,10 @@ import {
   OAuthStore,
   protectedResourceMetadata,
   publicOriginFromRequest,
-  runMigrations,
+  backupDir,
+  flushMirrorQueue,
+  prepareDatabase,
+  resolveStateDir,
   sha256Hex,
   timingSafeEqualStr,
   type DbClient,
@@ -69,15 +73,38 @@ export async function createOpenMcpApp(
       pgliteDataDir: config.pgliteDataDir,
     }));
 
-  await runMigrations(db, [...CORE_MIGRATIONS, ...NOTES_MIGRATIONS]);
+  const stateDir = config.pgliteDataDir === "memory://" && !config.databaseUrl
+    ? mkdtempSync(join(tmpdir(), "omcp-state-"))
+    : resolveStateDir({
+        databaseUrl: config.databaseUrl,
+        pgliteDataDir: config.pgliteDataDir,
+      });
+  await prepareDatabase({
+    db,
+    migrations: [...CORE_MIGRATIONS, ...NOTES_MIGRATIONS],
+    stateDir,
+    backupDir: backupDir(stateDir),
+    hookKey: config.hookSecret,
+    mirrorDir: process.env.OPEN_MCP_BACKUP_MIRROR_DIR,
+  });
+  flushMirrorQueue({ stateDir, hookKey: config.hookSecret, mirrorDir: process.env.OPEN_MCP_BACKUP_MIRROR_DIR });
 
-  const keyStore = new ApiKeyStore(db);
+  const keyStore = new ApiKeyStore(db, {
+    stateDir,
+    hookKey: config.hookSecret,
+    mirrorDir: process.env.OPEN_MCP_BACKUP_MIRROR_DIR,
+  });
   const oauthStore = new OAuthStore(db);
   const rateLimiter = new AuthRateLimiter();
   const bus = new ChangeBus();
   const notesStore = new NotesStore(db, {
     defaultProject: config.defaultProject,
     hookSecret: config.hookSecret,
+    revocation: {
+      stateDir,
+      hookKey: config.hookSecret,
+      mirrorDir: process.env.OPEN_MCP_BACKUP_MIRROR_DIR,
+    },
     globalWebhookUrl: config.globalWebhookUrl,
     allowLanHttp: config.allowLanHttp,
     revokeGrandfatheredLanHttp: config.revokeGrandfatheredLanHttp,

@@ -231,6 +231,7 @@ async function main() {
       try { chmodSync(envPath, 0o600); } catch { /* Windows may ignore POSIX modes. */ }
       createdEnv = true;
       console.log(`[open-mcp setup] Created ${envPath} with generated 64-char OPEN_MCP_HOOK_KEY and ADMIN_PASSWORD.`);
+      console.log("[open-mcp setup] Store OPEN_MCP_HOOK_KEY separately from backups, for example in a password manager. Backups cannot be decrypted without it.");
       console.log(`[open-mcp setup] Admin password (shown once): ${adminPassword}`);
       console.log(`[open-mcp setup] Stored in ${envPath}. Use it to sign in to the Board UI. Agents use the omcp_ API key, not this password.`);
     } else {
@@ -284,7 +285,18 @@ async function main() {
 
     let notesStore = null;
     try {
-      await coreMod.runMigrations(db, [...coreMod.CORE_MIGRATIONS, ...notesMod.NOTES_MIGRATIONS]);
+      const stateDir = coreMod.resolveStateDir({
+        databaseUrl: effectiveDbUrl || undefined,
+        pgliteDataDir: resolvedDataDir,
+      });
+      await coreMod.prepareDatabase({
+        db,
+        migrations: [...coreMod.CORE_MIGRATIONS, ...notesMod.NOTES_MIGRATIONS],
+        stateDir,
+        backupDir: coreMod.backupDir(stateDir),
+        hookKey: effectiveHookKey,
+        mirrorDir: process.env.OPEN_MCP_BACKUP_MIRROR_DIR || fileEnv.OPEN_MCP_BACKUP_MIRROR_DIR,
+      });
 
       notesStore = new notesMod.NotesStore(db, { hookSecret: effectiveHookKey });
       const ownerMember = await notesStore.ensureOwnerMember({

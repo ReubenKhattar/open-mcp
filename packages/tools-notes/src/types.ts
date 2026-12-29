@@ -222,7 +222,7 @@ export interface RecordActivity {
 }
 
 export type WebhookTargetType = "member" | "group" | "global";
-export type WebhookDeliveryStatus = "pending" | "retrying" | "delivered" | "dead";
+export type WebhookDeliveryStatus = "pending" | "retrying" | "held" | "delivered" | "dead";
 
 export interface WebhookDelivery {
   id: string;
