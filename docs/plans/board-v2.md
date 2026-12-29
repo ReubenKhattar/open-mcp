@@ -37,7 +37,8 @@ Four areas. Each fact lives in one place.
 | Work | Records, saved views, search, projects, labels, archive, bulk actions | Member identity, keys, server settings |
 | Members | People, bots, member webhooks, group webhooks, assignment groups, bound keys as a read-only link into Connect | Creating or revoking keys, global hooks |
 | Connect | API keys, client snippets, endpoint chooser, connection test, polling fallback | Member webhook secrets, global hooks |
-| Settings | Public URL, security status, network, delivery queue, global hooks, audit log, danger zone, about | Day-to-day record work |
+| Settings | Spaces, timezone, Public URL, security status, network, delivery queue, global hooks for the current Space, audit log, backups, danger zone, about | Day-to-day record work |
+| Space switcher | Admin-only control that chooses which Space Work, Members, Connect, and Space-scoped Settings show | A second copy of any record or member |
 
 Primary action, always visible: **+ New record**. On phone it is a thumb-reachable control above the bottom bar. On desktop it is the first control in the sidebar.
 
@@ -54,6 +55,8 @@ Above the bar, on Work only: **+ New record**. Other areas use a sticky primary 
 
 There is no More sheet. Acting as, theme, and Sign out live at the top of Settings, because they are session controls, not a fifth product area.
 
+Space switcher on phone: a compact control in the header, to the left of the title, at least 44×44pt. It shows the current Space name. Tapping it opens a sheet of Spaces plus Add Space. It is hidden when the Board has only the default Space, and it appears as soon as a second Space exists. A key never sees the switcher, because a key is bound to one Space.
+
 Search lives on Work: a sticky search field under the Work header, above the saved-view chips. The `/` shortcut still focuses it on a hardware keyboard. Search is not a separate screen.
 
 Record open: full-screen sheet with a grabber, swipe-down to dismiss, and a sticky action row (Claim, Save, Archive) above the home indicator.
@@ -62,12 +65,13 @@ Record open: full-screen sheet with a grabber, swipe-down to dismiss, and a stic
 
 Left sidebar:
 
+- Space switcher, above Work. Same rule as phone: hidden while only the default Space exists, visible once a second Space exists. Includes Add Space.
 - Work
 - Members
 - Connect
 - Settings
 - **+ New record**
-- Acting as (compact select)
+- Acting as (compact select, members of the current Space only)
 - Theme
 - Sign out, only when an admin password or token is configured
 
@@ -89,7 +93,7 @@ Saved-view chips, each with a count:
 | My groups | Record group is a group Acting as belongs to | My Groups' Work |
 | Unassigned | No assignee | Unassigned |
 | Queue / Handoffs | Open handoffs and queue items | Queue / Handoffs |
-| Overdue | `due_at` in the past and not done | (was a filter, now a chip) |
+| Overdue | Due instant is at or before now, status is not done, and the record is not archived. The comparison uses the stored UTC instant. Display uses the Board timezone (section 5.14) | (was a filter, now a chip) |
 | Archived | `trashed_at` is set | Archived checkbox |
 
 Chips are mutually exclusive. Project and label filters stack on the active chip.
@@ -126,9 +130,9 @@ Groups tab on Members — `#/members/groups` and `#/members/groups/:id`:
 #### Connect — `#/connect`
 
 1. Endpoint chooser (section 1.6).
-2. Create key: label, note, bind to member.
+2. Create key: label, note, bind to member, Space (admin only; a key created while a Space is selected defaults to that Space), access read-only or read-write, optional project restriction, optional label restriction.
 3. Secret shown once, with copy and warning.
-4. Key list: label, note, prefix, fingerprint, bound member, status, created, last used. Actions: relabel, edit note, rebind, revoke, delete a revoked key.
+4. Key list: label, note, prefix, fingerprint, Space, bound member, access, project and label restrictions, status, created, last used. Actions: relabel, edit note, rebind, edit scopes, revoke, delete a revoked key.
 5. Client tabs: Rakazo, Claude Desktop, Cursor, generic HTTP. Snippet uses the chosen endpoint and the just-created secret, or a placeholder if the secret was already dismissed.
 6. Test connection. Result names the endpoint tested.
 7. Polling fallback: `GET /api/changes` and MCP `list_changes`, with a short example. Shown because webhooks are the default and polling is the fallback when a client cannot receive a webhook.
@@ -138,14 +142,19 @@ Groups tab on Members — `#/members/groups` and `#/members/groups/:id`:
 Sections, server-wide only:
 
 1. Session: Acting as, theme, Sign out.
-2. Public URL.
-3. Security status: admin password set or missing, trust proxy, insecure open-admin, rate-limit counters (read-only). Link to the password guide.
-4. Network: LAN HTTP toggle, grandfathered-target count, Revoke grandfathered LAN HTTP.
-5. Delivery: max attempts, retry delay, max age, delivery log, replay failed, retention.
-6. Global hooks: create, edit, delete, label filters, test.
-7. Audit log: filterable list (section 5.4).
-8. Danger zone: export, import, reset (section 5.5).
-9. About: version, tool count, database driver, listen address.
+2. Spaces: list, create, rename, delete (section 3.10).
+3. Timezone: IANA name (section 5.14).
+4. Public URL.
+5. Security status: admin password set or missing, trust proxy, insecure open-admin, rate-limit counters (read-only). Link to the password guide.
+6. Network: LAN HTTP toggle, grandfathered-target count, Revoke grandfathered LAN HTTP.
+7. Delivery: max attempts, retry delay, max age, delivery log for the current Space, replay failed, retention.
+8. Global hooks for the current Space: create, edit, delete, label filters, test.
+9. Audit log: filterable list, including a Space filter (section 5.4).
+10. Backups: schedule, retention, list, restore, download, delete (section 5.12).
+11. Danger zone: export, import, reset, each for the current Space or the whole Board (section 5.5).
+12. About: version, tool count, database driver, listen address.
+
+Network, security, timezone, Public URL, backup schedule, and About are Board-wide. Global hooks, the delivery log, and the Space switcher selection are Space-scoped.
 
 #### First run — `#/first-run`
 
@@ -174,7 +183,8 @@ The app moves from hash-only views to hash routes that can carry an id. The serv
 | `#/connect` | Connect |
 | `#/connect?key=:id` | Connect, that key highlighted |
 | `#/settings` | Settings |
-| `#/settings/:section` | Settings scrolled to `public-url`, `security`, `network`, `delivery`, `hooks`, `audit`, `danger`, `about` |
+| `#/settings/:section` | Settings scrolled to `spaces`, `timezone`, `public-url`, `security`, `network`, `delivery`, `hooks`, `audit`, `backups`, `danger`, `about` |
+| `#/settings/spaces/:id` | One Space, rename and delete |
 | `#/first-run` | First run |
 | `#/login` | Login, only while unauthenticated |
 
@@ -286,12 +296,12 @@ Preconditions: empty database, `ADMIN_PASSWORD` set, server restarted.
 1. Open the Board URL. Login page. Input: admin password. Output: session cookie, redirect to `#/first-run`.
 2. Failure: wrong password shows "Invalid credentials" and stays on login. After the per-address or global failure cap, login returns 429 with `Retry-After`. A correct password during lockout still returns 429. Recovery is journey 2.10.
 3. Failure: no password and insecure mode off. Locked page. No first run.
-4. First run, step A, identity of this browser: choose Acting as. The seeded owner already exists. Input: confirm or rename the owner. Output: owner member updated.
+4. First run, step A, identity of this browser: choose Acting as. The seeded owner already exists in the default Space. Input: confirm or rename the owner, and confirm the Board timezone, prefilled from the browser's IANA zone. Output: owner member updated, timezone saved.
 5. Step B, path choice:
    - "Add a bot and connect it" continues to step C.
    - "I already have a client. I just need a key." skips bot creation, goes to step D with bind left optional.
 6. Step C: name, handle, role, optional webhook URL. Output: bot member. Failure: duplicate handle, inline error, stay on the step.
-7. Step D: create a key, label defaulting to the bot handle, bound to that member when one was created. Output: secret shown once, copy button, warning "This key is shown once. Store it in the client. Board cannot show it again."
+7. Step D: create a key in the default Space, label defaulting to the bot handle, bound to that member when one was created, access read-write, all projects and labels in that Space. Output: secret shown once, copy button, warning "This key is shown once. Store it in the client. Board cannot show it again."
 8. Step E: endpoint chooser and client tab. Copy snippet. Test connection. Output: the exact endpoint and result.
 9. Done. First-run state `done`. Land on Work.
 10. Skip, on any step: state `skipped`, land on Work. Settings shows Resume first run.
@@ -334,7 +344,7 @@ Settings → Global hooks → Add. Inputs: name, URL, optional Bearer, optional 
 4. Reassign to another member or to a group queue. Group queue means `group_id` set and assignee empty, chip Queue / Handoffs.
 5. Watchers added on the record. They are notified on watched events. They do not become the assignee.
 6. Dependency: link the record as blocked by another record. The sheet shows the blocker. Completing the blocker does not auto-complete the dependent record. The sheet shows "Blocker completed" so a person can continue.
-7. Due date in the past moves the record into the Overdue chip. The SLA sweep may escalate and emit `escalated`.
+7. Due date in the past, compared as a UTC instant, moves the record into the Overdue chip. The sheet shows the due time in the Board timezone. The SLA sweep may escalate and emit `escalated`.
 8. Complete. Output: status done. Failure: validation error stays in the sheet, field-level.
 
 ### 2.8 Remove a bot
@@ -372,18 +382,33 @@ Insecure mode: `OPEN_MCP_INSECURE_OPEN_ADMIN=1` opens admin with no password. Th
 
 ### 2.11 Upgrade an existing install
 
-1. Operator pulls the new version and restarts. Migrations run before listen. Failure: migration error, process exits, old data untouched if the migration is transactional.
-2. First browser load: old hashes redirect (section 1.4).
-3. If first-run was never recorded and the Board already has a member or a key, v2 sets first-run to `done` and does not show the wizard. A truly empty Board shows first run.
-4. What the operator sees: Work with the All chip, the same records, Members with the same people and bots, Connect with the same keys (prefix and last used already stored), Settings with existing LAN HTTP and delivery values.
-5. Keys, webhooks, HMAC secrets, and MCP clients keep working. No key rotation is required by the upgrade.
-6. Public URL: if `OPEN_MCP_BASE_URL` or `OPEN_MCP_PUBLIC_URL` is set, Settings shows it as the environment value. The UI field is empty until the operator saves an override.
+1. Operator pulls the new version and restarts. Before any pending migration, Board writes a pre-migration backup into the backup list (section 5.12). Each migration then runs in its own transaction. On success the process listens.
+2. Failure: the failed migration rolls back. Earlier successful migrations in this boot stay applied. The process does not listen and exits non-zero. The log names the migration id, the error, and the backup file. The database stays on the last successfully committed schema. Restore path: start the previous Board version against that database, or restore the pre-migration backup from the backup list after starting a version that can read the backup format. Section 5.13.
+3. First browser load: old hashes redirect (section 1.4). The Space switcher stays hidden because migration placed every existing row in the default Space.
+4. If first-run was never recorded and the Board already has a member or a key, v2 sets first-run to `done` and does not show the wizard. A truly empty Board shows first run.
+5. What the operator sees: Work with the All chip, the same records, Members with the same people and bots, Connect with the same keys (prefix and last used already stored, access read-write, all projects and labels, default Space), Settings with existing LAN HTTP and delivery values, timezone unset until the operator confirms it. Until timezone is confirmed, due dates display in UTC and Settings shows "Confirm timezone".
+6. Keys, webhooks, HMAC secrets, and MCP clients keep working. No key rotation is required by the upgrade. Existing keys gain the default Space and read-write scope during migration.
+7. Public URL: if `OPEN_MCP_BASE_URL`, `OPEN_MCP_PUBLIC_URL`, or `PUBLIC_URL` is set, Settings shows it as the environment value. The UI field is empty until the operator saves an override.
+
+### 2.12 Add a second Space
+
+1. Settings → Spaces → Add Space. Inputs: name, slug. Output: empty Space with its own Inbox project. The switcher appears on phone and desktop.
+2. Switch to the new Space. Work, Members, Connect, global hooks, and the delivery log show only that Space. The default Space still holds the personal bots.
+3. Create a member and a key in the new Space. That key's MCP calls cannot read the default Space. A record id from the default Space returns 404.
+4. Failure: duplicate slug, inline error. Deleting a Space is journey-level destructive and uses the confirm text in section 3.10.
+
+### 2.13 Edit conflict
+
+1. Two browsers open the same record. The first saves. The second saves with the old version.
+2. The second save returns 409. The sheet says "This record changed while you were editing." Actions: Reload, Review diff, Overwrite.
+3. Reload replaces the sheet with the current record and discards the unsaved edit after a confirm. Review diff shows the current server text beside the unsaved text. Overwrite is available to the admin UI only, and asks "Overwrite the newer version with your edit?"
+4. A key client that sends a stale `expected_version` receives the MCP conflict in section 5.16 and does not overwrite.
 
 ---
 
 ## 3. Create, edit, and remove parity
 
-REST routes below are admin routes. MCP tools use the existing MCP bearer auth. Destructive MCP tools say so in the description.
+The Web UI calls these routes with the admin session. The same routes also accept `ADMIN_TOKEN` or an `omcp_` key. A key is limited by its Space and scopes, and admin-only rows reject a key, as section 5.11 defines. MCP tools use the existing MCP bearer auth. Destructive MCP tools say so in the description.
 
 Where a route or tool does not exist on `dev` today, the table says **new**.
 
@@ -505,6 +530,32 @@ Revoke confirm: "Revoke grandfathered LAN HTTP targets? 2 stored webhook URLs st
 
 Admin password is not edited in the UI. It stays an environment value, so a browser session cannot lock the operator out by changing it.
 
+Timezone and backup schedule are Settings updates on the same `PATCH /api/settings` and `update_settings` path. Changing them writes an audit row.
+
+### 3.10 Spaces
+
+Spaces are managed in Settings. The UI may show only the default Space until the operator adds another. The schema, API, and MCP support more than one Space from the first v2 release.
+
+| Action | UI | REST | MCP | Side effects |
+| --- | --- | --- | --- | --- |
+| Create | Settings → Spaces | `POST /api/spaces` **new** | `create_space` **new**, admin token only | Creates the Space and an Inbox project inside it. Does not copy members or keys |
+| Rename | Settings → Spaces | `PATCH /api/spaces/:id` **new** | `update_space` **new**, admin token only | Name and slug change. Ids of records and members stay |
+| Delete | Settings → Spaces | `GET /api/spaces/:id/delete-preview` **new**, `DELETE /api/spaces/:id` **new** | `preview_delete_space`, `delete_space` **new**, both admin token only and described as destructive | Writes a Space backup first. Then deletes that Space's records, members, groups, projects, labels, hooks, keys, deliveries, and audit rows. The last remaining Space cannot be deleted |
+
+Create and rename require a unique slug. Handles, project slugs, group slugs, and label names are unique inside one Space and may repeat in another Space.
+
+Delete confirm, typed with the Space name: "Delete Space Lab B? Type Lab B to confirm. Board saves a backup of this Space first, then deletes its records, members, groups, projects, labels, hooks, and API keys. Other Spaces stay. This cannot be undone except by restoring that backup."
+
+Last-Space error: "The last Space cannot be deleted."
+
+### 3.11 Key scopes
+
+Edited on Connect, on the key row. `PATCH /api/keys/:id` and `update_api_key` accept `access` (`read` or `write`), `projectIds`, and `labelNames`. Empty project list means every project in the key's Space. Empty label list means every label in the key's Space. A key cannot be moved to another Space. Create a new key in the other Space instead.
+
+Scope change confirm is not required. The audit row records the old and new access, projects, and labels.
+
+Rotate copies the old key's Space and scopes onto the new key.
+
 ---
 
 ## 4. States
@@ -522,6 +573,9 @@ Admin password is not edited in the UI. It stays an environment value, so a brow
 | Settings | Each section renders its controls even when lists are empty. Global hooks empty: "No global hooks. Member webhooks still deliver." Audit empty: "No admin actions recorded yet." | Section skeletons | Banner with Retry. A failed save keeps the typed values |
 | First run | Not an empty state. Each step explains the one action | Button shows Working | Inline error, step does not advance |
 | Login | Not applicable | Button shows Working | Invalid credentials, locked, or 429 with wait time |
+| Space switcher | Hidden while only the default Space exists | Space names load with the shell | "Spaces could not be loaded." Retry. The current Space stays selected |
+| Backups | "No backups yet." | List skeleton | "Backup failed." The failure also appears in the audit log. Retry runs a manual backup |
+| Conflict sheet | Not applicable | Save shows Working | "This record changed while you were editing." Reload, Review diff, Overwrite |
 
 ### 4.2 Offline and slow connections
 
@@ -535,10 +589,12 @@ Admin password is not edited in the UI. It stays an environment value, so a brow
 
 - Validation: 400, message next to the field, focus moves to the first invalid field.
 - 401 on an admin route: session expired. Redirect to login. Unsaved sheet text is kept in `sessionStorage` and offered back after login.
-- 403: the action is not allowed. The message says why. Insecure mode does not produce 403 for admin routes.
-- 404: the item was removed. The screen returns to the parent list.
+- 403: the action is not allowed. The body includes `code`. `scope_read_only`, `scope_project`, and `scope_label` are defined in section 5.11. The message says why. Insecure mode does not produce 403 for admin routes.
+- 404: the item was removed, or it belongs to another Space. The response does not say which. The screen returns to the parent list.
+- 409: version conflict. The body includes the current record. The sheet shows the conflict actions in journey 2.13.
+- 428: a mutating record request omitted the version. The UI always sends it. A raw client sees `version_required`.
 - 429: show the wait from `Retry-After`.
-- MCP permission failures stay in the MCP error body. The Web UI does not call MCP.
+- MCP errors use the codes in section 5.11. The Web UI does not call MCP.
 
 ### 4.4 Insecure open-admin banner
 
@@ -576,25 +632,27 @@ Cookie-authenticated mutations (`POST`, `PATCH`, `DELETE` under `/api/`) require
 
 ### 5.4 Admin audit log
 
-New table `admin_audit_log`: `id`, `at`, `actor_type` (`admin_session`, `admin_token`, `api_key`), `actor_id`, `actor_label`, `action`, `entity_type`, `entity_id`, `summary`. No secrets in `summary`.
+New table `admin_audit_log`: `id`, `space_id`, `at`, `actor_type` (`admin_session`, `admin_token`, `mcp_token`, `api_key`), `actor_id`, `actor_label`, `action`, `entity_type`, `entity_id`, `summary`. No secrets in `summary`. Board-wide actions (login settings, Public URL, timezone, backup schedule, whole-Board reset) use the default Space id and `entity_type` `board`, so every audit row still belongs to exactly one Space.
 
-Recorded actions: create, edit, revoke, remove, archive, restore, purge, rotate, import, export, reset, settings change, login failure is not stored here (rate-limit counters stay separate).
+Recorded actions: create, edit, revoke, remove, archive, restore, purge, rotate, scope change, import, export, reset, settings change, backup success, backup failure, restore. Login failure is not stored here (rate-limit counters stay separate).
 
 Actor: admin session is labeled `admin`. An API key is labeled with the key label and bound member handle when present. MCP mutations that change members, keys, hooks, or settings write the same log.
 
-UI: Settings → Audit log. Filters: actor, action, entity type, date range. Phone: cards. Desktop: table.
+UI: Settings → Audit log. Filters: Space, actor, action, entity type, date range. Phone: cards. Desktop: table. A key with read access can list audit rows for its own Space only.
 
 Retention: default 180 days, editable in Settings → Delivery next to delivery-log retention. A daily sweep deletes older rows. Minimum 7 days, maximum 3650.
 
-REST: `GET /api/audit?actor=&action=&entity=&from=&to=&limit=` **new**.
+REST: `GET /api/audit?space=&actor=&action=&entity=&from=&to=&limit=` **new**. A key sees only its own Space. A `space` value for another Space returns 404. An admin session may pass `space` or omit it to see every Space.
 
 MCP: `list_admin_audit` **new**, same filters, read-only.
 
 ### 5.5 Danger zone
 
-Export, `GET /api/board/export` extended, MCP `export_board`:
+Export, `GET /api/board/export?scope=space|board&space_id=` extended, MCP `export_board` with the same `scope` and `space_id`. A key may export only its own Space. An admin may export one Space or the whole Board.
 
-Included: format version, exported time, projects, labels, groups and rosters, members without webhook secrets, records including archived, comments and activity, global hook names and URLs and label filters without secrets, key metadata (id, label, note, prefix, fingerprint, status, member id, created, last used) without hashes or secrets, non-secret settings (Public URL, LAN HTTP flag, delivery limits, retention).
+Included: format version, exported time, scope, Space ids and names, projects, labels, groups and rosters, members without webhook secrets, records including archived, comments and activity, global hook names and URLs and label filters without secrets, key metadata (id, label, note, prefix, fingerprint, status, member id, Space, access, project ids, label names, created, last used) without hashes or secrets, non-secret settings (Public URL, timezone, LAN HTTP flag, delivery limits, retention). A Space export includes only that Space's rows. A Board export includes every Space.
+
+Record bodies and comments are exported as the stored source text. Export does not render HTML.
 
 Excluded, and listed in the export header as excluded: API key hashes and secrets, webhook Bearer secrets, HMAC secrets, `OPEN_MCP_HOOK_KEY`, admin password, admin token, session material, OAuth tokens, VAPID private key.
 
@@ -602,19 +660,26 @@ Import, `POST /api/board/import` extended, MCP `import_board`:
 
 - Dry run first: `POST /api/board/import?dry_run=1` returns counts of creates, updates, skips, and conflicts. Nothing is written.
 - Validation: reject the whole file if the version is unknown, JSON is invalid, or a record is missing an id. Show the first error and the count of further errors.
-- Conflict: same id and different `updated_at`. Default is keep the newer `updated_at`. The preview lists each conflict. The operator can choose keep existing for all.
+- Conflict: same id and different `version`. Default is keep the higher `version`. The preview lists each conflict. The operator can choose keep existing for all.
+- Scope: a Space import writes only into the Space named in the request. Ids that already exist in another Space are rejected as conflicts, because an id belongs to one Space. A Board import may create missing Spaces.
 - Secrets are not in the file, so import does not recreate keys or webhook secrets. After import, Connect shows keys that were not in the backup as unchanged. Members imported without secrets show webhook Not set.
+- Import accepts `scope=space` or `scope=board`, matching export.
 
 Reset:
 
-1. Confirm by typing `RESET`.
-2. Board writes an automatic export to the data directory and offers the download.
-3. Then, in one transaction: delete records, activity, links, deliveries, change log, members, groups, projects, labels, hooks, keys, OAuth clients, first-run state, and audit rows. Reseed the owner member and the default Inbox project.
-4. Survives reset: environment variables, `ADMIN_PASSWORD`, `ADMIN_TOKEN`, `OPEN_MCP_HOOK_KEY`, database files themselves, Public URL if it came from the environment. UI-stored Public URL is cleared, so the environment value applies again.
-5. Does not survive: keys, webhooks, records, UI settings, first-run progress, audit log. The automatic backup is the recovery path.
-6. After reset, the next load starts first run.
+Reset accepts `scope=space` or `scope=board`.
 
-Reset confirm text: "Reset Board? Type RESET to confirm. Board saves a backup first, then deletes records, members, groups, projects, labels, hooks, and API keys. The admin password and environment settings stay. This cannot be undone except by importing the backup."
+1. Confirm by typing `RESET` for the whole Board, or the Space name for a Space reset.
+2. Board writes an automatic backup into the backup list and offers the download. A Space reset backs up that Space. A Board reset backs up the whole Board.
+3. Space reset, in one transaction: delete that Space's records, activity, links, deliveries, members, groups, projects, labels, hooks, keys, and audit rows. Reseed that Space's Inbox project. Other Spaces stay. The default Space keeps the owner member after reseed.
+4. Board reset, in one transaction: the same deletion across every Space, plus OAuth clients, first-run state, and extra Spaces. Reseed the default Space, the owner member, and Inbox.
+5. Survives either reset: environment variables, `ADMIN_PASSWORD`, `ADMIN_TOKEN`, `OPEN_MCP_HOOK_KEY`, database files, backup files, Public URL and timezone when they came from the environment or were confirmed. UI-stored Public URL is cleared on a Board reset, so the environment value applies again. A Space reset does not clear Board-wide settings.
+6. Does not survive a Board reset: keys, webhooks, records, extra Spaces, UI settings, first-run progress, audit log. The automatic backup is the recovery path.
+7. After a Board reset, the next load starts first run. After a Space reset, the operator stays in that Space and sees its empty Work view.
+
+Board reset confirm: "Reset Board? Type RESET to confirm. Board saves a backup first, then deletes every Space's records, members, groups, projects, labels, hooks, and API keys. The admin password and environment settings stay. This cannot be undone except by restoring the backup."
+
+Space reset confirm: "Reset Space Lab B? Type Lab B to confirm. Board saves a backup of this Space first, then deletes its records, members, groups, projects, labels, hooks, and API keys. Other Spaces stay."
 
 ### 5.6 LAN HTTP, rate limits, service worker
 
@@ -629,19 +694,28 @@ Every UI mutation in section 3 has a REST route and an MCP tool, including the r
 
 MCP tools that do not belong in the Web UI stay: `pickup`, `briefing`, `recall`, `open_tasks`, `search_notes`, `open_daily_note`, `list_changes`, `sweep_overdue`. The UI covers the same data through Work and Settings.
 
+Every MCP tool description states that results are limited to the caller's Space. Admin-token MCP calls accept `space`. An `omcp_` key that passes a different `space` receives the not-found error in section 5.11. Key scope requirements are the matrix in section 5.11.
+
+REST routes accept `space_id` on create and `space` on list. A key's REST calls are scoped the same way as its MCP calls. The Web UI uses the admin session and the Space switcher.
+
 ### 5.8 Data migration
 
-Idempotent migrations, safe to re-run:
+Each migration is idempotent and runs inside one transaction. Before the first pending migration of a boot, Board writes a pre-migration backup. Failure behavior is section 5.13.
 
+- `spaces`, with the default Space `spc_default`, name `Default`, slug `default`
+- `space_id` not null, foreign key to `spaces(id)`, and an index on `space_id`, added to records, members, groups, group members, projects, labels, member hooks, group hooks, global hooks, keys, deliveries, change log, activity, links, and audit rows. Existing rows receive `spc_default`
+- Unique indexes become per Space: `(space_id, lower(handle))`, `(space_id, slug)` for projects and groups, `(space_id, name)` for labels
+- `version integer not null default 1` on records, members, groups, projects, labels, hooks, and spaces
+- Key columns `access`, `project_ids`, `label_names`. Existing keys become `write`, empty project list, empty label list, default Space
 - `admin_audit_log`
-- `labels` registry, backfilled from distinct record tags and subscription labels
-- `board_settings` keys: `public_url`, `first_run`, `audit_retention_days`, `delivery_retention_days`
+- `labels` registry, backfilled per Space from distinct record tags and subscription labels
+- `board_settings` keys: `public_url`, `timezone`, `first_run`, `audit_retention_days`, `delivery_retention_days`, `backup_interval`, `backup_retention`
 - Permanent-delete support does not need a column. Archive continues to use `trashed_at`
 - Key fingerprint is computed on read from the stored hash. No new secret column
 - PGlite transaction serialization is code, not a migration
 - Member unassign rule is code, not a migration
 
-Existing URLs: section 1.4. Existing keys, hashes, and prefixes stay valid. Existing env vars stay valid. `PUBLIC_URL` is an additional alias.
+Existing URLs: section 1.4. Existing keys, hashes, and prefixes stay valid. Existing env vars stay valid. `PUBLIC_URL` is an additional alias. `OPEN_MCP_TIMEZONE` may set the initial timezone. The Settings value wins after the operator confirms it.
 
 What the upgrading user sees: section 2.11.
 
@@ -665,6 +739,151 @@ Not in the first v2 implementation. Recorded so the IA leaves room.
 - Permission denied: Settings shows how to re-enable in the browser. Board does not re-prompt on every visit.
 
 ---
+
+### 5.11 Spaces, key scopes, and errors
+
+Isolation:
+
+- Records, members, groups, projects, labels, member hooks, group hooks, global hooks, keys, delivery rows, and audit rows each store exactly one `space_id`.
+- An `omcp_` key is bound to one Space at creation. Every `/mcp` tool and every REST route called with that key adds `space_id = key.space_id` to the query. The client cannot widen that scope.
+- An id that exists in another Space returns HTTP 404 with `{ "error": "not_found", "code": "not_found" }`. The body does not say the id exists elsewhere. MCP returns JSON-RPC error `-32004`, message `Not found.`
+- The admin session and `ADMIN_TOKEN` can see every Space. List routes without `space` return every Space for admin, and each row includes `spaceId`. Creates from admin use the switcher's Space, or `space_id` in the body.
+- MCP admin calls authenticate with `ADMIN_TOKEN` or `MCP_TOKEN` and pass `space` on tools that read or write Space data. Those two tokens are Board-wide admin credentials, not Space keys. A normal key that passes `space` equal to its own Space is accepted. A normal key that passes any other `space` receives `-32004`.
+- An OAuth access token is bound to one Space when the operator approves it. The consent screen names that Space. The token then follows the same Space and scope rules as an `omcp_` key.
+- Member webhooks, group webhooks, and global hooks fire only for events in their own Space. The environment firehose `OPEN_MCP_WEBHOOK_URL` receives events from the default Space only.
+- The same handle, project slug, group slug, or label name may exist in two Spaces. Inside one Space each of those names is unique.
+
+Key scopes, enforced on `/mcp` and on REST calls that present the key:
+
+| Access | Meaning |
+| --- | --- |
+| `read` | Read tools and GET routes only |
+| `write` | Read and write, still limited by Space, projects, and labels |
+
+Project restriction: when `projectIds` is non-empty, the key can see and change only records in those projects. It can list those projects and cannot create a project. Label restriction: when `labelNames` is non-empty, the key can see and change only records that carry at least one of those labels. A record with no labels is outside a label-restricted key. Both restrictions apply together when both are set. Space restriction always applies.
+
+Default for keys that exist at migration: `write`, all projects, all labels, default Space.
+
+REST scope failure: HTTP 403 and one of:
+
+- `{ "error": "This key is read-only.", "code": "scope_read_only" }`
+- `{ "error": "This key cannot access that project.", "code": "scope_project" }`
+- `{ "error": "This key cannot access that label.", "code": "scope_label" }`
+
+MCP scope failure: JSON-RPC error `-32003`, message equal to the REST `error` string, `data.code` equal to the REST `code`.
+
+A missing or unknown key stays 401. Scope errors are 403 because the caller is authenticated and the action is outside the key. Cross-Space ids stay 404 so a key cannot probe another Space.
+
+Scope matrix. "read" means `read` or `write`. "write" means `write` only. "admin" means admin session or `ADMIN_TOKEN`. Project and label restrictions further narrow record tools.
+
+| Tool or route | Required scope |
+| --- | --- |
+| `list_directory`, `list_groups`, `list_group_members`, `list_projects`, `list_notes`, `get_note`, `read_note`, `search_notes`, `recall`, `briefing`, `open_tasks`, `pickup`, `list_activity`, `list_record_links`, `list_subtasks`, `list_changes`, `list_webhook_deliveries`, `list_global_webhooks`, `list_admin_audit`, `get_settings`, `export_board` | read |
+| `GET /api/board`, `GET /api/board/:id`, `GET /api/directory`, `GET /api/groups`, `GET /api/projects`, `GET /api/changes`, `GET /api/audit`, `GET /api/settings`, `GET /api/board/export` | read |
+| `create_note`, `update_note`, `append_to_note`, `capture`, `leave_handoff`, `claim`, `complete`, `reopen_note`, `add_comment`, `set_project`, `set_tags`, `add_watcher`, `remove_watcher`, `link_records`, `unlink_records`, `delete_note`, `restore_note`, `purge_note`, `bulk_update_notes`, `open_daily_note`, `import_board` | write |
+| `POST /api/board`, `PATCH /api/board/:id`, `POST /api/board/:id/trash`, `POST /api/board/:id/restore`, `DELETE /api/board/:id`, `POST /api/board/bulk`, `POST /api/board/import` | write |
+| `create_directory_member`, `update_directory_member`, `delete_directory_member`, `create_group`, `update_group`, `delete_group`, `add_group_member`, `remove_group_member`, `create_project`, `update_project`, `archive_project`, `restore_project`, `create_label`, `rename_label`, `delete_label`, `create_global_webhook`, `update_global_webhook`, `delete_global_webhook`, `retry_webhook_delivery`, `replay_failed_webhook_deliveries`, `update_settings`, `create_api_key`, `update_api_key`, `revoke_api_key`, `delete_api_key`, `rotate_api_key` | admin |
+| Matching admin REST routes for those tools, plus Spaces, backups, and reset | admin |
+| `create_space`, `update_space`, `delete_space`, `preview_delete_space`, `list_backups`, `create_backup`, `restore_backup`, `delete_backup` | admin |
+
+Admin-only REST or MCP called with a read-write key returns 403 `{ "error": "This action requires admin.", "code": "admin_required" }` or MCP `-32003` with `data.code` `admin_required`. A read-only key receives `scope_read_only` first.
+
+`pickup`, `briefing`, and `open_tasks` are read tools. `claim` and `complete` are write tools. A read-only key that calls `claim` receives `scope_read_only`.
+
+### 5.12 Scheduled backups
+
+Settings → Backups:
+
+- Interval: off, hourly, or daily. Default daily.
+- Retention: keep the newest N backups, default 14, minimum 1, maximum 90. Older backup files are deleted after a successful new backup.
+- Storage: `backups/` under `PGLITE_DATA_DIR` for embedded mode, or `OPEN_MCP_BACKUP_DIR` when set. Postgres installs use the same directory. The directory is not served as static files. Download goes through an admin route.
+- Each backup is a JSON file with the same inclusion and exclusion rules as export. Secrets are absent. The file header lists the excluded secret classes.
+- The list shows time, scope (one Space or the whole Board), reason (`scheduled`, `manual`, `pre_reset`, `pre_migration`, `pre_restore`), and size.
+- Actions: Download, Restore, Delete. Restore runs a dry-run preview first, then writes a `pre_restore` backup, then applies the file. Delete confirm: "Delete backup from 29 Dec 2026 02:00 UTC? The file is removed. Board data stays."
+- Reset's automatic backup and the pre-migration backup are rows in this same list.
+- A Space backup contains one Space. A Board backup contains every Space. Restore uses the file's scope.
+- Failure: the backup row is marked failed, Settings shows "Backup failed" with the time and a short error, and the audit log records `backup_failed`. The Board keeps serving. The next interval tries again.
+
+Routes, all admin and **new**: `GET /api/backups`, `POST /api/backups`, `GET /api/backups/:id/download`, `POST /api/backups/:id/restore?dry_run=1`, `DELETE /api/backups/:id`. MCP: `list_backups`, `create_backup`, `restore_backup`, `delete_backup`, admin token only. `restore_backup` is described as destructive.
+
+### 5.13 Upgrade failure
+
+Every migration runs in a transaction. There is no non-transactional migration in v2.
+
+1. If any migration is pending, write a `pre_migration` backup first. If that backup fails, do not start migrations, do not listen, and exit non-zero with the backup error.
+2. Run each pending migration in order, each in its own transaction. Commit the migration and its schema-version row together.
+3. If a migration throws, roll back that transaction. Do not record the migration as applied. Do not listen. Exit non-zero. Log the migration id, the error, and the pre-migration backup path.
+4. Migrations that committed earlier in the same boot stay committed. The database is on that last committed schema, never on a half-applied migration.
+5. Restore path: run the previous Board version, which matches the last committed schema, or restore the pre-migration backup. The backup file is listed in Settings once a Board version that knows the backup list is running. Until then the operator restores the file named in the log.
+
+### 5.14 Time zones
+
+- Settings stores one Board timezone as an IANA name, for example `America/New_York`. First run prefills it from the browser. The operator confirms it. `OPEN_MCP_TIMEZONE` is the initial value when Settings is empty.
+- `due_at` and `sla_at` are stored as UTC instants.
+- API and MCP accept an instant with an offset or `Z`, or a date-only `YYYY-MM-DD`. A date-only due date means the record becomes overdue at the start of the next calendar day in the Board timezone. Board stores that next-midnight instant in UTC.
+- API and MCP return the UTC instant, the Board timezone, and `due_on` when the stored instant is exactly that next-midnight boundary. Otherwise `due_on` is null and clients show the instant in the Board timezone.
+- Overdue means `due_at <= now` in UTC, status is not done, and the record is not archived. The phone, a bot, and a webhook use that same comparison. Display converts the instant into the Board timezone. The browser's own zone is not used for overdue.
+- DST gap: a local time that does not exist is moved forward to the next valid instant in the Board timezone.
+- DST overlap: a local time that occurs twice uses the earlier offset.
+- Changing the Board timezone does not rewrite stored instants. Date-only values already stored keep their UTC instant. New date-only input uses the new timezone. Settings says that when the timezone changes.
+
+### 5.15 Untrusted content
+
+Bots write record bodies and comments. The UI renders that text. It does not execute it.
+
+Renderer: `markdown-it` with `html: false`, then `DOMPurify` on the HTML markdown-it produced. `html: false` keeps raw HTML in the source from becoming markup. DOMPurify is the second gate if a markdown-it rule emits a tag or attribute outside the allowlist. The current hand-written renderer is replaced, because it builds HTML strings and its link rule is narrower than the allowlist below.
+
+Allowlist passed to DOMPurify:
+
+- Tags: `p`, `br`, `h1`, `h2`, `h3`, `h4`, `ul`, `ol`, `li`, `blockquote`, `pre`, `code`, `strong`, `em`, `a`, `hr`, `table`, `thead`, `tbody`, `tr`, `th`, `td`
+- Attributes: `href` on `a`, `rel` on `a`, `target` on `a`, `class` on `code` only when the value matches `^language-[a-z0-9+-]+$`
+- No `style`, no `id`, no event handler attributes, no `img`, no `svg`, no `iframe`, no `form`, no raw HTML
+
+Links:
+
+- Allowed schemes: `http`, `https`, `mailto`. Any other scheme, including `javascript`, `data`, and `vbscript`, drops the link and leaves the link text.
+- `http` and `https` links render with `target="_blank"` and `rel="noopener noreferrer nofollow"`.
+- `mailto` links render with `rel="noopener noreferrer nofollow"` and no `target`.
+
+Images: not rendered. Markdown image syntax shows the alt text as plain text. Board has no image upload store, and a remote image would reveal the reader's network address to the image host. A bot can still put an image URL in the body as a normal link.
+
+Response headers on HTML, API, and MCP responses:
+
+```
+Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'
+X-Content-Type-Options: nosniff
+Referrer-Policy: no-referrer
+X-Frame-Options: DENY
+Permissions-Policy: camera=(), microphone=(), geolocation=()
+```
+
+v2 moves inline style attributes into CSS so `style-src 'self'` holds. `img-src` allows `data:` for the app icons only. Record bodies cannot add images.
+
+Webhook payloads and exports carry the stored source text. They do not carry rendered HTML. A receiver that renders that text must sanitize it. Board's own UI is the renderer covered by this section.
+
+XSS corpus, stored in a record body and in a comment, then opened in the UI, exported, and delivered to a test webhook:
+
+- `<script>alert(1)</script>`
+- `<img src=x onerror=alert(1)>`
+- `[click](javascript:alert(1))`
+- `[click](data:text/html,alert(1))`
+- `<a href="https://example.com" onclick="alert(1)">x</a>`
+- `"><svg/onload=alert(1)>`
+- markdown link with a newline inside the URL
+- `<iframe src="https://example.com"></iframe>`
+
+The rendered page contains none of those tags or handlers. The export and the webhook body contain the original source text.
+
+### 5.16 Concurrent edits
+
+- Editable entities carry `version`, starting at 1 and increasing by 1 on every successful write: records, members, groups, projects, labels, hooks, and Spaces.
+- GET responses include `version` and `ETag: "<version>"`.
+- REST updates send `If-Match: "<version>"`. A missing header returns 428 `{ "error": "Version required.", "code": "version_required" }`. A mismatch returns 409 `{ "error": "Version conflict.", "code": "version_conflict", "current": { ... } }` with the current entity.
+- MCP update tools require `expected_version`. A mismatch returns JSON-RPC `-32009`, message `Version conflict: current version is <n>. Reload and retry.`, and `data.current` with the current entity.
+- The UI conflict actions are journey 2.13. Overwrite is admin UI only. It reloads the current version and writes the operator's text with that version. A key cannot overwrite a conflict.
+- Bulk update sends an expected version per id. The response lists each id as updated or conflict. Conflicting ids are left unchanged. Updated ids commit together.
+- Claim is atomic. One statement updates the record only when it is unclaimed, or already claimed by the same actor, and status is not done. The winner's version increases. The loser receives 409 on REST or `-32009` on MCP, with the current assignee. A second claim by the same actor succeeds and does not change the assignee.
+- `claim` by record id requires `expected_version`. `claim` by title may omit `expected_version`, because the caller may not have read the record. The atomic claim still decides the winner. If `expected_version` is present, both checks apply.
 
 ## 6. Mobile design standards
 
@@ -745,7 +964,7 @@ At iPhone SE and iPhone 15 Pro Max, and a desktop viewport for the unchanged des
 ### 7.2 i18n readiness
 
 - UI strings live in one module, not inline in components, so a later locale can replace them.
-- Dates use `Intl.DateTimeFormat` with the browser locale.
+- Dates use `Intl.DateTimeFormat` with the browser locale for language and the Board timezone for the zone. The zone name is shown next to due times.
 - Layout does not assume English string length. Buttons wrap and stay fully visible.
 - v2 ships English only. No locale switcher in this plan.
 
@@ -759,9 +978,16 @@ At iPhone SE and iPhone 15 Pro Max, and a desktop viewport for the unchanged des
 ### 7.4 Testing strategy
 
 - Unit: label rename and delete effects, export redaction, import dry run and conflict choice, Public URL validation, endpoint allowlist for Test connection, audit retention sweep, unique-name unassign, PGlite nested and concurrent transactions, service worker bypass rules, route redirects.
-- Playwright desktop: each journey in section 2 that a browser can perform, including first run, key create and rotate, member remove, archive and restore, danger-zone dry run.
-- Playwright iPhone SE and 15 Pro Max: section 6.5, plus first run, bottom bar, record sheet, bulk select mode, compact insecure banner.
-- First-run E2E: empty database, login, add bot, create key, copy is available, test connection against the test server, land on Work. Second run: reload resumes. Skip lands on Work. Restart from Settings returns to step A.
+- Isolation: two Spaces, two keys. Each key lists only its Space. A cross-Space record, member, group, project, label, hook, key, delivery, or audit id returns 404 on REST and the MCP not-found error. Handles and labels may repeat across Spaces and may not repeat inside one Space. A hook in Space A does not fire for a record change in Space B.
+- Scopes: read-only key can call read tools and cannot call write tools. Project-restricted and label-restricted keys cannot read or write outside the restriction. REST returns 403 with the codes in section 5.11. MCP returns `-32003`. Existing-key migration yields read-write, all projects, default Space. Scope changes write an audit row.
+- XSS: the payload corpus in section 5.15 is stored, rendered, exported, and placed in a webhook body. Rendered HTML matches the allowlist. Export and webhook bodies contain the raw source and no script execution path on the Board origin.
+- Concurrency: stale `If-Match` returns 409 with the current record. MCP stale `expected_version` returns `-32009`. Two claims on one open record: one succeeds, the other receives the claim conflict. Bulk update reports per-id conflicts and does not apply the conflicting ids.
+- Time: date-only due dates, DST gap and overlap, and overdue agreement between the API, the Overdue chip, and a webhook payload.
+- Backups: scheduled backup appears in the list, secrets are absent from the file, restore preview writes nothing, restore writes a backup first, a failed backup writes Settings state and an audit row. Pre-migration and pre-reset backups appear in the same list.
+- Migration failure: a forced failing migration rolls back, the process exits non-zero, and the schema version stays at the previous migration.
+- Playwright desktop: each journey in section 2 that a browser can perform, including first run, key create and rotate, member remove, archive and restore, danger-zone dry run, Space create, conflict dialog, and backup restore preview.
+- Playwright iPhone SE and 15 Pro Max: section 6.5, plus first run, bottom bar, record sheet, bulk select mode, compact insecure banner, and the Space switcher once a second Space exists.
+- First-run E2E: empty database, login, confirm timezone, add bot, create key, copy is available, test connection against the test server, land on Work. Second run: reload resumes. Skip lands on Work. Restart from Settings returns to step A.
 - Dead-button crawl: every button, tab, chip, and link on Work, Members, Connect, Settings, first run, and login either changes state, navigates, or is disabled with a visible reason.
 - CI: typecheck, unit tests, build, Playwright. A v2 PR is not ready until those pass.
 
@@ -817,8 +1043,13 @@ Legend: UI-D is the desktop UI on current `dev`. UI-P is whether the same action
 | Import | Dry run and apply | Gap in UI | Gap | Partial, no dry run | Partial |
 | Reset | Typed confirm | Gap | Gap | Gap | Gap |
 | First run | Resume server-side | Gap | Gap | Gap | N/A |
+| Space | Create, rename, delete | Gap | Gap | Gap | Gap |
+| Key scope | View and edit | Gap | Gap | Gap | Gap |
+| Record | Version conflict | Gap | Gap | Gap | Gap |
+| Backup | Schedule, list, restore, download, delete | Gap | Gap | Gap | Gap |
+| Timezone | Set and display | Gap | Gap | Gap | Gap |
 
-v2 is done for CRUD when every Gap in this matrix is Y, on both desktop and phone, with the confirm text in section 3.
+v2 is done for CRUD when every Gap in this matrix is Y, on both desktop and phone, with the confirm text in section 3. Isolation, scope, XSS, concurrency, backup, migration-failure, and timezone tests in section 7.4 must also pass.
 
 ---
 
@@ -828,7 +1059,7 @@ The changelog below records the passes. Each finding was resolved in the body be
 
 ### Open questions for the owner
 
-None. Decisions that could have been questions are recorded in the body: UI Public URL overrides environment, reset keeps environment secrets and clears UI Public URL, web push is a later phase, projects are archived and kept, permanent record delete is allowed only from Archived, Test connection may call only an allowlisted host.
+None. Decisions that could have been questions are recorded in the body: UI Public URL overrides environment, reset keeps environment secrets and clears UI Public URL, web push is a later phase, projects are archived and kept, permanent record delete is allowed only from Archived, Test connection may call only an allowlisted host, Spaces isolate every listed entity, existing keys migrate as read-write in the default Space, record images are not rendered, migrations are transactional with a pre-migration backup, and due dates are UTC instants interpreted in the Board timezone.
 
 ---
 
@@ -904,3 +1135,38 @@ Found:
 - Destructive confirms omitted Clear Bearer and Clear HMAC.
 
 Resolved: legend rewritten as a current-`dev` audit. Restore, member Clear, and group webhook rows corrected. Section 1.6 states the server-side test limit. Clear Bearer and Clear HMAC confirm text added to section 3.1.
+
+### Pass 6 — Spaces, scopes, and the review gaps
+
+Found:
+
+- The plan had no Space model, so a later shared install would mix separate businesses with personal bots.
+- Keys had no read-only or project and label limits.
+- Record rendering, concurrent edits, scheduled backups, migration failure, and Board timezone were unspecified or hedged.
+- Upgrade text still said old data stays untouched only "if the migration is transactional."
+
+Resolved: sections 3.10, 3.11, 5.11 through 5.16, journeys 2.12 and 2.13, and the matching updates to navigation, Settings, export, import, reset, migration, tests, and the audit matrix. The upgrade hedge is removed. Every migration is transactional and preceded by a backup.
+
+### Pass 7 — contradictions introduced by those additions
+
+Found:
+
+- Journey 2.13 pointed the MCP conflict at section 5.11, which defines scope errors. Conflicts are in section 5.16.
+- Section 3 still said REST routes are admin-only, while section 5.11 scopes key calls on REST.
+- Audit `space` filtering said a key both ignores another Space and returns 404.
+- Parity text said a key might never call REST.
+- `MCP_TOKEN` is a current MCP credential and was missing from the admin Space rule.
+- The audit actor list omitted `MCP_TOKEN`.
+
+Resolved: conflict reference corrected. Section 3 now says the UI uses the admin session and keys follow section 5.11. Audit and parity text require 404 for another Space. `ADMIN_TOKEN` and `MCP_TOKEN` are Board-wide MCP admin credentials and must pass `space`. Audit actor type includes `mcp_token`.
+
+### Pass 8 — leftover edges in claim, OAuth, and reset
+
+Found:
+
+- `claim` today accepts a title, so requiring `expected_version` on every claim would break callers that never read the record.
+- OAuth access tokens were not bound to a Space.
+- A Space reset of the default Space had to say the owner is reseeded.
+- Date display still said browser locale only, which would disagree with the Board timezone.
+
+Resolved: claim by id requires `expected_version`, claim by title relies on the atomic claim. OAuth consent binds the token to one Space. Default Space reset reseeds the owner. Date display uses the browser locale for language and the Board timezone for the zone. No open question remained that the plan could decide.
