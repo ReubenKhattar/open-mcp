@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { apiFetch, versionHeaders, type ApiKeyRecord, type AppConfig, type DirectoryMember } from "../api";
 import { copyText } from "../lib/clipboard";
 import { clientSnippet, defaultEndpointChoice, endpointForChoice, type ClientTab } from "../lib/snippets";
@@ -49,6 +49,7 @@ export function FirstRunScreen({
   const [timezone, setTimezone] = useState(() => Intl.DateTimeFormat().resolvedOptions().timeZone);
   const [spaces, setSpaces] = useState<SpaceRecord[]>([]);
   const [spaceName, setSpaceName] = useState("Default");
+  const edited = useRef({ owner: false, timezone: false, space: false });
   const [spaceId, setSpaceId] = useState("spc_default");
   const [newSpaceName, setNewSpaceName] = useState("");
   const [botName, setBotName] = useState("");
@@ -91,17 +92,19 @@ export function FirstRunScreen({
     const owner = directory.members.find((member) => member.kind === "user") ?? directory.members[0];
     if (owner) {
       setOwnerId(owner.id);
-      setOwnerName(owner.name);
-      setOwnerHandle(owner.handle);
+      if (!edited.current.owner) {
+        setOwnerName(owner.name);
+        setOwnerHandle(owner.handle);
+      }
     }
     const listed = spaceList.spaces ?? [];
     setSpaces(listed);
     const current = listed.find((space) => space.id === "spc_default") ?? listed[0];
     if (current) {
       setSpaceId(current.id);
-      setSpaceName(current.name);
+      if (!edited.current.space) setSpaceName(current.name);
     }
-    if (settings.settings.timezone) setTimezone(settings.settings.timezone);
+    if (settings.settings.timezone && !edited.current.timezone) setTimezone(settings.settings.timezone);
     setExistingKeys(keys.keys.filter((key) => key.status === "active"));
     setMemberId(run.memberId ?? null);
     setKeyId(run.keyId ?? null);
@@ -310,19 +313,19 @@ export function FirstRunScreen({
         <form className="card" onSubmit={(e) => { e.preventDefault(); void run(saveSpaces); }}>
           <label className="field">
             <span>{strings.ownerName}</span>
-            <input type="text" inputMode="text" enterKeyHint="next" autoCapitalize="words" autoCorrect="on" spellCheck={true} autoComplete="name" value={ownerName} onChange={(e) => setOwnerName(e.target.value)} />
+            <input type="text" inputMode="text" enterKeyHint="next" autoCapitalize="words" autoCorrect="on" spellCheck={true} autoComplete="name" value={ownerName} onChange={(e) => { edited.current.owner = true; setOwnerName(e.target.value); }} />
           </label>
           <label className="field">
             <span>{strings.ownerHandle}</span>
-            <input type="text" inputMode="text" enterKeyHint="next" autoCapitalize="off" autoCorrect="off" spellCheck={false} autoComplete="username" value={ownerHandle} onChange={(e) => setOwnerHandle(e.target.value)} />
+            <input type="text" inputMode="text" enterKeyHint="next" autoCapitalize="off" autoCorrect="off" spellCheck={false} autoComplete="username" value={ownerHandle} onChange={(e) => { edited.current.owner = true; setOwnerHandle(e.target.value); }} />
           </label>
           <label className="field">
             <span>{strings.timezone}</span>
-            <input type="text" inputMode="text" enterKeyHint="next" autoCapitalize="off" autoCorrect="off" spellCheck={false} autoComplete="off" value={timezone} onChange={(e) => setTimezone(e.target.value)} />
+            <input type="text" inputMode="text" enterKeyHint="next" autoCapitalize="off" autoCorrect="off" spellCheck={false} autoComplete="off" value={timezone} onChange={(e) => { edited.current.timezone = true; setTimezone(e.target.value); }} />
           </label>
           <label className="field">
             <span>{strings.spaceName}</span>
-            <input type="text" inputMode="text" enterKeyHint="next" autoCapitalize="words" autoCorrect="on" spellCheck={true} placeholder="Personal" value={spaceName} onChange={(e) => setSpaceName(e.target.value)} />
+            <input type="text" inputMode="text" enterKeyHint="next" autoCapitalize="words" autoCorrect="on" spellCheck={true} placeholder="Personal" value={spaceName} onChange={(e) => { edited.current.space = true; setSpaceName(e.target.value); }} />
           </label>
           {spaces.length > 0 && (
             <ul className="plain-list">
