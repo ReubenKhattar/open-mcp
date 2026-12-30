@@ -187,6 +187,13 @@ export async function createOpenMcpApp(
   });
   if (resetFirstRunRequested()) {
     await resetFirstRunState(db);
+    console.warn(
+      [
+        "[open-mcp] WARNING: OPEN_MCP_RESET_FIRST_RUN is set.",
+        "[open-mcp] First run was reset to step one.",
+        "[open-mcp] Unset OPEN_MCP_RESET_FIRST_RUN and restart so later starts do not reset first run again.",
+      ].join("\n"),
+    );
   }
   if (membersBeforeSeed.length === 0) {
     await notesStore.ensureOwnerMember({
@@ -277,7 +284,8 @@ export async function createOpenMcpApp(
     if (parsed.username || parsed.password) throw new Error("Public URL cannot include credentials.");
     if (parsed.search || parsed.hash) throw new Error("Public URL cannot include a query or fragment.");
     if (parsed.pathname && parsed.pathname !== "/") throw new Error("Public URL cannot include a path.");
-    const loopback = parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1" || parsed.hostname === "::1";
+    const host = parsed.hostname.toLowerCase();
+    const loopback = host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "host.docker.internal";
     if (parsed.protocol === "http:" && !loopback) {
       throw new Error("A public host must use https.");
     }

@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { loadServerEnvFiles, resolvePgliteDataDir } from "@open-mcp/core";
 
 export const DEFAULT_BIND_HOST = "127.0.0.1";
 
@@ -133,6 +134,7 @@ export function assertSafeBind(config: Pick<ServerConfig, "host" | "adminPasswor
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
   loadDotEnvIfPresent(env);
+  loadServerEnvFiles(env);
   const port = Number(env.PORT || 3000) || 3000;
   return {
     port,
@@ -141,7 +143,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     appName: env.OPEN_MCP_APP_NAME?.trim() || "Board",
     publicUrl: env.OPEN_MCP_BASE_URL?.trim() || env.OPEN_MCP_PUBLIC_URL?.trim() || env.PUBLIC_URL?.trim() || undefined,
     databaseUrl: env.DATABASE_URL?.trim() || undefined,
-    pgliteDataDir: env.PGLITE_DATA_DIR?.trim() || ".open-mcp-data",
+    pgliteDataDir: resolvePgliteDataDir(env),
     staticToken: env.MCP_TOKEN?.trim() || undefined,
     mcpTokenSpace: env.OPEN_MCP_MCP_TOKEN_SPACE?.trim() || undefined,
     hookSecret: env.OPEN_MCP_HOOK_KEY?.trim() || env.NOTE_HOOK_KEY?.trim() || undefined,

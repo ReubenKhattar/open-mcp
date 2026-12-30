@@ -102,11 +102,23 @@ describe("first-run reset", () => {
     instances.pop();
 
     process.env.OPEN_MCP_RESET_FIRST_RUN = "1";
-    const second = await start(dataDir);
-    const run = await second.app.request("http://127.0.0.1/api/first-run", {
-      headers: adminHeaders(),
-    }).then((res) => res.json()) as { status: string; step: string; installKind: string };
-    expect(run.status).toBe("in_progress");
-    expect(run.step).toBe("password");
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args.map(String).join(" "));
+    };
+    try {
+      const second = await start(dataDir);
+      const run = await second.app.request("http://127.0.0.1/api/first-run", {
+        headers: adminHeaders(),
+      }).then((res) => res.json()) as { status: string; step: string; installKind: string };
+      expect(run.status).toBe("in_progress");
+      expect(run.step).toBe("password");
+      expect(warnings.join("\n")).toContain("OPEN_MCP_RESET_FIRST_RUN is set");
+      expect(warnings.join("\n")).toContain("First run was reset");
+      expect(warnings.join("\n")).toContain("Unset OPEN_MCP_RESET_FIRST_RUN");
+    } finally {
+      console.warn = originalWarn;
+    }
   });
 });

@@ -21,7 +21,7 @@ try {
     console.log("First run reset to step one.");
     console.log("Records, Spaces, members, admin credentials, API keys, webhooks, backups, and the Public URL were not changed.");
     console.log(`install_kind remains ${installKind}.`);
-    console.log("Restart the server, then sign in. The first-run screen opens again.");
+    console.log("Restart the server and open the Board (sign in first if admin auth is on). The first-run screen opens.");
     console.log("If an admin password already exists, the password step is skipped and the existing owner is prefilled.");
     console.log("Saving that step updates the existing owner. It does not create a second admin or change the password.");
   } finally {

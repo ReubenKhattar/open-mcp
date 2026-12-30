@@ -41,6 +41,28 @@ describe("public URL scheme lockout", () => {
     expect(write.status).toBe(200);
   });
 
+  it("accepts an http Public URL for host.docker.internal", async () => {
+    const instance = await start();
+    const res = await instance.app.request("http://127.0.0.1:3000/api/public-url", {
+      method: "PATCH",
+      headers: adminHeaders({ origin: "http://127.0.0.1:3000", host: "127.0.0.1:3000" }),
+      body: JSON.stringify({ publicUrl: "http://host.docker.internal:3000", confirmPublicUrl: true }),
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ publicUrl: "http://host.docker.internal:3000" });
+  });
+
+  it("still refuses an http Public URL for a non-loopback public host", async () => {
+    const instance = await start();
+    const res = await instance.app.request("http://127.0.0.1:3000/api/public-url", {
+      method: "PATCH",
+      headers: adminHeaders({ origin: "http://127.0.0.1:3000", host: "127.0.0.1:3000" }),
+      body: JSON.stringify({ publicUrl: "http://board.tailnet.ts.net", confirmPublicUrl: true }),
+    });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ code: "public_url_failed" });
+  });
+
   it("refuses to register a different public host as http", async () => {
     const instance = await start();
     const res = await instance.app.request("http://127.0.0.1/api/allowed-hosts", {
