@@ -82,6 +82,7 @@ export function App() {
   const [actingAsId, setActingAsId] = useState(() => localStorage.getItem(ACTING_AS_KEY) ?? "");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [denylistWarning, setDenylistWarning] = useState("");
   const [filters, setFilters] = useState<BoardFilters>({ ...EMPTY_FILTERS });
   const [viewMode, setViewMode] = useState<"table" | "kanban">("table");
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -186,6 +187,9 @@ export function App() {
       setHealthy(Boolean(health.ok));
       setStale(false);
       setRefreshToken((n) => n + 1);
+      void apiFetch<{ denylistWarning?: string | null }>("/api/settings")
+        .then((data) => setDenylistWarning(data.denylistWarning || ""))
+        .catch(() => undefined);
       if (!actingAsId && board.members?.[0]) {
         const stored = localStorage.getItem(ACTING_AS_KEY);
         const next = stored && board.members.some((m) => m.id === stored)
@@ -555,6 +559,11 @@ export function App() {
             <div className="error-banner">
               {error}
               <button type="button" className="secondary sm" onClick={() => void loadWorkspace()}>{strings.retry}</button>
+            </div>
+          )}
+          {denylistWarning && (
+            <div className="error-banner" role="status">
+              {denylistWarning}
             </div>
           )}
           {workView && (

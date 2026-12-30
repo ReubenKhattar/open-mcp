@@ -267,19 +267,50 @@ export function mirrorQueuePending(stateDir: string): boolean {
 }
 
 let mirrorFlushInFlight = false;
+const mirrorFlushErrors = new Map<string, string>();
+
+function recordMirrorFlushError(stateDir: string, err: unknown): void {
+  const message = err instanceof Error ? err.message : String(err);
+  mirrorFlushErrors.set(stateDir, message);
+  console.error(`[open-mcp] Denylist mirror sync failed: ${message}`);
+  try {
+    durableWriteJson(queuePath(stateDir), {
+      pending: true,
+      error: message,
+      at: new Date().toISOString(),
+    });
+  } catch {
+    // The in-memory warning still surfaces if the queue file cannot be written.
+  }
+}
+
+export function denylistMirrorWarning(stateDir: string): string | null {
+  const remembered = mirrorFlushErrors.get(stateDir);
+  if (remembered) return remembered;
+  const path = queuePath(stateDir);
+  if (!existsSync(path)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as { pending?: boolean; error?: string };
+    if (parsed.pending && parsed.error) return parsed.error;
+    return parsed.pending ? "Revocation mirror sync pending" : null;
+  } catch {
+    return "Revocation mirror queue is unreadable";
+  }
+}
 
 export function flushMirrorQueue(ctx: RevocationContext): void {
   if (mirrorFlushInFlight) return;
-  if (!mirrorQueuePending(ctx.stateDir)) return;
-  const file = readDenylist(ctx.stateDir);
-  const mirrorDir = ctx.mirrorDir?.trim() || process.env.OPEN_MCP_BACKUP_MIRROR_DIR?.trim();
-  if (!file || !mirrorDir) return;
   mirrorFlushInFlight = true;
   try {
+    if (!mirrorQueuePending(ctx.stateDir)) return;
+    const file = readDenylist(ctx.stateDir);
+    const mirrorDir = ctx.mirrorDir?.trim() || process.env.OPEN_MCP_BACKUP_MIRROR_DIR?.trim();
+    if (!file || !mirrorDir) return;
     writeMirror(ctx, file, mirrorDir);
     clearMirrorQueue(ctx.stateDir);
-  } catch {
-    // Keep the pending marker.
+    mirrorFlushErrors.delete(ctx.stateDir);
+  } catch (err) {
+    recordMirrorFlushError(ctx.stateDir, err);
   } finally {
     mirrorFlushInFlight = false;
   }
