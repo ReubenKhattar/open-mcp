@@ -38,19 +38,14 @@ test("create a Directory member then Remove it through the confirm dialog", asyn
   await openDirectory(page);
   const card = page.locator(".member-card").filter({ hasText: `Temp ${handle}` });
   await expect(card).toBeVisible();
-  if (testInfo.project.name === "desktop") {
-    await card.click();
-  }
-  const remove = testInfo.project.name === "desktop"
-    ? page.getByRole("button", { name: "Remove" }).first()
-    : card.getByRole("button", { name: "Remove" });
+  if (testInfo.project.name === "desktop") await card.click();
+  else await card.tap();
+  const remove = page.getByRole("button", { name: "Remove" }).first();
   await expect(remove).toBeVisible();
   if (testInfo.project.name !== "desktop") await remove.tap();
   else await remove.click();
 
-  const dialog = testInfo.project.name === "desktop"
-    ? page.locator(".member-detail")
-    : page.getByRole("dialog", { name: `Remove Temp ${handle}` });
+  const dialog = page.locator(".member-detail");
   await expect(dialog.getByText(/bound API keys? will be revoked/)).toBeVisible();
 
   if (testInfo.project.name === "desktop") {
@@ -66,9 +61,7 @@ test("create a Directory member then Remove it through the confirm dialog", asyn
     await page.screenshot({ path: screenshotPath("directory-remove-phone-dark.png") });
   }
 
-  const confirm = testInfo.project.name === "desktop"
-    ? page.getByRole("button", { name: "Confirm remove" })
-    : dialog.getByRole("button", { name: `Remove Temp ${handle}` });
+  const confirm = page.getByRole("button", { name: "Confirm remove" });
   if (testInfo.project.name !== "desktop") await confirm.tap();
   else await confirm.click();
   await expect(page.locator(".member-card").filter({ hasText: `Temp ${handle}` })).toHaveCount(0);

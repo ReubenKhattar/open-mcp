@@ -4,6 +4,7 @@ import { ApiError, apiFetch, versionHeaders, type AssignmentGroup, type BoardNot
 import { displayStatus, formatStamp, fromDatetimeLocal, isOverdue, memberName, shortId, toDatetimeLocal, toggleChecklistLine } from "../lib/display";
 import { MarkdownView } from "../lib/markdown";
 import { strings } from "../strings";
+import { useInfiniteScroll } from "../lib/paging";
 import { ConflictPanel } from "./desktop/ConflictPanel";
 import { MemberSelect, WatchListPicker } from "./MemberSelect";
 import { GroupPill, KindPill, MemberPill, PriorityPill, ProjectPill, StatusPill } from "./Pills";
@@ -50,6 +51,8 @@ export function RecordDrawer({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [activity, setActivity] = useState<RecordActivity[]>([]);
+  const [activityCursor, setActivityCursor] = useState<string | null>(null);
+  const [activityPaging, setActivityPaging] = useState(false);
   const [subtasks, setSubtasks] = useState<BoardNote[]>([]);
   const [linkTarget, setLinkTarget] = useState("");
   const [linkKind, setLinkKind] = useState<"blocked_by" | "related_to">("blocked_by");
@@ -95,12 +98,18 @@ export function RecordDrawer({
 
   useEffect(() => {
     let cancelled = false;
-    void apiFetch<{ activity: RecordActivity[] }>(`/api/board/${note.id}/activity`)
+    void apiFetch<{ activity: RecordActivity[]; nextCursor?: string | null }>(`/api/board/${note.id}/activity?limit=50`)
       .then((data) => {
-        if (!cancelled) setActivity(data.activity);
+        if (!cancelled) {
+          setActivity(data.activity);
+          setActivityCursor(data.nextCursor ?? null);
+        }
       })
       .catch(() => {
-        if (!cancelled) setActivity([]);
+        if (!cancelled) {
+          setActivity([]);
+          setActivityCursor(null);
+        }
       });
     void apiFetch<{ notes: BoardNote[] }>(`/api/board/${note.id}/subtasks`)
       .then((data) => {
@@ -451,9 +460,11 @@ export function RecordDrawer({
               <button type="button" className="secondary sm" onClick={() => { setBaseVersion(note.version); setEditing(true); }}>Edit</button>
             ) : (
               <div className="row">
-                <button id="record-save" type="button" className="sm record-save" onClick={() => void saveEdits()} disabled={saving || Boolean(conflict)}>
-                  <Save size={13} /> Save
-                </button>
+                {!inline && (
+                  <button id="record-save" type="button" className="sm record-save" onClick={() => void saveEdits()} disabled={saving || Boolean(conflict)}>
+                    <Save size={13} /> Save
+                  </button>
+                )}
                 <button type="button" className="secondary sm" onClick={() => { setEditing(false); setTitle(note.title); setBody(note.body); }}>
                   Cancel
                 </button>
@@ -507,6 +518,18 @@ export function RecordDrawer({
                 </li>
               ))}
             </ol>
+            {activityCursor && (
+              <ActivityPager
+                cursor={activityCursor}
+                recordId={note.id}
+                busy={activityPaging}
+                onPage={(rows, next) => {
+                  setActivity((current) => [...current, ...rows.filter((row) => !current.some((item) => item.id === row.id))]);
+                  setActivityCursor(next);
+                }}
+                setBusy={setActivityPaging}
+              />
+            )}
           </div>
 
           <div className="field mt-16">
@@ -561,6 +584,9 @@ export function RecordDrawer({
               Unassign
             </button>
           )}
+          <button type="button" className="sm record-save" onClick={() => void saveEdits()} disabled={saving || Boolean(conflict)}>
+            <Save size={13} /> {saving ? strings.working : strings.save}
+          </button>
           {note.trashedAt ? (
             <>
               <button type="button" className="secondary" onClick={() => void onRestore(note)}>
@@ -594,5 +620,40 @@ export function RecordDrawer({
         </div>
       </aside>
     </>
+  );
+}
+
+function ActivityPager({
+  cursor,
+  recordId,
+  busy,
+  onPage,
+  setBusy,
+}: {
+  cursor: string;
+  recordId: string;
+  busy: boolean;
+  onPage: (rows: RecordActivity[], next: string | null) => void;
+  setBusy: (value: boolean) => void;
+}) {
+  const phone = typeof window !== "undefined" && window.matchMedia("(max-width: 820px)").matches;
+  async function loadMore() {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const data = await apiFetch<{ activity: RecordActivity[]; nextCursor?: string | null }>(
+        `/api/board/${recordId}/activity?limit=50&cursor=${encodeURIComponent(cursor)}`,
+      );
+      onPage(data.activity, data.nextCursor ?? null);
+    } finally {
+      setBusy(false);
+    }
+  }
+  const sentinel = useInfiniteScroll(phone, () => { void loadMore(); }, busy);
+  if (phone) return <div ref={sentinel} className="infinite-sentinel" data-testid="comments-sentinel" />;
+  return (
+    <div className="load-more-row">
+      <button type="button" className="secondary sm" disabled={busy} onClick={() => void loadMore()}>{strings.loadMore}</button>
+    </div>
   );
 }

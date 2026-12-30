@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { ApiError, apiFetch, getApiSpaceId, type AppConfig, type BoardSettings, type DirectoryMember, type NoteHookRecord, type WebhookDelivery } from "../../api";
 import { errorMessage, optionalFetch } from "../../lib/optional-api";
+import { parseAuditRows, useInfiniteScroll } from "../../lib/paging";
 import type { SpaceRecord } from "../../lib/space";
 import type { ThemePreference } from "../../lib/theme";
 import { strings } from "../../strings";
@@ -47,6 +48,7 @@ export function DesktopSettings({
   section,
   spaceDetailId,
   firstRunIncomplete,
+  phone,
   onActingAs,
   onTheme,
   onLogout,
@@ -62,6 +64,7 @@ export function DesktopSettings({
   section: string | null;
   spaceDetailId: string | null;
   firstRunIncomplete: boolean;
+  phone?: boolean;
   onActingAs: (id: string) => void;
   onTheme: (theme: ThemePreference) => void;
   onLogout: () => void;
@@ -138,9 +141,9 @@ export function DesktopSettings({
       <PublicUrlSection settings={settings} config={config} onSaved={() => load()} />
       <SecuritySection config={config} settings={settings} onError={setError} onNotice={setNotice} />
       <NetworkSection settings={settings} onSave={patchSettings} onError={setError} />
-      <DeliverySection settings={settings} onSave={patchSettings} />
+      <DeliverySection settings={settings} onSave={patchSettings} phone={phone} />
       <HooksSection />
-      <AuditSection spaces={spaces} />
+      <AuditSection spaces={spaces} phone={phone} />
       <BackupsSection />
       <DangerSection spaces={spaces} />
 
@@ -485,19 +488,34 @@ function NetworkSection({
   );
 }
 
-function DeliverySection({ settings, onSave }: { settings: BoardSettings | null; onSave: (body: Record<string, unknown>) => Promise<void> }) {
+function DeliverySection({ settings, onSave, phone }: { settings: BoardSettings | null; onSave: (body: Record<string, unknown>) => Promise<void>; phone?: boolean }) {
   const [attempts, setAttempts] = useState(String(settings?.webhookMaxAttempts ?? 8));
   const [retry, setRetry] = useState(String(settings?.webhookRetryMs ?? 15000));
   const [maxAge, setMaxAge] = useState(String(settings?.webhookMaxAgeMs ?? 86400000));
   const [deliveries, setDeliveries] = useState<WebhookDelivery[]>([]);
+  const [cursor, setCursor] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
   useEffect(() => {
     setAttempts(String(settings?.webhookMaxAttempts ?? 8));
     setRetry(String(settings?.webhookRetryMs ?? 15000));
     setMaxAge(String(settings?.webhookMaxAgeMs ?? 86400000));
   }, [settings]);
-  useEffect(() => {
-    void apiFetch<{ deliveries: WebhookDelivery[] }>("/api/webhooks/deliveries").then((data) => setDeliveries(data.deliveries)).catch(() => setDeliveries([]));
-  }, []);
+  async function load(next?: string | null) {
+    setBusy(true);
+    try {
+      const params = new URLSearchParams({ limit: "50" });
+      if (next) params.set("cursor", next);
+      const data = await apiFetch<{ deliveries: WebhookDelivery[]; nextCursor?: string | null }>(`/api/webhooks/deliveries?${params.toString()}`);
+      setDeliveries((rows) => next ? [...rows, ...data.deliveries.filter((row) => !rows.some((item) => item.id === row.id))] : data.deliveries);
+      setCursor(data.nextCursor ?? null);
+    } catch {
+      if (!next) setDeliveries([]);
+    } finally {
+      setBusy(false);
+    }
+  }
+  useEffect(() => { void load(); }, []);
+  const sentinel = useInfiniteScroll(Boolean(phone && cursor), () => { if (cursor) void load(cursor); }, busy);
   return (
     <section className="card" id="settings-delivery">
       <h2>{strings.delivery}</h2>
@@ -506,16 +524,30 @@ function DeliverySection({ settings, onSave }: { settings: BoardSettings | null;
       <div className="field"><label>Max age (ms)</label><input value={maxAge} onChange={(e) => setMaxAge(e.target.value)} /></div>
       <button type="button" onClick={() => void onSave({ webhookMaxAttempts: Number(attempts), webhookRetryMs: Number(retry), webhookMaxAgeMs: Number(maxAge) })}>{strings.save}</button>
       <h3>Delivery log</h3>
-      {deliveries.length === 0 ? <p className="muted">No deliveries yet.</p> : (
+      {deliveries.length === 0 ? <p className="muted">No deliveries yet.</p> : phone ? (
+        <div className="delivery-cards">
+          {deliveries.map((row) => (
+            <article key={row.id} className="delivery-card">
+              <strong>{row.targetName}</strong>
+              <span>{row.event}</span>
+              <span>{row.status}</span>
+              <span className="muted">{row.attemptCount} attempts</span>
+            </article>
+          ))}
+        </div>
+      ) : (
         <table className="data-table delivery-table">
           <thead><tr><th>Target</th><th>Event</th><th>Status</th><th>Attempts</th></tr></thead>
           <tbody>
-            {deliveries.slice(0, 50).map((row) => (
+            {deliveries.map((row) => (
               <tr key={row.id}><td>{row.targetName}</td><td>{row.event}</td><td>{row.status}</td><td>{row.attemptCount}</td></tr>
             ))}
           </tbody>
         </table>
       )}
+      {cursor && (phone ? <div ref={sentinel} className="infinite-sentinel" /> : (
+        <div className="load-more-row"><button type="button" className="secondary" disabled={busy} onClick={() => void load(cursor)}>{strings.loadMore}</button></div>
+      ))}
       <button type="button" className="secondary" onClick={() => void apiFetch("/api/webhooks/deliveries/replay-failed", { method: "POST" })}>Replay failed</button>
     </section>
   );
@@ -581,7 +613,7 @@ function HooksSection() {
   );
 }
 
-function AuditSection({ spaces }: { spaces: SpaceRecord[] }) {
+function AuditSection({ spaces, phone }: { spaces: SpaceRecord[]; phone?: boolean }) {
   const [rows, setRows] = useState<AuditRow[]>([]);
   const [actor, setActor] = useState("");
   const [action, setAction] = useState("");
@@ -594,7 +626,7 @@ function AuditSection({ spaces }: { spaces: SpaceRecord[] }) {
   const [cursor, setCursor] = useState<string | null>(null);
 
   async function load(nextCursor?: string | null) {
-    setLoading(true);
+    setLoading(!nextCursor);
     setError("");
     const params = new URLSearchParams();
     if (actor) params.set("actor", actor);
@@ -606,13 +638,14 @@ function AuditSection({ spaces }: { spaces: SpaceRecord[] }) {
     params.set("limit", "50");
     try {
       const headers = space ? { "X-Open-MCP-Space": space } : undefined;
-      const data = await optionalFetch<{ rows?: AuditRow[]; items?: AuditRow[]; nextCursor?: string }>(`/api/audit?${params.toString()}`, { headers });
+      const data = await optionalFetch<{ audit?: AuditRow[]; rows?: AuditRow[]; items?: AuditRow[]; nextCursor?: string | null }>(`/api/audit?${params.toString()}`, { headers });
       if (!data) {
-        setRows([]);
+        if (!nextCursor) setRows([]);
         setCursor(null);
         return;
       }
-      setRows(data.rows ?? data.items ?? []);
+      const page = parseAuditRows(data);
+      setRows((current) => nextCursor ? [...current, ...page.filter((row) => !current.some((item) => item.id === row.id))] : page);
       setCursor(data.nextCursor ?? null);
     } catch (err) {
       setError(errorMessage(err, "Failed to load audit log"));
@@ -622,6 +655,7 @@ function AuditSection({ spaces }: { spaces: SpaceRecord[] }) {
   }
 
   useEffect(() => { void load(); }, []);
+  const sentinel = useInfiniteScroll(Boolean(phone && cursor), () => { if (cursor) void load(cursor); }, loading);
 
   return (
     <section className="card" id="settings-audit">
@@ -640,23 +674,45 @@ function AuditSection({ spaces }: { spaces: SpaceRecord[] }) {
         <button type="button" className="secondary sm" onClick={() => void load()}>Filter</button>
       </div>
       {error && <div className="error-banner">{error}<button type="button" className="secondary sm" onClick={() => void load()}>{strings.retry}</button></div>}
-      {loading ? <div className="skeleton-row" /> : rows.length === 0 ? <p className="empty-state">{strings.noAudit}</p> : (
-        <table className="data-table">
-          <thead><tr><th>Time</th><th>Actor</th><th>Action</th><th>Entity</th><th>Summary</th></tr></thead>
-          <tbody>
-            {rows.map((row) => (
-              <tr key={row.id}>
-                <td>{new Date(row.at).toLocaleString()}</td>
-                <td>{row.actorLabel || row.actor_label || "—"}</td>
-                <td>{row.action}</td>
-                <td>{row.entityType || row.entity_type || "—"}</td>
-                <td>{row.summary}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+      {loading && rows.length === 0 ? <div className="skeleton-row" /> : rows.length === 0 ? <p className="empty-state">{strings.noAudit}</p> : (
+        <>
+          {phone && (
+            <div className="audit-cards">
+              {rows.map((row) => (
+                <article key={row.id} className="audit-card">
+                  <strong>{row.action}</strong>
+                  <span>{row.actorLabel || row.actor_label || "—"}</span>
+                  <span className="muted">{row.entityType || row.entity_type || "—"}</span>
+                  <span>{row.summary}</span>
+                  <span className="muted">{new Date(row.at).toLocaleString()}</span>
+                </article>
+              ))}
+            </div>
+          )}
+          <table className={`data-table ${phone ? "audit-table-phone" : ""}`}>
+            <thead><tr><th>Time</th><th>Actor</th><th>Action</th><th>Entity</th><th>Summary</th></tr></thead>
+            <tbody>
+              {rows.map((row) => (
+                <tr key={row.id}>
+                  <td>{new Date(row.at).toLocaleString()}</td>
+                  <td>{row.actorLabel || row.actor_label || "—"}</td>
+                  <td>{row.action}</td>
+                  <td>{row.entityType || row.entity_type || "—"}</td>
+                  <td>{row.summary}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </>
       )}
-      {cursor && <button type="button" className="secondary sm" onClick={() => void load(cursor)}>Next</button>}
+      {cursor && (phone ? (
+        <>
+          <div ref={sentinel} className="infinite-sentinel" data-testid="audit-sentinel" />
+          <div className="load-more-row"><button type="button" className="secondary" disabled={loading} onClick={() => void load(cursor)}>Next</button></div>
+        </>
+      ) : (
+        <div className="load-more-row"><button type="button" className="secondary" disabled={loading} onClick={() => void load(cursor)}>Next</button></div>
+      ))}
     </section>
   );
 }

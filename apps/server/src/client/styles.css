@@ -40,6 +40,7 @@
   --kpi-active: #f8f9ff;
   --chip-text: #2b3f99;
   --chip-border: #c5d0f5;
+  --on-accent: #ffffff;
   --ok-border: #b2f2bb;
   --warn-border: #ffd8a8;
   --info-border: #a5d8ff;
@@ -88,6 +89,7 @@ html.dark {
   --kpi-active: #1a2744;
   --chip-text: #c5d0ff;
   --chip-border: #3b4f86;
+  --on-accent: #0d1420;
   --ok-border: #2b8a3e;
   --warn-border: #e67700;
   --info-border: #1864ab;
@@ -166,7 +168,7 @@ textarea {
   width: 30px;
   height: 30px;
   border-radius: 7px;
-  background: linear-gradient(135deg, #4c6ef5, #3b5bdb);
+  background: linear-gradient(135deg, #3b5bdb, #2f4bc4);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -630,7 +632,7 @@ table.data-table td.title-cell {
 
 .view-toggle button.active {
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
 }
 
 .kanban {
@@ -705,20 +707,35 @@ table.data-table td.title-cell {
   touch-action: manipulation;
 }
 
+.sheet-body:has(.record-drawer.inline) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 0;
+}
+
 .record-drawer.inline {
   position: static;
   width: 100%;
-  height: auto;
+  height: 100%;
   max-height: none;
+  min-height: 0;
   border: 0;
   box-shadow: none;
   z-index: auto;
 }
 
+.record-drawer.inline .drawer-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
 .record-drawer.inline .drawer-actions {
-  position: sticky;
-  bottom: 0;
+  position: static;
+  flex-shrink: 0;
   background: var(--surface);
+  padding-bottom: calc(0.75rem + env(safe-area-inset-bottom));
 }
 
 .record-drawer,
@@ -969,7 +986,7 @@ button, .btn-label {
   justify-content: center;
   gap: 0.35rem;
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
   padding: 0.4rem 0.75rem;
@@ -1163,7 +1180,7 @@ pre.code-block code,
 
 .chip.active {
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
   border-color: var(--accent);
 }
 
@@ -1955,4 +1972,57 @@ pre.code-block code,
     padding: 0.6rem;
     margin-bottom: 0.6rem;
   }
+}
+
+.key-cards,
+.audit-cards,
+.delivery-cards,
+.bound-key-cards {
+  display: grid;
+  gap: 0.75rem;
+}
+
+.key-card,
+.audit-card,
+.delivery-card,
+.bound-key-card {
+  display: grid;
+  gap: 0.35rem;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 0.85rem;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.key-card.selected,
+.audit-card.selected {
+  border-color: var(--accent);
+  background: var(--selected);
+}
+
+.key-card .row,
+.audit-card .row,
+.delivery-card .row {
+  flex-wrap: wrap;
+}
+
+.load-more-row {
+  display: flex;
+  justify-content: center;
+  margin: 0.75rem 0;
+}
+
+.infinite-sentinel {
+  min-height: 24px;
+}
+
+.audit-table-phone {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
 }

@@ -261,6 +261,7 @@ export interface NoteHookRecord {
 
 export interface BoardPayload {
   notes: BoardNote[];
+  nextCursor?: string | null;
   projects: ProjectRecord[];
   groups: AssignmentGroup[];
   members: DirectoryMember[];

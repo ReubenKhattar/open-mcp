@@ -1,9 +1,10 @@
-import { useRef, useState, type RefObject } from "react";
-import { type BoardFilters } from "../components/BoardWorkspace";
+import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
+import { apiFetch, type AssignmentGroup, type BoardNote, type BoardPayload, type DirectoryMember, type ProjectRecord } from "../api";
+import { applyBoardFilters, type BoardFilters } from "../components/BoardWorkspace";
 import { DesktopWorkView } from "../components/desktop/DesktopWorkView";
 import { ManagePanel } from "../components/desktop/ManagePanel";
 import { Sheet } from "../components/shell/Sheet";
-import type { AssignmentGroup, BoardNote, DirectoryMember, ProjectRecord } from "../api";
+import { useInfiniteScroll } from "../lib/paging";
 import { WORK_VIEWS, type WorkView } from "../lib/routes";
 import { strings } from "../strings";
 
@@ -22,6 +23,7 @@ export function WorkScreen({
   myGroupIds,
   loading,
   phone,
+  refreshToken,
   selectMode,
   stale,
   manage,
@@ -53,6 +55,7 @@ export function WorkScreen({
   myGroupIds: string[];
   loading: boolean;
   phone: boolean;
+  refreshToken?: number;
   selectMode: boolean;
   stale?: boolean;
   manage?: boolean;
@@ -76,6 +79,10 @@ export function WorkScreen({
   const pullStart = useRef<number | null>(null);
   const pressTimer = useRef<number | null>(null);
   const longPressed = useRef(false);
+  const [pagedNotes, setPagedNotes] = useState<BoardNote[] | null>(null);
+  const [cursor, setCursor] = useState<string | null>(null);
+  const [paging, setPaging] = useState(false);
+  const loadedCount = useRef(50);
   const manageOpen = manage ?? localManage;
   const slice =
     workView === "assigned" || workView === "opened" || workView === "unassigned"
@@ -89,6 +96,76 @@ export function WorkScreen({
     includeTrashed: workView === "archived",
     overdueOnly: workView === "overdue",
   };
+
+  const loadPage = useCallback(async (next?: string | null) => {
+    setPaging(true);
+    try {
+      const params = new URLSearchParams({ includeTrashed: "true", limit: "50" });
+      if (next) params.set("cursor", next);
+      const data = await apiFetch<BoardPayload>(`/api/board?${params.toString()}`);
+      setPagedNotes((current) => {
+        const base = next && current ? current : [];
+        const merged = [...base, ...data.notes.filter((note) => !base.some((item) => item.id === note.id))];
+        loadedCount.current = merged.length;
+        return merged;
+      });
+      setCursor(data.nextCursor ?? null);
+    } catch {
+      if (!next) setPagedNotes(null);
+    } finally {
+      setPaging(false);
+    }
+  }, []);
+
+  const reloadLoaded = useCallback(async () => {
+    setPaging(true);
+    try {
+      let next: string | null = null;
+      let merged: BoardNote[] = [];
+      do {
+        const params = new URLSearchParams({ includeTrashed: "true", limit: "50" });
+        if (next) params.set("cursor", next);
+        const data = await apiFetch<BoardPayload>(`/api/board?${params.toString()}`);
+        merged = [...merged, ...data.notes.filter((note) => !merged.some((item) => item.id === note.id))];
+        next = data.nextCursor ?? null;
+      } while (next && merged.length < loadedCount.current);
+      loadedCount.current = merged.length;
+      setPagedNotes(merged);
+      setCursor(next);
+    } catch {
+      setPagedNotes(null);
+    } finally {
+      setPaging(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadedCount.current = 50;
+    void loadPage();
+  }, [loadPage, workView]);
+
+  useEffect(() => {
+    if (refreshToken) void reloadLoaded();
+  }, [refreshToken, reloadLoaded]);
+
+  const source = pagedNotes ?? notes;
+  const visibleNotes = applyBoardFilters(
+    source,
+    {
+      ...filters,
+      slice,
+      includeTrashed: workView === "archived",
+      overdueOnly: workView === "overdue",
+    },
+    workView === "queue",
+    actingAsId,
+    myGroupIds,
+  ).filter((note) => (workView === "archived" ? Boolean(note.trashedAt) : true));
+
+  const loadMore = useCallback(() => {
+    if (cursor) void loadPage(cursor);
+  }, [cursor, loadPage]);
+  const sentinel = useInfiniteScroll(Boolean(phone && cursor), loadMore, paging);
 
   return (
     <section
@@ -171,6 +248,7 @@ export function WorkScreen({
         <Sheet title={strings.manage} onClose={() => { setLocalManage(false); onCloseManage?.(); }}>
           <ManagePanel
             projects={projects}
+            embedded
             onClose={() => { setLocalManage(false); onCloseManage?.(); }}
             onReload={async () => { await onReload?.(); }}
           />
@@ -228,13 +306,13 @@ export function WorkScreen({
       {phone ? (
         <div className="record-cards">
           {loading && <div className="skeleton-card" />}
-          {!loading && notes.length === 0 && (
+          {!loading && visibleNotes.length === 0 && (
             <div className="empty-state">
               <p>{workView === "archived" ? strings.noArchived : strings.noRecords}</p>
               {onNewRecord && workView !== "archived" && <button type="button" onClick={onNewRecord}>{strings.newRecord}</button>}
             </div>
           )}
-          {notes.map((note) => (
+          {visibleNotes.map((note) => (
             <article
               key={note.id}
               className="record-card"
@@ -290,7 +368,7 @@ export function WorkScreen({
         </div>
       ) : (
         <DesktopWorkView
-          notes={notes}
+          notes={visibleNotes}
           projects={projects}
           groups={groups}
           members={members}
@@ -310,7 +388,12 @@ export function WorkScreen({
           onBulk={onBulk}
         />
       )}
-      {!phone && !loading && notes.length === 0 && onNewRecord && workView !== "archived" && (
+      {cursor && (phone ? <div ref={sentinel} className="infinite-sentinel" data-testid="records-sentinel" /> : (
+        <div className="load-more-row">
+          <button type="button" className="secondary" disabled={paging} onClick={loadMore}>{strings.loadMore}</button>
+        </div>
+      ))}
+      {!phone && !loading && visibleNotes.length === 0 && onNewRecord && workView !== "archived" && (
         <button type="button" onClick={onNewRecord}>{strings.newRecord}</button>
       )}
     </section>

@@ -1155,9 +1155,16 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
     }
     const key = apiKeyFrom(c);
     const header = key?.spaceId || c.req.header("x-open-mcp-space")?.trim() || "";
-    if (!header) return c.json({ error: "Space required.", code: "space_required" }, 400);
-    if (header === "board") {
-      return c.json({ error: "not_found", code: "not_found" }, 404);
+    if (path === "/api/audit") {
+      if (!header || header === "board") {
+        await next();
+        return;
+      }
+    } else {
+      if (!header) return c.json({ error: "Space required.", code: "space_required" }, 400);
+      if (header === "board") {
+        return c.json({ error: "not_found", code: "not_found" }, 404);
+      }
     }
     // A key stays in its own Space. A mismatched or tampered header is ignored.
     return runWithSpaceLookupCache(async () => {
@@ -1371,20 +1378,25 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
   // ---- Board API ----
   app.get("/api/board", async (c) => {
     const includeTrashed = c.req.query("includeTrashed") === "true";
-    const [allNotes, projects, groups, members] = await Promise.all([
-      notesStore.listAllNotes(includeTrashed),
+    const cursor = c.req.query("cursor") || undefined;
+    const limitRaw = c.req.query("limit");
+    const paginate = Boolean(cursor || limitRaw);
+    const [page, projects, groups, members] = await Promise.all([
+      paginate
+        ? notesStore.listNotesPage({ includeTrashed, cursor, limit: limitRaw ? Number(limitRaw) : 50 })
+        : notesStore.listAllNotes(includeTrashed).then((notes) => ({ notes, nextCursor: null as string | null })),
       notesStore.listProjects(true),
       notesStore.listGroups(),
       notesStore.listMembers(),
     ]);
     const scope = keyScopeOf((c as unknown as { get: (k: string) => unknown }).get("apiKey") as Parameters<typeof keyScopeOf>[0]);
-    const notes = redactVisibleNotes(allNotes, scope, projects);
+    const notes = redactVisibleNotes(page.notes, scope, projects);
     const visibleProjects = scope?.projectIds.length
       ? projects.filter((project) => scope.projectIds.includes(project.id))
       : scope?.restrictionMode === "deny_all"
         ? []
         : projects;
-    return c.json({ notes, projects: visibleProjects, groups, members });
+    return c.json({ notes, nextCursor: page.nextCursor, projects: visibleProjects, groups, members });
   });
 
   app.post("/api/board/reset", async (c) => {
@@ -1513,6 +1525,16 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
         slaAt: body.slaAt !== undefined ? String(body.slaAt ?? "") : body.sla_at !== undefined ? String(body.sla_at ?? "") : undefined,
         blockedBy: Array.isArray(body.blockedBy) ? body.blockedBy.map(String) : Array.isArray(body.blocked_by) ? body.blocked_by.map(String) : undefined,
         relatedTo: Array.isArray(body.relatedTo) ? body.relatedTo.map(String) : Array.isArray(body.related_to) ? body.related_to.map(String) : undefined,
+      });
+      await adminStore.recordAudit({
+        spaceId: currentSpaceId(),
+        actorType: apiKeyFrom(c) ? "api_key" : "admin_session",
+        actorId: apiKeyFrom(c)?.id ?? "",
+        actorLabel: apiKeyFrom(c) ? "api_key" : "admin",
+        action: "create",
+        entityType: "record",
+        entityId: note.id,
+        summary: `Created record ${note.title}`.slice(0, 500),
       });
       return c.json({ note: await scopedNote(c, note) }, 201);
     } catch (err) {
@@ -1822,8 +1844,13 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       const note = await visibleNote(c, c.req.param("id"));
       if (!note) return notFound(c);
       setEtag(c, note.version);
-      const activity = await notesStore.listActivity(c.req.param("id"));
-      return c.json({ activity });
+      const cursor = c.req.query("cursor") || undefined;
+      const limitRaw = c.req.query("limit");
+      const page = await notesStore.listActivityPage(c.req.param("id"), {
+        cursor,
+        limit: cursor || limitRaw ? (limitRaw ? Number(limitRaw) : 50) : undefined,
+      });
+      return c.json({ activity: page.activity, nextCursor: page.nextCursor });
     } catch (err) {
       return routeError(c, err, "Not found", 404);
     }
@@ -2562,16 +2589,19 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
         : statusRaw === "failed"
           ? "dead"
           : undefined;
-    const deliveries = await notesStore.listDeliveries({
+    const cursor = c.req.query("cursor") || undefined;
+    const limitRaw = c.req.query("limit");
+    const page = await notesStore.listDeliveriesPage({
       ok: status ? undefined : ok ?? (statusRaw === "ok" ? true : statusRaw === "failed" ? false : undefined),
       status,
       targetType: c.req.query("target_type") || c.req.query("targetType") || undefined,
       targetId: c.req.query("target_id") || c.req.query("targetId") || undefined,
       event: c.req.query("event") || undefined,
       recordId: c.req.query("record_id") || c.req.query("recordId") || undefined,
-      limit: c.req.query("limit") ? Number(c.req.query("limit")) : 100,
+      cursor,
+      limit: cursor || limitRaw ? (limitRaw ? Number(limitRaw) : 50) : 100,
     });
-    return c.json({ deliveries });
+    return c.json({ deliveries: page.deliveries, nextCursor: page.nextCursor });
   });
 
   app.post("/api/webhooks/deliveries/:id/retry", async (c) => {
@@ -2638,45 +2668,23 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
 
   app.get("/api/audit", async (c) => {
     try {
-    const limit = Math.min(100, Math.max(1, Number(c.req.query("limit") || 50) || 50));
-    const actor = c.req.query("actor")?.trim() || "";
-    const action = c.req.query("action")?.trim() || "";
-    const entity = c.req.query("entity")?.trim() || "";
-    const from = c.req.query("from")?.trim() || "";
-    const to = c.req.query("to")?.trim() || "";
-    const cursor = c.req.query("cursor")?.trim() || "";
-    const spaceHeader = c.req.header("x-open-mcp-space")?.trim() || "";
-    const clauses = ["1=1"];
-    const params: unknown[] = [];
-    const add = (sql: string, value: unknown) => {
-      params.push(value);
-      clauses.push(sql.replace("?", `$${params.length}`));
-    };
-    if (spaceHeader && spaceHeader !== "board") add("space_id = ?", spaceHeader);
-    if (spaceHeader === "board") add("space_id = ?", "board");
-    if (actor) add("actor_label ilike ?", `%${actor}%`);
-    if (action) add("action ilike ?", `%${action}%`);
-    if (entity) add("entity_type ilike ?", `%${entity}%`);
-    if (from) add("at >= ?", from);
-    if (to) add("at < (?::date + interval '1 day')", to);
-    if (cursor) {
-      const split = cursor.indexOf("|");
-      const at = split >= 0 ? cursor.slice(0, split) : cursor;
-      const id = split >= 0 ? cursor.slice(split + 1) : "";
-      params.push(at, id);
-      clauses.push(`(at, id) < ($${params.length - 1}::timestamptz, $${params.length})`);
-    }
-    params.push(limit + 1);
-    const rows = await db.query<{ id: string; at: string | Date }>(
-      `select * from admin_audit_log where ${clauses.join(" and ")} order by at desc, id desc limit $${params.length}`,
-      params,
-    );
-    const page = rows.rows.slice(0, limit);
-    const last = page[page.length - 1];
-    const nextCursor = rows.rows.length > limit && last
-      ? `${last.at instanceof Date ? last.at.toISOString() : String(last.at)}|${last.id}`
-      : null;
-    return c.json({ rows: page, audit: page, nextCursor });
+      const header = c.req.header("x-open-mcp-space")?.trim() || "";
+      const spaceId = !header ? null : header === "board" ? "board" : header;
+      const resolved = spaceId && spaceId !== "board" ? await resolveSpaceRef(db, spaceId) : null;
+      if (spaceId && spaceId !== "board" && !resolved) {
+        return c.json({ error: "not_found", code: "not_found" }, 404);
+      }
+      const page = await adminStore.listAudit({
+        spaceId: spaceId === "board" ? "board" : resolved?.id ?? null,
+        actor: c.req.query("actor") || undefined,
+        action: c.req.query("action") || undefined,
+        entity: c.req.query("entity") || undefined,
+        from: c.req.query("from") || undefined,
+        to: c.req.query("to") || undefined,
+        cursor: c.req.query("cursor") || undefined,
+        limit: c.req.query("limit") ? Number(c.req.query("limit")) : 50,
+      });
+      return c.json({ rows: page.audit, audit: page.audit, nextCursor: page.nextCursor });
     } catch (err) {
       console.error("Audit list failed", err);
       return c.json({ error: "Failed to load audit log.", code: "audit_failed" }, 400);

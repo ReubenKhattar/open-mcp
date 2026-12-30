@@ -15,6 +15,7 @@ import {
   type WebhookPingResult,
 } from "../../api";
 import { errorMessage } from "../../lib/optional-api";
+import { useInfiniteScroll } from "../../lib/paging";
 import { strings } from "../../strings";
 
 export function DesktopMembers({
@@ -27,6 +28,7 @@ export function DesktopMembers({
   showGroups,
   loading,
   stale,
+  phone,
   onReload,
   onOpenMember,
   onOpenGroups,
@@ -43,6 +45,7 @@ export function DesktopMembers({
   showGroups: boolean;
   loading: boolean;
   stale: boolean;
+  phone?: boolean;
   onReload: () => Promise<void>;
   onOpenMember: (id: string) => void;
   onOpenGroups: () => void;
@@ -65,6 +68,7 @@ export function DesktopMembers({
         actorId={actorId}
         group={selectedGroup}
         loading={loading}
+        phone={phone}
         onReload={onReload}
         onOpenGroup={onOpenGroup}
         onOpenBoard={onOpenBoard}
@@ -88,6 +92,7 @@ export function DesktopMembers({
         member={selected}
         actorId={actorId}
         actingAsId={actorId}
+        phone={phone}
         onReload={onReload}
         onBack={() => onOpenMember("")}
         onOpenConnect={onOpenConnect}
@@ -136,6 +141,8 @@ function AddMemberForm({ onCancel, onCreated }: { onCancel: () => void; onCreate
   const [kind, setKind] = useState<MemberKind>("bot");
   const [role, setRole] = useState("");
   const [webhookUrl, setWebhookUrl] = useState("");
+  const [bearer, setBearer] = useState("");
+  const [hmac, setHmac] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -148,16 +155,18 @@ function AddMemberForm({ onCancel, onCreated }: { onCancel: () => void; onCreate
         setError("");
         void apiFetch<{ member: DirectoryMember }>("/api/directory", {
           method: "POST",
-          body: JSON.stringify({ name, handle, kind, role, webhookUrl: webhookUrl || undefined }),
+          body: JSON.stringify({ name, handle, kind, role, webhookUrl: webhookUrl || undefined, webhookSecret: bearer || undefined, webhookSigningSecret: hmac || undefined }),
         }).then((data) => onCreated(data.member.id)).catch((err) => setError(errorMessage(err, "Failed to add member"))).finally(() => setBusy(false));
       }}
     >
       {error && <div className="error-banner">{error}</div>}
-      <div className="field"><label htmlFor="directory-name">Name</label><input id="directory-name" value={name} onChange={(e) => { setName(e.target.value); if (!handleTouched) setHandle(deriveHandle(e.target.value)); }} required /></div>
-      <div className="field"><label htmlFor="directory-handle">Handle</label><input id="directory-handle" value={handle} onChange={(e) => { setHandleTouched(true); setHandle(e.target.value); }} required /></div>
+      <div className="field"><label htmlFor="directory-name">Name</label><input id="directory-name" type="text" inputMode="text" enterKeyHint="next" autoCapitalize="words" autoCorrect="on" spellCheck={true} autoComplete="name" value={name} onChange={(e) => { setName(e.target.value); if (!handleTouched) setHandle(deriveHandle(e.target.value)); }} required /></div>
+      <div className="field"><label htmlFor="directory-handle">Handle</label><input id="directory-handle" type="text" inputMode="text" enterKeyHint="next" autoCapitalize="off" autoCorrect="off" spellCheck={false} autoComplete="username" value={handle} onChange={(e) => { setHandleTouched(true); setHandle(e.target.value); }} required /></div>
       <div className="field"><label htmlFor="directory-kind">Kind</label><select id="directory-kind" value={kind} onChange={(e) => setKind(e.target.value as MemberKind)}><option value="bot">Bot</option><option value="user">Person</option></select></div>
-      <div className="field"><label htmlFor="directory-role">Role</label><input id="directory-role" value={role} onChange={(e) => setRole(e.target.value)} /></div>
-      <div className="field"><label htmlFor="directory-webhook">Webhook URL</label><input id="directory-webhook" type="url" value={webhookUrl} onChange={(e) => setWebhookUrl(e.target.value)} /></div>
+      <div className="field"><label htmlFor="directory-role">Role</label><input id="directory-role" type="text" inputMode="text" enterKeyHint="next" autoCapitalize="words" autoCorrect="on" spellCheck={true} autoComplete="organization-title" value={role} onChange={(e) => setRole(e.target.value)} /></div>
+      <div className="field"><label htmlFor="directory-webhook">Webhook URL</label><input id="directory-webhook" type="url" inputMode="url" enterKeyHint="next" autoCapitalize="off" autoCorrect="off" spellCheck={false} autoComplete="url" value={webhookUrl} onChange={(e) => setWebhookUrl(e.target.value)} /></div>
+      <div className="field"><label htmlFor="directory-bearer">Bearer secret</label><input id="directory-bearer" type="password" inputMode="text" enterKeyHint="next" autoCapitalize="off" autoCorrect="off" spellCheck={false} autoComplete="off" value={bearer} onChange={(e) => setBearer(e.target.value)} /></div>
+      <div className="field"><label htmlFor="directory-hmac">HMAC signing secret</label><input id="directory-hmac" type="password" inputMode="text" enterKeyHint="done" autoCapitalize="off" autoCorrect="off" spellCheck={false} autoComplete="off" value={hmac} onChange={(e) => setHmac(e.target.value)} /></div>
       <div className="row">
         <button type="submit" disabled={busy}>{busy ? strings.working : strings.addMember}</button>
         <button type="button" className="secondary" onClick={onCancel}>{strings.cancel}</button>
@@ -170,6 +179,7 @@ function MemberDetail({
   member,
   actorId,
   actingAsId,
+  phone,
   onReload,
   onBack,
   onOpenConnect,
@@ -177,6 +187,7 @@ function MemberDetail({
   member: DirectoryMember;
   actorId: string;
   actingAsId: string;
+  phone?: boolean;
   onReload: () => Promise<void>;
   onBack: () => void;
   onOpenConnect: (keyId?: string) => void;
@@ -186,12 +197,14 @@ function MemberDetail({
   const [role, setRole] = useState(member.role);
   const [webhookUrl, setWebhookUrl] = useState(member.webhookUrl);
   const [bearer, setBearer] = useState("");
+  const [hmac, setHmac] = useState("");
   const [labels, setLabels] = useState(member.webhookLabels.join(", "));
   const [events, setEvents] = useState<RoutingEvent[]>(member.webhookEvents);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [shownSecret, setShownSecret] = useState("");
   const [deliveries, setDeliveries] = useState<WebhookDelivery[]>([]);
+  const [deliveryCursor, setDeliveryCursor] = useState<string | null>(null);
   const [keys, setKeys] = useState<ApiKeyRecord[]>([]);
   const [preview, setPreview] = useState<MemberDeletePreview | null>(null);
   const [revokeKeys, setRevokeKeys] = useState(true);
@@ -210,11 +223,12 @@ function MemberDetail({
     let cancelled = false;
     setLoading(true);
     void Promise.all([
-      apiFetch<{ deliveries: WebhookDelivery[] }>(`/api/webhooks/deliveries?target_type=member&target_id=${encodeURIComponent(member.id)}`).catch(() => ({ deliveries: [] as WebhookDelivery[] })),
+      apiFetch<{ deliveries: WebhookDelivery[]; nextCursor?: string | null }>(`/api/webhooks/deliveries?target_type=member&target_id=${encodeURIComponent(member.id)}&limit=50`).catch(() => ({ deliveries: [] as WebhookDelivery[], nextCursor: null })),
       apiFetch<{ keys: ApiKeyRecord[] }>("/api/keys").catch(() => ({ keys: [] as ApiKeyRecord[] })),
     ]).then(([deliveryData, keyData]) => {
       if (cancelled) return;
       setDeliveries(deliveryData.deliveries.filter((row) => row.targetId === member.id));
+      setDeliveryCursor(deliveryData.nextCursor ?? null);
       setKeys(keyData.keys.filter((key) => key.memberId === member.id));
     }).finally(() => {
       if (!cancelled) setLoading(false);
@@ -245,9 +259,10 @@ function MemberDetail({
         body: JSON.stringify({
           webhookUrl,
           webhookSecret: bearer || undefined,
+          webhookSigningSecret: hmac || undefined,
           webhookLabels: labels.split(",").map((item) => item.trim()).filter(Boolean),
           webhookEvents: events,
-          generateSigningSecret: !member.hasWebhookSigningSecret,
+          generateSigningSecret: !member.hasWebhookSigningSecret && !hmac,
           actor_id: actorId || undefined,
         }),
       });
@@ -278,7 +293,8 @@ function MemberDetail({
       <section className="card" id="member-webhook">
         <h2>{strings.webhook}</h2>
         <div className="field"><label>URL</label><input type="url" value={webhookUrl} onChange={(e) => setWebhookUrl(e.target.value)} /></div>
-        <div className="field"><label>Bearer secret {member.hasWebhookSecret ? "(set)" : "(not set)"}</label><input type="password" value={bearer} onChange={(e) => setBearer(e.target.value)} autoComplete="off" /></div>
+        <div className="field"><label htmlFor="member-bearer">Bearer secret {member.hasWebhookSecret ? "(set)" : "(not set)"}</label><input id="member-bearer" type="password" inputMode="text" enterKeyHint="next" autoCapitalize="off" autoCorrect="off" spellCheck={false} autoComplete="off" value={bearer} onChange={(e) => setBearer(e.target.value)} /></div>
+        <div className="field"><label htmlFor="member-hmac">HMAC signing secret {member.hasWebhookSigningSecret ? "(set)" : "(not set)"}</label><input id="member-hmac" type="password" inputMode="text" enterKeyHint="done" autoCapitalize="off" autoCorrect="off" spellCheck={false} autoComplete="off" value={hmac} onChange={(e) => setHmac(e.target.value)} /></div>
         <p className="muted">HMAC signing secret: {member.hasWebhookSigningSecret ? "Set" : "Not set"}</p>
         {shownSecret && <pre className="code-block">{shownSecret}</pre>}
         <div className="field"><label>Label subscriptions</label><input value={labels} onChange={(e) => setLabels(e.target.value)} placeholder="for:alfred, -watchdog" /></div>
@@ -313,7 +329,18 @@ function MemberDetail({
 
       <section className="card">
         <h2>{strings.deliveryHistory}</h2>
-        {deliveries.length === 0 ? <p className="muted">No deliveries yet.</p> : (
+        {deliveries.length === 0 ? <p className="muted">No deliveries yet.</p> : phone ? (
+          <div className="delivery-cards">
+            {deliveries.map((row) => (
+              <article key={row.id} className="delivery-card">
+                <strong>{row.event}</strong>
+                <span>{row.status}</span>
+                <span className="muted">HTTP {row.httpStatus ?? "—"}</span>
+                {!row.ok && <button type="button" className="secondary sm" onClick={() => void apiFetch(`/api/webhooks/deliveries/${row.id}/retry`, { method: "POST" }).then(() => setNotice("Retry queued"))}>Retry</button>}
+              </article>
+            ))}
+          </div>
+        ) : (
           <table className="data-table">
             <thead><tr><th>Event</th><th>Status</th><th>HTTP</th><th /></tr></thead>
             <tbody>
@@ -328,11 +355,33 @@ function MemberDetail({
             </tbody>
           </table>
         )}
+        {deliveryCursor && (
+          <DeliveryPager
+            phone={Boolean(phone)}
+            cursor={deliveryCursor}
+            memberId={member.id}
+            onPage={(rows, next) => {
+              setDeliveries((current) => [...current, ...rows.filter((row) => !current.some((item) => item.id === row.id))]);
+              setDeliveryCursor(next);
+            }}
+          />
+        )}
       </section>
 
       <section className="card">
         <h2>{strings.boundKeys}</h2>
-        {keys.length === 0 ? <p className="muted">No bound keys.</p> : (
+        {keys.length === 0 ? <p className="muted">No bound keys.</p> : phone ? (
+          <div className="bound-key-cards">
+            {keys.map((key) => (
+              <article key={key.id} className="bound-key-card">
+                <button type="button" className="linkish" onClick={() => onOpenConnect(key.id)}>{key.label}</button>
+                <code>{key.tokenPrefix}…</code>
+                <span>{key.status}</span>
+                <span className="muted">{key.lastUsedAt ? new Date(key.lastUsedAt).toLocaleString() : strings.never}</span>
+              </article>
+            ))}
+          </div>
+        ) : (
           <table className="data-table">
             <thead><tr><th>Label</th><th>{strings.prefix}</th><th>Status</th><th>{strings.lastUsed}</th></tr></thead>
             <tbody>
@@ -399,6 +448,7 @@ function DesktopGroups({
   actorId,
   group,
   loading,
+  phone,
   onReload,
   onOpenGroup,
   onOpenBoard,
@@ -410,6 +460,7 @@ function DesktopGroups({
   actorId: string;
   group: AssignmentGroup | null;
   loading: boolean;
+  phone?: boolean;
   onReload: () => Promise<void>;
   onOpenGroup: (id: string) => void;
   onOpenBoard: (slice: { group?: string }) => void;
@@ -426,6 +477,7 @@ function DesktopGroups({
         members={members}
         assignedCount={assigned.length}
         actorId={actorId}
+        phone={phone}
         onReload={onReload}
         onBack={onBack}
         onOpenBoard={onOpenBoard}
@@ -467,6 +519,7 @@ function GroupDetail({
   members,
   assignedCount,
   actorId,
+  phone: _phone,
   onReload,
   onBack,
   onOpenBoard,
@@ -475,6 +528,7 @@ function GroupDetail({
   members: DirectoryMember[];
   assignedCount: number;
   actorId: string;
+  phone?: boolean;
   onReload: () => Promise<void>;
   onBack: () => void;
   onOpenBoard: (slice: { group?: string }) => void;
@@ -493,7 +547,7 @@ function GroupDetail({
       {notice && <div className="success-banner">{notice}</div>}
       <section className="card">
         <h2>Group</h2>
-        <div className="field"><label>Name</label><input value={name} onChange={(e) => setName(e.target.value)} /></div>
+        <div className="field"><label htmlFor="group-name">Name</label><input id="group-name" value={name} onChange={(e) => setName(e.target.value)} /></div>
         <button type="button" onClick={() => void apiFetch(`/api/groups/${group.id}`, { method: "PATCH", body: JSON.stringify({ name, actor_id: actorId || undefined }) }).then(onReload).catch((err) => setError(errorMessage(err, "Save failed")))}>{strings.save}</button>
       </section>
       <section className="card">
@@ -535,12 +589,45 @@ function GroupDetail({
         type="button"
         className="danger"
         onClick={() => {
-          if (!window.confirm(`Delete group ${group.name}? Records leave this group queue and become unassigned to the group. The records are not deleted. Roster members stay in the Directory. The group webhook is removed.`)) return;
+          if (!window.confirm(`Delete group ${group.name}? ${assignedCount} records leave this group queue and become unassigned to the group. The records are not deleted. ${group.members.length} roster members stay in the Directory. The group webhook is removed.`)) return;
           void apiFetch(`/api/groups/${group.id}`, { method: "DELETE" }).then(onReload).then(onBack).catch((err) => setError(errorMessage(err, "Delete failed")));
         }}
       >
         Delete group
       </button>
+    </div>
+  );
+}
+
+function DeliveryPager({
+  phone,
+  cursor,
+  memberId,
+  onPage,
+}: {
+  phone: boolean;
+  cursor: string;
+  memberId: string;
+  onPage: (rows: WebhookDelivery[], next: string | null) => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  async function loadMore() {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const data = await apiFetch<{ deliveries: WebhookDelivery[]; nextCursor?: string | null }>(
+        `/api/webhooks/deliveries?target_type=member&target_id=${encodeURIComponent(memberId)}&limit=50&cursor=${encodeURIComponent(cursor)}`,
+      );
+      onPage(data.deliveries, data.nextCursor ?? null);
+    } finally {
+      setBusy(false);
+    }
+  }
+  const sentinel = useInfiniteScroll(phone, () => { void loadMore(); }, busy);
+  if (phone) return <div ref={sentinel} className="infinite-sentinel" aria-hidden="true" />;
+  return (
+    <div className="load-more-row">
+      <button type="button" className="secondary" disabled={busy} onClick={() => void loadMore()}>{strings.loadMore}</button>
     </div>
   );
 }

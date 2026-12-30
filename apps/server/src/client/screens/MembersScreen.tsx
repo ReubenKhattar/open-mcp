@@ -1,5 +1,3 @@
-import { DirectoryTab } from "../components/DirectoryTab";
-import { GroupsProjectsTab } from "../components/GroupsProjectsTab";
 import { DesktopMembers } from "../components/desktop/DesktopMembers";
 import type { AssignmentGroup, BoardNote, DirectoryMember, ProjectRecord } from "../api";
 import { strings } from "../strings";
@@ -7,10 +5,8 @@ import { strings } from "../strings";
 export function MembersScreen({
   members,
   groups,
-  projects,
   notes,
   actorId,
-  refreshToken,
   showGroups,
   memberId,
   groupId,
@@ -52,42 +48,24 @@ export function MembersScreen({
           <button type="button" className={showGroups ? "active" : ""} onClick={onOpenGroups}>{strings.groups}</button>
         </div>
       </div>
-      {phone && !memberId ? (
-        showGroups ? (
-          <GroupsProjectsTab
-            groups={groups}
-            projects={projects}
-            notes={notes}
-            members={members}
-            actorId={actorId}
-            onReload={onReload}
-            onOpenBoard={onOpenBoard}
-          />
-        ) : (
-          <>
-            {members.length === 0 && <p className="empty-state">{strings.noMembers}</p>}
-            <DirectoryTab members={members} actorId={actorId} refreshToken={refreshToken} onReload={onReload} />
-          </>
-        )
-      ) : (
-        <DesktopMembers
-          members={members}
-          groups={groups}
-          notes={notes}
-          actorId={actorId}
-          memberId={memberId}
-          groupId={groupId}
-          showGroups={showGroups}
-          loading={Boolean(loading)}
-          stale={Boolean(stale)}
-          onReload={onReload}
-          onOpenMember={onOpenMember}
-          onOpenGroups={onOpenGroups}
-          onOpenGroup={onOpenGroup ?? (() => undefined)}
-          onOpenBoard={onOpenBoard}
-          onOpenConnect={onOpenConnect ?? (() => undefined)}
-        />
-      )}
+      <DesktopMembers
+        members={members}
+        groups={groups}
+        notes={notes}
+        actorId={actorId}
+        memberId={memberId}
+        groupId={groupId}
+        showGroups={showGroups}
+        loading={Boolean(loading)}
+        stale={Boolean(stale)}
+        phone={Boolean(phone)}
+        onReload={onReload}
+        onOpenMember={onOpenMember}
+        onOpenGroups={onOpenGroups}
+        onOpenGroup={onOpenGroup ?? (() => undefined)}
+        onOpenBoard={onOpenBoard}
+        onOpenConnect={onOpenConnect ?? (() => undefined)}
+      />
     </section>
   );
 }

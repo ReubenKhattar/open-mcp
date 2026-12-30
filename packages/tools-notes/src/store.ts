@@ -93,6 +93,7 @@ import {
   type WebhookUrlPolicy,
 } from "./webhook-url.js";
 import { MAX_VERSION, VersionConflictError, VersionRequiredError } from "./versions.js";
+import { clampPageLimit, decodePageCursor, encodePageCursor } from "./page-cursor.js";
 
 type NoteRow = {
   id: string;
@@ -2480,6 +2481,56 @@ export class NotesStore {
     return this.hydrateMany(res.rows);
   }
 
+  async listNotesPage(input: {
+    includeTrashed?: boolean;
+    cursor?: string;
+    limit?: number;
+  } = {}): Promise<{ notes: BoardNote[]; nextCursor: string | null }> {
+    const space = this.scopedSpace() ?? this.spaceId();
+    const limit = clampPageLimit(input.limit, 50, 100);
+    const cursor = decodePageCursor(input.cursor, space);
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (this.scopedSpace()) {
+      params.push(space);
+      clauses.push(`space_id = $${params.length}`);
+    }
+    if (!input.includeTrashed) clauses.push("trashed_at is null");
+    if (cursor) {
+      params.push(cursor.extra === "1", cursor.at, cursor.id);
+      const pinnedIdx = params.length - 2;
+      const atIdx = params.length - 1;
+      const idIdx = params.length;
+      clauses.push(`(
+        pinned < $${pinnedIdx}
+        or (pinned = $${pinnedIdx} and updated_at < $${atIdx})
+        or (pinned = $${pinnedIdx} and updated_at = $${atIdx} and id < $${idIdx})
+      )`);
+    }
+    params.push(limit + 1);
+    const where = clauses.length ? `where ${clauses.join(" and ")}` : "";
+    const res = await this.db.query<NoteRow>(
+      `select * from board_notes ${where} order by pinned desc, updated_at desc, id desc limit $${params.length}`,
+      params,
+    );
+    const extra = res.rows.length > limit;
+    const rows = extra ? res.rows.slice(0, limit) : res.rows;
+    const notes = await this.hydrateMany(rows);
+    const last = rows[rows.length - 1];
+    return {
+      notes,
+      nextCursor: extra && last
+        ? encodePageCursor({
+          v: 1,
+          space,
+          id: last.id,
+          at: iso(last.updated_at),
+          extra: last.pinned ? "1" : "0",
+        })
+        : null,
+    };
+  }
+
   async getNoteById(id: string): Promise<BoardNote | null> {
     const space = this.scopedSpace();
     const res = space
@@ -3081,28 +3132,60 @@ export class NotesStore {
     return note;
   }
 
-  async listActivity(recordId: string): Promise<RecordActivity[]> {
+  async listActivity(recordId: string, input: { cursor?: string; limit?: number } = {}): Promise<RecordActivity[]> {
+    const page = await this.listActivityPage(recordId, input);
+    return page.activity;
+  }
+
+  async listActivityPage(recordId: string, input: { cursor?: string; limit?: number } = {}): Promise<{
+    activity: RecordActivity[];
+    nextCursor: string | null;
+  }> {
     const note = await this.getNoteById(recordId);
     if (!note) throw notFoundError(`Note not found: ${recordId}`);
+    const space = this.spaceId();
+    const paginate = Boolean(input.cursor || input.limit);
+    const limit = paginate ? clampPageLimit(input.limit, 50, 100) : 0;
+    const cursor = decodePageCursor(input.cursor, space);
+    const params: unknown[] = [recordId, space];
+    let cursorSql = "";
+    if (cursor) {
+      params.push(cursor.at, cursor.id);
+      cursorSql = ` and (created_at > $3 or (created_at = $3 and id > $4))`;
+    }
+    const limitSql = paginate ? ` limit ${limit + 1}` : "";
     const res = await this.db.query<ActivityRow>(
-      "select * from record_activities where record_id = $1 and space_id = $2 order by created_at asc, id asc",
-      [recordId, this.spaceId()],
+      `select * from record_activities where record_id = $1 and space_id = $2${cursorSql} order by created_at asc, id asc${limitSql}`,
+      params,
     );
-    if (res.rows.length > 0) return res.rows.map(toActivity);
-    return [
-      {
-        id: `legacy-${note.id}`,
-        recordId: note.id,
-        kind: "created",
-        actorId: note.callerId,
-        actorName: note.caller?.name || note.source || "Unknown",
-        actorHandle: note.caller?.handle || "",
-        summary: `Created ${note.kind} "${note.title || "Untitled"}"`,
-        body: "",
-        metadata: { legacy: true },
-        createdAt: note.createdAt,
-      },
-    ];
+    if (res.rows.length === 0 && !cursor) {
+      return {
+        activity: [
+          {
+            id: `legacy-${note.id}`,
+            recordId: note.id,
+            kind: "created",
+            actorId: note.callerId,
+            actorName: note.caller?.name || note.source || "Unknown",
+            actorHandle: note.caller?.handle || "",
+            summary: `Created ${note.kind} "${note.title || "Untitled"}"`,
+            body: "",
+            metadata: { legacy: true },
+            createdAt: note.createdAt,
+          },
+        ],
+        nextCursor: null,
+      };
+    }
+    const extra = paginate && res.rows.length > limit;
+    const rows = extra ? res.rows.slice(0, limit) : res.rows;
+    const last = rows[rows.length - 1];
+    return {
+      activity: rows.map(toActivity),
+      nextCursor: extra && last
+        ? encodePageCursor({ v: 1, space, id: last.id, at: iso(last.created_at) })
+        : null,
+    };
   }
 
   async listDeliveries(filters: {
@@ -3113,7 +3196,22 @@ export class NotesStore {
     event?: string;
     recordId?: string;
     limit?: number;
+    cursor?: string;
   } = {}): Promise<WebhookDelivery[]> {
+    const page = await this.listDeliveriesPage(filters);
+    return page.deliveries;
+  }
+
+  async listDeliveriesPage(filters: {
+    ok?: boolean;
+    status?: string;
+    targetType?: string;
+    targetId?: string;
+    event?: string;
+    recordId?: string;
+    limit?: number;
+    cursor?: string;
+  } = {}): Promise<{ deliveries: WebhookDelivery[]; nextCursor: string | null }> {
     const clauses: string[] = [];
     const params: unknown[] = [];
     if (filters.ok !== undefined) {
@@ -3140,20 +3238,35 @@ export class NotesStore {
       params.push(filters.recordId.trim());
       clauses.push(`record_id = $${params.length}`);
     }
-    const space = this.scopedSpace();
-    if (space) {
+    const space = this.scopedSpace() ?? this.spaceId();
+    if (this.scopedSpace()) {
       params.push(space);
       clauses.push(`space_id = $${params.length}`);
     }
-    const limit = Math.min(Math.max(filters.limit ?? 100, 1), 500);
-    params.push(limit);
+    const cursor = decodePageCursor(filters.cursor, space);
+    if (cursor) {
+      params.push(cursor.at, cursor.id);
+      clauses.push(`(created_at < $${params.length - 1} or (created_at = $${params.length - 1} and id < $${params.length}))`);
+    }
+    const paginate = Boolean(filters.cursor || filters.limit);
+    const limit = paginate ? clampPageLimit(filters.limit, 50, 100) : Math.min(Math.max(filters.limit ?? 100, 1), 500);
+    params.push(paginate ? limit + 1 : limit);
     const where = clauses.length ? `where ${clauses.join(" and ")}` : "";
     const res = await this.db.query<DeliveryRow>(
-      `select * from webhook_deliveries ${where} order by created_at desc limit $${params.length}`,
+      `select * from webhook_deliveries ${where} order by created_at desc, id desc limit $${params.length}`,
       params,
     );
+    const extra = paginate && res.rows.length > limit;
+    const rows = extra ? res.rows.slice(0, limit) : res.rows;
     const liveMemberIds = new Set((await this.listMembers()).map((member) => member.id));
-    return Promise.all(res.rows.map((row) => this.flagDelivery(toDelivery(row), liveMemberIds)));
+    const deliveries = await Promise.all(rows.map((row) => this.flagDelivery(toDelivery(row), liveMemberIds)));
+    const last = rows[rows.length - 1];
+    return {
+      deliveries,
+      nextCursor: extra && last
+        ? encodePageCursor({ v: 1, space, id: last.id, at: iso(last.created_at) })
+        : null,
+    };
   }
 
   async getDelivery(id: string): Promise<WebhookDelivery | null> {
