@@ -278,12 +278,12 @@ export function BoardWorkspace({
           <option value="due">Sort: Due Date</option>
           <option value="priority">Sort: Priority</option>
         </select>
-        <label className="row muted" style={{ gap: 6 }}>
-          <input type="checkbox" checked={filters.overdueOnly} onChange={(e) => setFilter("overdueOnly", e.target.checked)} style={{ minHeight: "auto" }} />
+        <label className="row muted gap-6">
+          <input type="checkbox" checked={filters.overdueOnly} onChange={(e) => setFilter("overdueOnly", e.target.checked)} className="min-h-auto" />
           Overdue
         </label>
-        <label className="row muted" style={{ gap: 6 }}>
-          <input type="checkbox" checked={filters.includeTrashed} onChange={(e) => setFilter("includeTrashed", e.target.checked)} style={{ minHeight: "auto" }} />
+        <label className="row muted gap-6">
+          <input type="checkbox" checked={filters.includeTrashed} onChange={(e) => setFilter("includeTrashed", e.target.checked)} className="min-h-auto" />
           Archived
         </label>
       </div>
@@ -340,15 +340,15 @@ export function BoardWorkspace({
                         <span className="id-cell"><KindIcon kind={note.kind} /> {shortId(note.id)}</span>
                         <PriorityPill priority={note.priority || "normal"} onClick={() => setFilter("priority", note.priority || "normal")} />
                       </div>
-                      <div className="record-title" style={{ marginTop: 6 }}>{note.title}</div>
+                      <div className="record-title mt-6">{note.title}</div>
                       <div className="record-preview">{previewLine(note.body)}</div>
-                      <div className="row" style={{ marginTop: 8 }}>
+                      <div className="row mt-8">
                         {isOverdue(note) && <span className="pill overdue-pill">Overdue</span>}
                         {note.openBlockerCount > 0 && <span className="pill danger">Blocked by {note.openBlockerCount}</span>}
                         {note.parentId && <span className="pill">Subtask</span>}
                         {note.subtaskCount > 0 && <span className="pill">{note.subtaskCount} subtask{note.subtaskCount === 1 ? "" : "s"}</span>}
                       </div>
-                      <div className="row" style={{ marginTop: 8 }}>
+                      <div className="row mt-8">
                         <ProjectPill name={note.project} onClick={() => setFilter("project", note.project)} />
                         <MemberPill
                           name={memberName(note.assignedTo, note.claimedBy)}
@@ -408,7 +408,7 @@ export function BoardWorkspace({
                     <td className="title-cell">
                       <div className="record-title">{note.title}</div>
                       <div className="record-preview">{previewLine(note.body)}</div>
-                      <div className="row" style={{ marginTop: 4 }}>
+                      <div className="row mt-4">
                         {isOverdue(note) && <span className="pill overdue-pill">Overdue</span>}
                         {note.openBlockerCount > 0 && <span className="pill danger">Blocked</span>}
                         {note.parentId && <span className="pill">Subtask</span>}

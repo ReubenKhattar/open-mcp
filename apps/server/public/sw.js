@@ -2,7 +2,7 @@
 importScripts("/sw-policy.js");
 
 const CACHE = "open-mcp-shell-v2";
-const SHELL = ["/", "/index.html", "/offline.html", "/manifest.webmanifest", "/icons/icon-192.png", "/icons/icon-512.png", "/icons/icon-512-maskable.png", "/apple-touch-icon.png"];
+const SHELL = ["/", "/index.html", "/offline.html", "/offline.css", "/offline.js", "/theme-boot.js", "/manifest.webmanifest", "/icons/icon-192.png", "/icons/icon-512.png", "/icons/icon-512-maskable.png", "/apple-touch-icon.png"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(SHELL)));

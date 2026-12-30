@@ -613,7 +613,7 @@ export function App() {
                 required
               />
             </div>
-            <button type="submit" style={{ width: "100%" }}>{strings.signIn}</button>
+            <button type="submit" className="w-full">{strings.signIn}</button>
           </form>
         </div>
       </div>

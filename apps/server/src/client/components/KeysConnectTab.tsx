@@ -112,7 +112,7 @@ export function KeysConnectTab({ mcpUrl, serverName, members, refreshToken = 0 }
             <button type="submit">Generate Key</button>
           </form>
           {newToken && (
-            <div className="success-banner" style={{ marginTop: 12 }}>
+            <div className="success-banner mt-12">
               <strong>Copy this key now — it will not be shown again.</strong>
               <pre className="code-block">{newToken}</pre>
               <button type="button" className="secondary sm" onClick={() => copy(newToken, "token")}>
@@ -138,7 +138,7 @@ export function KeysConnectTab({ mcpUrl, serverName, members, refreshToken = 0 }
         </div>
       </div>
 
-      <div className="table-panel" style={{ marginBottom: 12 }}>
+      <div className="table-panel mb-12">
         <div className="table-wrap">
           <table className="data-table">
             <thead>
@@ -185,7 +185,7 @@ export function KeysConnectTab({ mcpUrl, serverName, members, refreshToken = 0 }
                     ) : (
                       <span className="muted">Unbound</span>
                     )}
-                    {bound && k.status === "active" && <div className="muted" style={{ marginTop: 4 }}><span className="pill accent">{bound.name}</span></div>}
+                    {bound && k.status === "active" && <div className="muted mt-4"><span className="pill accent">{bound.name}</span></div>}
                   </td>
                   <td><span className={`pill ${k.status === "active" ? "ok" : "danger"}`}>{k.status}</span></td>
                   <td className="muted">{k.lastUsedAt ? new Date(k.lastUsedAt).toLocaleString() : "Never"}</td>

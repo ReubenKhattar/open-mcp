@@ -282,7 +282,7 @@ export function DirectoryTab({
           </div>
           <span className={`pill ${member.kind === "bot" ? "accent" : ""}`}>{member.kind}</span>
         </div>
-        <div className="row" style={{ marginTop: 8 }}>
+        <div className="row mt-8">
           <span className={`pill ${member.webhookUrl ? "ok" : ""}`}>
             {member.webhookUrl ? "Webhook ready" : "No webhook"}
           </span>
@@ -291,9 +291,9 @@ export function DirectoryTab({
           {member.webhookLabels.map((label) => <span key={label} className={`pill ${label.startsWith("-") ? "danger" : "accent"}`}>{label}</span>)}
           {member.lanHttpGrandfathered && <span className="pill warn">LAN http – grandfathered</span>}
         </div>
-        {member.webhookUrl && <div className="muted" style={{ marginTop: 6, wordBreak: "break-all" }}>{member.webhookUrl}</div>}
-        {ping[member.id] && <div className="muted" style={{ marginTop: 6 }}>{ping[member.id]}</div>}
-        <div className="row member-actions" style={{ marginTop: 10 }}>
+        {member.webhookUrl && <div className="muted mt-6 break-all">{member.webhookUrl}</div>}
+        {ping[member.id] && <div className="muted mt-6">{ping[member.id]}</div>}
+        <div className="row member-actions mt-10">
           <button type="button" className="secondary sm" onClick={() => void handlePing(member)} disabled={!member.webhookUrl}>
             <Send size={12} /> Test Ping
           </button>
@@ -383,7 +383,7 @@ export function DirectoryTab({
             </div>
           </div>
           <div className="row">
-            <div className="field" style={{ flex: 2 }}>
+            <div className="field flex-2">
               <label>Webhook URL</label>
               <input id="directory-webhook" type="url" inputMode="url" enterKeyHint="next" autoCapitalize="off" autoCorrect="off" spellCheck={false} autoComplete="url" value={form.webhookUrl} onChange={(e) => setForm((prev) => ({ ...prev, webhookUrl: e.target.value }))} placeholder="https://example.com/hooks/agent" />
             </div>
@@ -397,12 +397,12 @@ export function DirectoryTab({
               <label>HMAC signing secret</label>
               <input type="password" inputMode="text" enterKeyHint="done" autoCapitalize="off" autoCorrect="off" spellCheck={false} autoComplete="off" aria-label="HMAC signing secret" value={form.webhookSigningSecret} onChange={(e) => setForm((prev) => ({ ...prev, webhookSigningSecret: e.target.value }))} placeholder={editingId ? "Leave blank to keep current signing secret" : "Optional"} />
             </div>
-            <div className="field" style={{ flex: 2 }}>
+            <div className="field flex-2">
               <label>Label subscriptions</label>
               <input value={form.webhookLabels} onChange={(e) => setForm((prev) => ({ ...prev, webhookLabels: e.target.value }))} placeholder="for:local-agent, -watchdog" />
             </div>
           </div>
-          <label className="row" style={{ gap: 8, marginBottom: 12 }}>
+          <label className="row gap-8 mb-12">
             <input type="checkbox" checked={form.generateSigningSecret} onChange={(e) => setForm((prev) => ({ ...prev, generateSigningSecret: e.target.checked }))} />
             Generate a signing secret and show it once
           </label>
@@ -452,7 +452,7 @@ export function DirectoryTab({
               <label>Name</label>
               <input value={hookName} onChange={(e) => setHookName(e.target.value)} required />
             </div>
-            <div className="field" style={{ flex: 2 }}>
+            <div className="field flex-2">
               <label>URL</label>
               <input value={hookUrl} onChange={(e) => setHookUrl(e.target.value)} required />
             </div>
@@ -477,8 +477,8 @@ export function DirectoryTab({
             <li key={hook.id} className="row space-between">
               <span>
                 {hook.name} · {hook.url}{hook.hasSigningSecret ? " · signing set" : ""}{hook.lanHttpGrandfathered ? " · LAN http – grandfathered" : ""}
-                {hook.webhookLabels.length === 0 ? <span className="pill" style={{ marginLeft: 6 }}>all records</span> : hook.webhookLabels.map((label) => (
-                  <span key={label} className={`pill ${label.startsWith("-") ? "danger" : "accent"}`} style={{ marginLeft: 6 }}>{label}</span>
+                {hook.webhookLabels.length === 0 ? <span className="pill ml-6">all records</span> : hook.webhookLabels.map((label) => (
+                  <span key={label} className={`pill ${label.startsWith("-") ? "danger" : "accent"} ml-6`}>{label}</span>
                 ))}
               </span>
               <button type="button" className="danger sm" onClick={() => void apiFetch(`/api/hooks/${hook.id}`, { method: "DELETE" }).then(loadHooks)}>Delete</button>
@@ -487,14 +487,14 @@ export function DirectoryTab({
         </ul>
       </details>
 
-      <div className="table-panel" style={{ marginTop: 16 }}>
-        <div className="page-head" style={{ padding: "0.85rem 1rem 0" }}>
+      <div className="table-panel mt-16">
+        <div className="page-head page-head-pad">
           <div>
             <h2>Webhook Delivery Log</h2>
             <p>Every member, group, and firehose delivery is recorded. Failures stay visible and can be retried.</p>
           </div>
         </div>
-        <div className="row" style={{ padding: "0 1rem 0.75rem" }}>
+        <div className="row row-pad">
           <select aria-label="Filter deliveries by status" value={deliveryStatus} onChange={(e) => setDeliveryStatus(e.target.value)}>
             <option value="">All statuses</option>
             <option value="pending">Pending</option>
@@ -588,12 +588,12 @@ export function DirectoryTab({
         </div>
       </div>
 
-      <div className="card" style={{ marginTop: 16 }}>
+      <div className="card mt-16">
         <h2>LAN webhook settings</h2>
         <p className="muted">
           Plain HTTP is allowed for loopback by default. Enable LAN HTTP only on a trusted network so Board can reach Docker or LAN receivers at private addresses, <code>.local</code>, or <code>host.docker.internal</code>. This setting only governs plain HTTP. HTTPS to private or loopback addresses is allowed because TLS binds identity. Public hosts still require HTTPS. Reserved addresses such as <code>0.0.0.0/8</code> and <code>::</code> are rejected.
         </p>
-        <label className="row" style={{ gap: 8 }}>
+        <label className="row gap-8">
           <input
             type="checkbox"
             checked={Boolean(settings?.allowLanHttp)}
@@ -609,10 +609,10 @@ export function DirectoryTab({
           />
           Allow plain HTTP webhooks to LAN / Docker / .local targets
         </label>
-        <p className="muted" style={{ marginTop: 12 }}>
+        <p className="muted mt-12">
           Turning LAN HTTP off does not stop already-stored private HTTP targets. Those stay marked <strong>LAN http – grandfathered</strong> until you revoke them.
         </p>
-        <label className="row" style={{ gap: 8 }}>
+        <label className="row gap-8">
           <input
             type="checkbox"
             checked={Boolean(settings?.revokeGrandfatheredLanHttp)}
@@ -633,8 +633,7 @@ export function DirectoryTab({
         </label>
         <button
           type="button"
-          className="secondary sm"
-          style={{ marginTop: 8 }}
+          className="secondary sm mt-8"
           onClick={() => {
             void apiFetch("/api/webhooks/revoke-grandfathered-lan-http", { method: "POST", body: "{}" })
               .then(() => apiFetch<{ settings: BoardSettings }>("/api/settings"))
@@ -678,12 +677,12 @@ export function DirectoryTab({
                     <li>{preview.callerRecords} Caller reference{preview.callerRecords === 1 ? "" : "s"} will stay on the records and show as a deleted member.</li>
                     <li>Removed from {preview.groups} Assignment Group{preview.groups === 1 ? "" : "s"}.</li>
                   </ul>
-                  <label className="row" style={{ gap: 8, marginTop: 12 }}>
+                  <label className="row gap-8 mt-12">
                     <input type="checkbox" checked={revokeKeys} onChange={(e) => setRevokeKeys(e.target.checked)} />
                     Revoke bound API keys (uncheck to unbind only)
                   </label>
                   {actorId === removing.id && (
-                    <div className="error-banner" style={{ marginTop: 12 }}>
+                    <div className="error-banner mt-12">
                       You are acting as this member. Removing it will unbind that identity. Confirm only if you intend to remove yourself.
                     </div>
                   )}

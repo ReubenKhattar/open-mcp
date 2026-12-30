@@ -1897,6 +1897,32 @@ pre.code-block code,
   outline-offset: 2px;
 }
 
+.w-full { width: 100%; }
+.mt-4 { margin-top: 4px; }
+.mt-6 { margin-top: 6px; }
+.mt-8 { margin-top: 8px; }
+.mt-10 { margin-top: 10px; }
+.mt-12 { margin-top: 12px; }
+.mt-16 { margin-top: 16px; }
+.mb-0 { margin-bottom: 0; }
+.mb-8 { margin-bottom: 8px; }
+.mb-12 { margin-bottom: 12px; }
+.ml-6 { margin-left: 6px; }
+.flex-1 { flex: 1; }
+.flex-2 { flex: 2; }
+.gap-6 { gap: 6px; }
+.gap-8 { gap: 8px; }
+.break-all { word-break: break-all; }
+.span-all { grid-column: 1 / -1; }
+.min-h-auto { min-height: auto; }
+.m-0 { margin: 0; }
+.mt-0 { margin-top: 0; }
+.muted-lead { margin: 0 0 0.75rem; max-width: 720px; }
+.code-block { padding: 0.45rem 0.7rem; word-break: break-all; }
+.success-inline { margin-top: 0.85rem; margin-bottom: 0; }
+.page-head-pad { padding: 0.85rem 1rem 0; }
+.row-pad { padding: 0 1rem 0.75rem; }
+
 @media (min-width: 821px) {
   .work-screen .phone-search { display: block; }
 }

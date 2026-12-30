@@ -165,12 +165,12 @@ export function RecordDrawer({
             {editing ? (
               <>
                 <label htmlFor="drawer-title">Title</label>
-                <input id="drawer-title" value={title} onChange={(e) => setTitle(e.target.value)} style={{ width: "100%", marginTop: 6 }} />
+                <input id="drawer-title" value={title} onChange={(e) => setTitle(e.target.value)} className="w-full mt-6" />
               </>
             ) : (
               <h2 id="record-title">{note.title}</h2>
             )}
-            <div className="row" style={{ marginTop: 8 }}>
+            <div className="row mt-8">
               <KindPill kind={note.kind} onClick={() => onFilter({ kind: note.kind })} />
               <StatusPill status={status} onClick={() => onFilter({ status })} />
               <PriorityPill priority={note.priority || "normal"} onClick={() => onFilter({ priority: note.priority || "normal" })} />
@@ -299,7 +299,7 @@ export function RecordDrawer({
                 {groups.map((g) => <option key={g.id} value={g.name}>{g.name}</option>)}
               </select>
             </div>
-            <div className="meta-block" style={{ gridColumn: "1 / -1" }}>
+            <div className="meta-block span-all">
               <label id="drawer-watch-label">Watch List</label>
               <div aria-labelledby="drawer-watch-label">
                 <WatchListPicker members={members} value={note.watchList} onChange={(ids) => void patch({ watchList: ids })} />
@@ -327,7 +327,7 @@ export function RecordDrawer({
 
           <div className="dep-panel">
             <strong>Parent / Subtasks / Dependencies</strong>
-            <div className="field" style={{ marginTop: 8 }}>
+            <div className="field mt-8">
               <label htmlFor="drawer-parent">Parent</label>
               <select
                 id="drawer-parent"
@@ -414,7 +414,7 @@ export function RecordDrawer({
             </div>
           </div>
 
-          <div className="row space-between" style={{ marginBottom: 8 }}>
+          <div className="row space-between mb-8">
             <strong>Description</strong>
             {!editing ? (
               <button type="button" className="secondary sm" onClick={() => { baselineUpdatedAt.current = note.updatedAt; baseVersion.current = note.version ?? Date.parse(note.updatedAt); setEditing(true); }}>Edit</button>
@@ -434,7 +434,7 @@ export function RecordDrawer({
             <>
               <label htmlFor="drawer-body">Description</label>
               <textarea id="drawer-body" value={body} onChange={(e) => setBody(e.target.value)} />
-              <div className="field" style={{ marginTop: 10 }}>
+              <div className="field mt-10">
                 <label htmlFor="drawer-tags">Tags</label>
                 <input id="drawer-tags" value={tagsText} onChange={(e) => setTagsText(e.target.value)} />
               </div>
@@ -444,7 +444,7 @@ export function RecordDrawer({
           )}
 
           {!editing && note.tags.length > 0 && (
-            <div className="row" style={{ marginTop: 12 }}>
+            <div className="row mt-12">
               {note.tags.map((tag) => (
                 <button key={tag} type="button" className="pill" onClick={() => onFilter({ tag })}>
                   #{tag}
@@ -454,7 +454,7 @@ export function RecordDrawer({
           )}
 
           <div className="activity-panel">
-            <div className="row space-between" style={{ marginBottom: 8 }}>
+            <div className="row space-between mb-8">
               <strong>Activity Timeline</strong>
               <span className="muted">{activity.length} event{activity.length === 1 ? "" : "s"}</span>
             </div>
@@ -465,12 +465,12 @@ export function RecordDrawer({
                 <li key={item.id} className={`activity-item kind-${item.kind}`}>
                   <div className="activity-dot" />
                   <div>
-                    <div className="row" style={{ gap: 6 }}>
+                    <div className="row gap-6">
                       <span className="pill accent">{item.actorName || item.actorHandle || "System"}</span>
                       <span className="pill">{item.kind.replaceAll("_", " ")}</span>
                       <span className="muted">{formatStamp(item.createdAt)}</span>
                     </div>
-                    <div style={{ marginTop: 4 }}>{item.summary}</div>
+                    <div className="mt-4">{item.summary}</div>
                     {item.body && <div className="activity-body">{item.body}</div>}
                   </div>
                 </li>
@@ -478,7 +478,7 @@ export function RecordDrawer({
             </ol>
           </div>
 
-          <div className="field" style={{ marginTop: 16 }}>
+          <div className="field mt-16">
             <label htmlFor="drawer-comment">Work note / comment</label>
             <textarea id="drawer-comment" value={comment} onChange={(e) => setComment(e.target.value)} placeholder="Add a work note. Caller and Watch List are notified unless you are the actor." />
             <button
@@ -493,7 +493,7 @@ export function RecordDrawer({
             </button>
           </div>
 
-          <div className="card" style={{ marginTop: 16, marginBottom: 0 }}>
+          <div className="card mt-16 mb-0">
             <h3>Record metadata</h3>
             <div className="muted">ID: {note.id}</div>
             <div className="muted">Source: {note.source || "—"}</div>

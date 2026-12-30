@@ -85,7 +85,7 @@ export function WebhooksTab() {
               <label>Name</label>
               <input value={name} onChange={(e) => setName(e.target.value)} required />
             </div>
-            <div className="field" style={{ flex: 2 }}>
+            <div className="field flex-2">
               <label>URL</label>
               <input value={url} onChange={(e) => setUrl(e.target.value)} required />
             </div>
@@ -99,7 +99,7 @@ export function WebhooksTab() {
             </div>
           </div>
           <div className="row space-between">
-            <input type="password" value={bearer} onChange={(e) => setBearer(e.target.value)} placeholder="Optional bearer secret" style={{ flex: 1 }} />
+            <input type="password" value={bearer} onChange={(e) => setBearer(e.target.value)} placeholder="Optional bearer secret" className="flex-1" />
             <button type="submit"><Plus size={14} /> Add Webhook</button>
           </div>
         </form>
