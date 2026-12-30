@@ -20,6 +20,13 @@ import {
   flushMirrorQueue,
   prepareDatabase,
   resolveStateDir,
+  resolveSpaceRef,
+  listSpaces,
+  isBoardWideApiPath,
+  runWithSpace,
+  runWithSpaceLookupCache,
+  DEFAULT_SPACE_ID,
+  currentSpaceId,
   sha256Hex,
   timingSafeEqualStr,
   type DbClient,
@@ -110,7 +117,7 @@ export async function createOpenMcpApp(
     globalWebhookUrl: config.globalWebhookUrl,
     allowLanHttp: config.allowLanHttp,
     revokeGrandfatheredLanHttp: config.revokeGrandfatheredLanHttp,
-    onChange: (event) => bus.emit(event.type, event.recordId),
+    onChange: (event) => bus.emit(event.type, event.recordId, event.spaceId),
   });
   if ((await notesStore.listMembers()).length === 0) {
     await notesStore.ensureOwnerMember({
@@ -132,6 +139,7 @@ export async function createOpenMcpApp(
     serverVersion: "0.1.0",
     publicOrigin: config.publicUrl,
     staticToken: config.staticToken,
+    staticTokenSpace: config.mcpTokenSpace,
     allowQueryToken: config.allowQueryToken,
   });
 
@@ -191,6 +199,21 @@ export async function createOpenMcpApp(
     const cookie = getCookie(c, "omcp_admin") ?? "";
     if (cookie && sessionToken && secretsMatch(cookie, sessionToken)) return true;
     return false;
+  }
+
+  function notFound(c: Parameters<Parameters<Hono["use"]>[1]>[0]) {
+    return c.json({ error: "not_found", code: "not_found" }, 404);
+  }
+
+  function routeError(
+    c: Parameters<Parameters<Hono["use"]>[1]>[0],
+    err: unknown,
+    fallback: string,
+    status: 400 | 404 = 400,
+  ) {
+    const message = err instanceof Error ? err.message : fallback;
+    if (/not found|foreign key|violates foreign key/i.test(message)) return notFound(c);
+    return c.json({ error: message }, status);
   }
 
   function adminDenied(c: Parameters<Parameters<Hono["use"]>[1]>[0]) {
@@ -274,11 +297,13 @@ button{background:#2563eb;color:#fff;border:none;font-weight:600;cursor:pointer}
 <body><div class="card">
 <h2>Authorize MCP Client</h2>
 <p><strong>${escapeHtml(client.clientName || client.clientId)}</strong> wants access to <code>${escapeHtml(config.serverName)}</code>.</p>
+<p>Space: Default</p>
 <form method="POST" action="/oauth/authorize">
 <input type="hidden" name="client_id" value="${escapeHtml(clientId)}" />
 <input type="hidden" name="redirect_uri" value="${escapeHtml(redirectUri)}" />
 <input type="hidden" name="state" value="${escapeHtml(state)}" />
 <input type="hidden" name="code_challenge" value="${escapeHtml(codeChallenge)}" />
+<label>Space<select name="space"><option value="spc_default">Default</option>${(await listSpaces(db)).filter((space) => space.id !== DEFAULT_SPACE_ID).map((space) => `<option value="${escapeHtml(space.id)}">${escapeHtml(space.name)}</option>`).join("")}</select></label>
 <label>Label / User ID<input name="user_id" value="workspace-user" required /></label>
 ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name="password" required /></label>' : ""}
 <button type="submit">Approve Access</button>
@@ -319,12 +344,16 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
     }
 
     try {
-      const code = await oauthStore.createAuthorizationCode({
-        clientId: body.client_id ?? "",
-        redirectUri: body.redirect_uri ?? "",
-        codeChallenge: body.code_challenge ?? "",
-        userId: (body.user_id ?? "workspace-user").trim() || "workspace-user",
-      });
+      const consentSpace = await resolveSpaceRef(db, body.space || DEFAULT_SPACE_ID);
+      if (!consentSpace) return c.text("Space not found.", 404);
+      const code = await runWithSpace(consentSpace.id, () =>
+        oauthStore.createAuthorizationCode({
+          clientId: body.client_id ?? "",
+          redirectUri: body.redirect_uri ?? "",
+          codeChallenge: body.code_challenge ?? "",
+          userId: (body.user_id ?? "workspace-user").trim() || "workspace-user",
+        }),
+      );
       const redirect = new URL(body.redirect_uri);
       redirect.searchParams.set("code", code);
       if (body.state) redirect.searchParams.set("state", body.state);
@@ -458,7 +487,37 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
     return adminDenied(c);
   });
 
-  app.get("/api/events", (c) => {
+  // Default-Space adapter: the current UI sends no Space header, so missing
+  // X-Open-MCP-Space resolves to spc_default until PR 8 removes the adapter.
+  app.use("/api/*", async (c, next) => {
+    const path = c.req.path;
+    if (isBoardWideApiPath(path)) {
+      await next();
+      return;
+    }
+    const header = c.req.header("x-open-mcp-space")?.trim() || DEFAULT_SPACE_ID;
+    if (header === "board") {
+      return c.json({ error: "not_found", code: "not_found" }, 404);
+    }
+    return runWithSpaceLookupCache(async () => {
+      const space = await resolveSpaceRef(db, header);
+      if (!space) return c.json({ error: "not_found", code: "not_found" }, 404);
+      c.header("X-Open-MCP-Space", space.id);
+      await runWithSpace(space.id, () => next());
+    });
+  });
+
+  app.get("/api/spaces", async (c) => c.json({ spaces: await listSpaces(db), addSpaceEnabled: false }));
+
+  app.post("/api/spaces", (c) =>
+    c.json({ error: "Add Space stays disabled until the v2 screens land.", code: "add_space_disabled" }, 403),
+  );
+
+  app.get("/api/events", async (c) => {
+    const requested = c.req.header("x-open-mcp-space")?.trim() || DEFAULT_SPACE_ID;
+    const space = await resolveSpaceRef(db, requested);
+    if (!space) return c.json({ error: "not_found", code: "not_found" }, 404);
+    const spaceId = space.id;
     const encoder = new TextEncoder();
     let unsubscribe = () => undefined as void;
     let heartbeat: ReturnType<typeof setInterval> | undefined;
@@ -468,7 +527,10 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
           controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`));
         };
         send({ type: "hello", at: new Date().toISOString() }, "hello");
-        unsubscribe = bus.subscribe((change) => send(change, change.type));
+        unsubscribe = bus.subscribe((change) => {
+          if (!change.spaceId || change.spaceId !== spaceId) return;
+          send(change, change.type);
+        });
         heartbeat = setInterval(() => {
           try {
             controller.enqueue(encoder.encode(`: ping\n\n`));
@@ -552,7 +614,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       });
       return c.json({ note }, 201);
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Failed to create note" }, 400);
+      return routeError(c, err, "Failed to create note");
     }
   });
 
@@ -623,7 +685,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       });
       return c.json({ note });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Failed to update note" }, 400);
+      return routeError(c, err, "Failed to update note");
     }
   });
 
@@ -636,7 +698,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       });
       return c.json({ note });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Not found" }, 404);
+      return routeError(c, err, "Not found", 404);
     }
   });
 
@@ -649,7 +711,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       });
       return c.json({ note });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Not found" }, 404);
+      return routeError(c, err, "Not found", 404);
     }
   });
 
@@ -664,7 +726,15 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       const result = await notesStore.importBoard(Array.isArray(body.notes) ? body.notes : []);
       return c.json(result);
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Import failed" }, 400);
+      const message = err instanceof Error ? err.message : "Import failed";
+      if (/duplicate key|unique constraint|23505|already exists/i.test(message)) {
+        return c.json({ error: "record id already exists" }, 409);
+      }
+      if (/not found|foreign key|violates|constraint|sql/i.test(message)) {
+        if (/not found|foreign key|violates/i.test(message)) return notFound(c);
+        return c.json({ error: "Import failed" }, 400);
+      }
+      return c.json({ error: message }, 400);
     }
   });
 
@@ -681,7 +751,19 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       });
       return c.json({ notes });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Bulk update failed" }, 400);
+      return routeError(c, err, "Bulk update failed");
+    }
+  });
+
+  app.post("/api/board/:id/copy", async (c) => {
+    try {
+      const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+      const target = String(body.target_space_id ?? body.targetSpaceId ?? "").trim();
+      if (!target) return c.json({ error: "target_space_id is required" }, 400);
+      const note = await notesStore.copyNoteToSpace(c.req.param("id"), target);
+      return c.json({ note }, 201);
+    } catch (err) {
+      return routeError(c, err, "Copy failed");
     }
   });
 
@@ -699,7 +781,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       const activity = await notesStore.listActivity(c.req.param("id"));
       return c.json({ activity });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Not found" }, 404);
+      return routeError(c, err, "Not found", 404);
     }
   });
 
@@ -707,7 +789,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
     try {
       return c.json(await notesStore.listRecordLinks(c.req.param("id")));
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Not found" }, 404);
+      return routeError(c, err, "Not found", 404);
     }
   });
 
@@ -715,7 +797,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
     try {
       return c.json({ notes: await notesStore.listSubtasks(c.req.param("id")) });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Not found" }, 404);
+      return routeError(c, err, "Not found", 404);
     }
   });
 
@@ -733,7 +815,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       );
       return c.json({ link }, 201);
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Failed to link records" }, 400);
+      return routeError(c, err, "Failed to link records");
     }
   });
 
@@ -751,13 +833,13 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       );
       return c.json(result);
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Failed to unlink records" }, 400);
+      return routeError(c, err, "Failed to unlink records");
     }
   });
 
   app.get("/api/board/:id", async (c) => {
     const note = await notesStore.getNoteById(c.req.param("id"));
-    if (!note) return c.json({ error: "Note not found" }, 404);
+    if (!note) return c.json({ error: "not_found", code: "not_found" }, 404);
     return c.json({ note });
   });
 
@@ -772,7 +854,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       });
       return c.json({ note });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Not found" }, 404);
+      return routeError(c, err, "Not found", 404);
     }
   });
 
@@ -785,7 +867,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       });
       return c.json({ note });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Failed to add comment" }, 400);
+      return routeError(c, err, "Failed to add comment");
     }
   });
 
@@ -851,13 +933,15 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       notesStore.lastGeneratedSigningSecret = "";
       return c.json({ member, ...(signingSecret ? { signingSecret } : {}) });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Failed to update directory member" }, 400);
+      const message = err instanceof Error ? err.message : "Failed to update member";
+      if (/not found/i.test(message)) return c.json({ error: "not_found", code: "not_found" }, 404);
+      return c.json({ error: message }, 400);
     }
   });
 
   app.get("/api/directory/:id/delete-preview", async (c) => {
     const preview = await notesStore.previewDeleteMember(c.req.param("id"));
-    if (!preview) return c.json({ error: "Directory member not found" }, 404);
+    if (!preview) return c.json({ error: "not_found", code: "not_found" }, 404);
     return c.json({ preview });
   });
 
@@ -877,7 +961,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
         actor: body.actor ? String(body.actor) : undefined,
       },
     });
-    if (!deleted) return c.json({ error: "Directory member not found" }, 404);
+    if (!deleted) return c.json({ error: "not_found", code: "not_found" }, 404);
     return c.json({
       deleted: deleted.member,
       revokeKeys: deleted.revokeKeys,
@@ -892,6 +976,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       actor: body.actor ? String(body.actor) : undefined,
     });
     const result = await notesStore.testMemberWebhook(c.req.param("id"), actor);
+    if (!result.ok && /not found/i.test(result.text)) return notFound(c);
     return c.json(result, result.ok ? 200 : 400);
   });
 
@@ -902,6 +987,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       actor: body.actor ? String(body.actor) : undefined,
     });
     const result = await notesStore.testMemberWebhook(c.req.param("id"), actor);
+    if (!result.ok && /not found/i.test(result.text)) return notFound(c);
     return c.json(result, result.ok ? 200 : 400);
   });
 
@@ -968,13 +1054,13 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       notesStore.lastGeneratedSigningSecret = "";
       return c.json({ group, ...(signingSecret ? { signingSecret } : {}) });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Failed to update group" }, 400);
+      return routeError(c, err, "Failed to update group");
     }
   });
 
   app.delete("/api/groups/:id", async (c) => {
     const deleted = await notesStore.deleteGroup(c.req.param("id"));
-    if (!deleted) return c.json({ error: "Group not found" }, 404);
+    if (!deleted) return c.json({ error: "not_found", code: "not_found" }, 404);
     return c.json({ deleted });
   });
 
@@ -983,7 +1069,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       const members = await notesStore.listGroupMembers(c.req.param("id"));
       return c.json({ members });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Group not found" }, 404);
+      return routeError(c, err, "Group not found", 404);
     }
   });
 
@@ -996,7 +1082,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       );
       return c.json({ members }, 201);
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Failed to add group member" }, 400);
+      return routeError(c, err, "Failed to add group member");
     }
   });
 
@@ -1005,7 +1091,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       const members = await notesStore.removeGroupMember(c.req.param("id"), c.req.param("memberId"));
       return c.json({ members });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Failed to remove group member" }, 400);
+      return routeError(c, err, "Failed to remove group member");
     }
   });
 
@@ -1016,6 +1102,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       actor: body.actor ? String(body.actor) : undefined,
     });
     const result = await notesStore.testGroupWebhook(c.req.param("id"), actor);
+    if (!result.ok && /not found/i.test(result.text)) return notFound(c);
     return c.json(result, result.ok ? 200 : 400);
   });
 
@@ -1040,7 +1127,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
 
   app.post("/api/projects/:id/archive", async (c) => {
     const project = await notesStore.archiveProject(c.req.param("id"));
-    if (!project) return c.json({ error: "Project not found" }, 404);
+    if (!project) return c.json({ error: "not_found", code: "not_found" }, 404);
     return c.json({ project });
   });
 
@@ -1053,7 +1140,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       });
       return c.json({ project });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Failed to update project" }, 400);
+      return routeError(c, err, "Failed to update project");
     }
   });
 
@@ -1073,7 +1160,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       let memberId: string | null = null;
       if (memberRaw) {
         const member = await notesStore.findMember(memberRaw);
-        if (!member) return c.json({ error: `Directory member not found: ${memberRaw}` }, 400);
+        if (!member) return c.json({ error: "not_found", code: "not_found" }, 404);
         memberId = member.id;
       }
       const created = await keyStore.createKey({
@@ -1082,7 +1169,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
         createdBy: "web-ui",
         memberId,
       });
-      bus.emit("keys", created.key.id);
+      bus.emit("keys", created.key.id, currentSpaceId());
       return c.json(created, 201);
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : "Failed to create key" }, 400);
@@ -1098,7 +1185,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
         if (!raw) memberId = null;
         else {
           const member = await notesStore.findMember(String(raw));
-          if (!member) return c.json({ error: `Directory member not found: ${raw}` }, 400);
+          if (!member) return c.json({ error: "not_found", code: "not_found" }, 404);
           memberId = member.id;
         }
       }
@@ -1106,18 +1193,18 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
         ...(body.note !== undefined ? { note: String(body.note) } : {}),
         ...(memberId !== undefined ? { memberId } : {}),
       });
-      if (!key) return c.json({ error: "API key not found" }, 404);
-      bus.emit("keys", key.id);
+      if (!key) return c.json({ error: "not_found", code: "not_found" }, 404);
+      bus.emit("keys", key.id, currentSpaceId());
       return c.json({ key });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Failed to update key" }, 400);
+      return routeError(c, err, "Failed to update key");
     }
   });
 
   app.post("/api/keys/:id/revoke", async (c) => {
     const revoked = await keyStore.revokeKey(c.req.param("id"), "web-ui");
-    if (!revoked) return c.json({ error: "Active key not found" }, 404);
-    bus.emit("keys", revoked.id);
+    if (!revoked) return c.json({ error: "not_found", code: "not_found" }, 404);
+    bus.emit("keys", revoked.id, currentSpaceId());
     return c.json({ key: revoked });
   });
 
@@ -1156,19 +1243,19 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       notesStore.lastGeneratedSigningSecret = "";
       return c.json({ hook, ...(signingSecret ? { signingSecret } : {}) }, 201);
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Failed to save webhook" }, 400);
+      return routeError(c, err, "Failed to save webhook");
     }
   });
 
   app.delete("/api/hooks/:id", async (c) => {
     const ok = await notesStore.deleteHook(c.req.param("id"));
-    if (!ok) return c.json({ error: "Webhook not found" }, 404);
+    if (!ok) return c.json({ error: "not_found", code: "not_found" }, 404);
     return c.json({ ok: true });
   });
 
   app.post("/api/hooks/:id/test", async (c) => {
     const hook = await notesStore.getDecryptedHook(c.req.param("id"));
-    if (!hook) return c.json({ error: "Webhook not found" }, 404);
+    if (!hook) return c.json({ error: "not_found", code: "not_found" }, 404);
     const result = await notesStore.testGlobalWebhook(c.req.param("id"));
     return c.json(result, result.ok ? 200 : 400);
   });
@@ -1201,7 +1288,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       const delivery = await notesStore.retryDelivery(c.req.param("id"));
       return c.json({ delivery });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Retry failed" }, 400);
+      return routeError(c, err, "Retry failed");
     }
   });
 
@@ -1300,7 +1387,11 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
   const sweepTimer =
     Number.isFinite(sweepMs) && sweepMs > 0
       ? setInterval(() => {
-          void notesStore.sweepOverdue().catch(() => undefined);
+          void (async () => {
+            for (const space of await listSpaces(db)) {
+              await runWithSpace(space.id, () => notesStore.sweepOverdue());
+            }
+          })().catch(() => undefined);
         }, sweepMs)
       : undefined;
   if (sweepTimer && typeof sweepTimer === "object" && "unref" in sweepTimer) {

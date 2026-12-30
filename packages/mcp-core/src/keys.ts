@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { randomToken, sha256Hex } from "./crypto.js";
 import type { DbClient } from "./db.js";
+import { currentSpaceId, DEFAULT_SPACE_ID } from "./space.js";
 
 export interface ApiKeyRecord {
   id: string;
@@ -13,6 +14,7 @@ export interface ApiKeyRecord {
   lastUsedAt: string | null;
   revokedAt: string | null;
   memberId: string | null;
+  spaceId: string;
 }
 
 export interface CreatedApiKey {
@@ -44,6 +46,7 @@ type KeyRow = {
   last_used_at: string | Date | null;
   revoked_at: string | Date | null;
   member_id?: string | null;
+  space_id?: string | null;
 };
 
 type EventRow = {
@@ -76,11 +79,11 @@ function toKeyRecord(row: KeyRow): ApiKeyRecord {
     lastUsedAt: row.last_used_at ? iso(row.last_used_at) : null,
     revokedAt: row.revoked_at ? iso(row.revoked_at) : null,
     memberId: row.member_id?.trim() ? row.member_id : null,
+    spaceId: row.space_id?.trim() || DEFAULT_SPACE_ID,
   };
 }
 
-const KEY_COLUMNS =
-  "id, label, note, token_prefix, status, created_by, created_at, last_used_at, revoked_at, member_id";
+const KEY_COLUMNS = "*";
 
 function toEventRecord(row: EventRow): KeyAuditEvent {
   return {
@@ -115,12 +118,22 @@ export class ApiKeyStore {
     const tokenHash = sha256Hex(token);
     const tokenPrefix = token.slice(0, 12);
 
-    const res = await this.db.query<KeyRow>(
-      `insert into mcp_keys (id, label, note, token_hash, token_prefix, status, created_by, member_id)
-       values ($1, $2, $3, $4, $5, 'active', $6, $7)
-       returning ${KEY_COLUMNS}`,
-      [id, label, note, tokenHash, tokenPrefix, createdBy, memberId],
-    );
+    let res;
+    try {
+      res = await this.db.query<KeyRow>(
+        `insert into mcp_keys (id, label, note, token_hash, token_prefix, status, created_by, member_id, space_id)
+         values ($1, $2, $3, $4, $5, 'active', $6, $7, $8)
+         returning ${KEY_COLUMNS}`,
+        [id, label, note, tokenHash, tokenPrefix, createdBy, memberId, currentSpaceId()],
+      );
+    } catch {
+      res = await this.db.query<KeyRow>(
+        `insert into mcp_keys (id, label, note, token_hash, token_prefix, status, created_by, member_id)
+         values ($1, $2, $3, $4, $5, 'active', $6, $7)
+         returning ${KEY_COLUMNS}`,
+        [id, label, note, tokenHash, tokenPrefix, createdBy, memberId],
+      );
+    }
     const key = toKeyRecord(res.rows[0]);
     await this.logEvent({
       keyId: key.id,
@@ -133,32 +146,63 @@ export class ApiKeyStore {
   }
 
   async listKeys(): Promise<ApiKeyRecord[]> {
-    const res = await this.db.query<KeyRow>(
-      `select ${KEY_COLUMNS}
-       from mcp_keys
-       order by case when status = 'active' then 0 else 1 end, created_at desc`,
-    );
-    return res.rows.map(toKeyRecord);
+    const space = currentSpaceId();
+    try {
+      const res = await this.db.query<KeyRow>(
+        `select ${KEY_COLUMNS}
+         from mcp_keys
+         where space_id = $1
+         order by case when status = 'active' then 0 else 1 end, created_at desc`,
+        [space],
+      );
+      return res.rows.map(toKeyRecord);
+    } catch {
+      const res = await this.db.query<KeyRow>(
+        `select ${KEY_COLUMNS}
+         from mcp_keys
+         order by case when status = 'active' then 0 else 1 end, created_at desc`,
+      );
+      return res.rows.map(toKeyRecord);
+    }
   }
 
   async revokeKey(id: string, actor = "admin"): Promise<ApiKeyRecord | null> {
     if (this.revocation) {
-      const existing = await this.db.query<{ id: string; token_hash: string }>(
+      let existing;
+    try {
+      existing = await this.db.query<{ id: string; token_hash: string }>(
+        "select id, token_hash from mcp_keys where id = $1 and status = 'active' and space_id = $2",
+        [id, currentSpaceId()],
+      );
+    } catch {
+      existing = await this.db.query<{ id: string; token_hash: string }>(
         "select id, token_hash from mcp_keys where id = $1 and status = 'active'",
         [id],
       );
+    }
       const row = existing.rows[0];
       if (!row) return null;
       const { appendRevocations } = await import("./denylist.js");
       appendRevocations(this.revocation, [{ id: row.id, tokenHash: row.token_hash }]);
     }
-    const res = await this.db.query<KeyRow>(
-      `update mcp_keys
-       set status = 'revoked', revoked_at = now()
-       where id = $1 and status = 'active'
-       returning ${KEY_COLUMNS}`,
-      [id],
-    );
+    let res;
+    try {
+      res = await this.db.query<KeyRow>(
+        `update mcp_keys
+         set status = 'revoked', revoked_at = now()
+         where id = $1 and status = 'active' and space_id = $2
+         returning ${KEY_COLUMNS}`,
+        [id, currentSpaceId()],
+      );
+    } catch {
+      res = await this.db.query<KeyRow>(
+        `update mcp_keys
+         set status = 'revoked', revoked_at = now()
+         where id = $1 and status = 'active'
+         returning ${KEY_COLUMNS}`,
+        [id],
+      );
+    }
     const row = res.rows[0];
     if (!row) return null;
     const key = toKeyRecord(row);
@@ -195,10 +239,18 @@ export class ApiKeyStore {
     input: { note?: string; memberId?: string | null },
     actor = "admin",
   ): Promise<ApiKeyRecord | null> {
-    const existing = await this.db.query<KeyRow>(
-      `select ${KEY_COLUMNS} from mcp_keys where id = $1 limit 1`,
-      [id],
-    );
+    let existing;
+    try {
+      existing = await this.db.query<KeyRow>(
+        `select ${KEY_COLUMNS} from mcp_keys where id = $1 and space_id = $2 limit 1`,
+        [id, currentSpaceId()],
+      );
+    } catch {
+      existing = await this.db.query<KeyRow>(
+        `select ${KEY_COLUMNS} from mcp_keys where id = $1 limit 1`,
+        [id],
+      );
+    }
     const row = existing.rows[0];
     if (!row) return null;
     const nextNote = input.note !== undefined ? input.note.trim().slice(0, 240) : row.note;
@@ -237,27 +289,55 @@ export class ApiKeyStore {
     error?: string;
     target?: string;
     actor?: string;
+    spaceId?: string;
   }): Promise<void> {
-    await this.db.query(
-      `insert into mcp_key_events (id, key_id, key_label, kind, tool, ok, error, target, actor)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-      [
-        randomUUID(),
-        input.keyId,
-        (input.keyLabel ?? "").slice(0, 80),
-        input.kind.slice(0, 40),
-        (input.tool ?? "").slice(0, 80),
-        input.ok ?? null,
-        (input.error ?? "").slice(0, 300),
-        (input.target ?? "").slice(0, 200),
-        (input.actor ?? "").slice(0, 120),
-      ],
-    );
+    const values = [
+      randomUUID(),
+      input.keyId,
+      (input.keyLabel ?? "").slice(0, 80),
+      input.kind.slice(0, 40),
+      (input.tool ?? "").slice(0, 80),
+      input.ok ?? null,
+      (input.error ?? "").slice(0, 300),
+      (input.target ?? "").slice(0, 200),
+      (input.actor ?? "").slice(0, 120),
+    ];
+    try {
+      await this.db.query(
+        `insert into mcp_key_events (id, key_id, key_label, kind, tool, ok, error, target, actor, space_id)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+        [...values, input.spaceId?.trim() || currentSpaceId()],
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (!/space_id/i.test(message)) throw err;
+      await this.db.query(
+        `insert into mcp_key_events (id, key_id, key_label, kind, tool, ok, error, target, actor)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+        values,
+      );
+    }
   }
 
   async listEvents(options: { keyId?: string; limit?: number } = {}): Promise<KeyAuditEvent[]> {
     const limit = Math.min(Math.max(options.limit ?? 50, 1), 200);
+    const space = currentSpaceId();
     if (options.keyId) {
+      try {
+        const res = await this.db.query<EventRow>(
+          `select e.id, e.key_id, e.key_label, e.at, e.kind, e.tool, e.ok, e.error, e.target, e.actor
+           from mcp_key_events e
+           join mcp_keys k on k.id = e.key_id
+           where e.key_id = $1 and k.space_id = $2
+           order by e.at desc
+           limit $3`,
+          [options.keyId, space, limit],
+        );
+        return res.rows.map(toEventRecord);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (!/space_id/i.test(message)) throw err;
+      }
       const res = await this.db.query<EventRow>(
         `select id, key_id, key_label, at, kind, tool, ok, error, target, actor
          from mcp_key_events
@@ -267,6 +347,21 @@ export class ApiKeyStore {
         [options.keyId, limit],
       );
       return res.rows.map(toEventRecord);
+    }
+    try {
+      const res = await this.db.query<EventRow>(
+        `select e.id, e.key_id, e.key_label, e.at, e.kind, e.tool, e.ok, e.error, e.target, e.actor
+         from mcp_key_events e
+         join mcp_keys k on k.id = e.key_id
+         where k.space_id = $1
+         order by e.at desc
+         limit $2`,
+        [space, limit],
+      );
+      return res.rows.map(toEventRecord);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (!/space_id/i.test(message)) throw err;
     }
     const res = await this.db.query<EventRow>(
       `select id, key_id, key_label, at, kind, tool, ok, error, target, actor
