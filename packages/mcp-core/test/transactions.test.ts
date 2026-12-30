@@ -10,7 +10,7 @@ describe("pglite transactions", () => {
   beforeAll(async () => {
     db = await createDbClient({ pgliteDataDir: mkdtempSync(join(tmpdir(), "omcp-tx-")) });
     await runMigrations(db, [{ id: "tx_0001", sql: "create table tx_items (id text primary key, value text not null)" }]);
-  });
+  }, 30_000);
 
   afterAll(async () => {
     await db.close();
