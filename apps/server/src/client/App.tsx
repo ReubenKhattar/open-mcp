@@ -109,6 +109,7 @@ export function App() {
   const [firstRunReady, setFirstRunReady] = useState(false);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const workspaceLoadId = useRef(0);
+  const spaceLookup = useRef("");
   const firstRunIncompleteRef = useRef(false);
   const firstRunEpoch = useRef(0);
 
@@ -275,6 +276,23 @@ export function App() {
   useEffect(() => {
     setApiSpaceId(spaceId);
   }, [spaceId]);
+
+  useEffect(() => {
+    const requested = route.spaceSlug;
+    if (!requested) return;
+    const match = spaces.find((space) => space.slug === requested || space.id === requested);
+    if (!match) {
+      if (spaces.length > 0 && spaceLookup.current !== requested) {
+        spaceLookup.current = requested;
+        void loadSpaces();
+      }
+      return;
+    }
+    if (match.id === spaceId) return;
+    setSpaceId(match.id);
+    setApiSpaceId(match.id);
+    writeStoredSpaceId(match.id);
+  }, [route.spaceSlug, spaces, spaceId]);
 
   useEffect(() => {
     const onOnline = () => setOffline(false);

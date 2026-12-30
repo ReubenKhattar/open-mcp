@@ -144,7 +144,7 @@ export function DesktopSettings({
       <DeliverySection settings={settings} onSave={patchSettings} phone={phone} />
       <HooksSection />
       <AuditSection spaces={spaces} phone={phone} />
-      <BackupsSection />
+      <BackupsSection phone={phone} />
       <DangerSection spaces={spaces} />
 
       <section className="card" id="settings-about">
@@ -759,7 +759,7 @@ interface RestorePreview {
 
 const backupRetentionDraft = { scheduled: "14", manual: "14", preRestore: "7", dirty: false };
 
-function BackupsSection() {
+function BackupsSection({ phone }: { phone?: boolean }) {
   const [rows, setRows] = useState<BackupRow[]>([]);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -869,32 +869,60 @@ function BackupsSection() {
           })().catch((err) => setError(errorMessage(err, "Could not save schedule")));
         }}>Save schedule</button>
       </div>
-      {loading ? <div className="skeleton-row" /> : rows.length === 0 ? <p className="empty-state">{strings.noBackups}</p> : (
-        <table className="data-table">
-          <thead><tr><th>File</th><th>Status</th><th>Reason</th><th>Created</th><th /></tr></thead>
-          <tbody>
-            {rows.map((row) => (
-              <tr key={row.id}>
-                <td>{row.filename || row.fileName || row.file_name || row.id}</td>
-                <td>{row.status}{row.error ? ` · ${row.error}` : ""}</td>
-                <td>{row.reason || "—"}</td>
-                <td>{row.createdAt || row.created_at || "—"}</td>
-                <td>
-                  <button type="button" className="secondary sm" onClick={() => void downloadBackup(row.id, `${row.filename || row.fileName || row.file_name || row.id}.json`).catch((err) => setError(errorMessage(err, "Download failed")))}>Download</button>
-                  <button type="button" className="secondary sm" onClick={() => {
+      {loading ? <div className="skeleton-row" /> : rows.length === 0 ? <p className="empty-state">{strings.noBackups}</p> : phone ? (
+        <div className="backup-cards">
+          {rows.map((row) => {
+            const name = row.filename || row.fileName || row.file_name || row.id;
+            return (
+              <article key={row.id} className="backup-card">
+                <strong>{name}</strong>
+                <span>{row.status}{row.error ? ` · ${row.error}` : ""}</span>
+                <span className="muted">{row.reason || "—"}</span>
+                <span className="muted">{row.createdAt || row.created_at || "—"}</span>
+                <div className="backup-card-actions">
+                  <button type="button" className="secondary" onClick={() => void downloadBackup(row.id, `${name}.json`).catch((err) => setError(errorMessage(err, "Download failed")))}>Download</button>
+                  <button type="button" className="secondary" onClick={() => {
                     void apiFetch<{ preview: RestorePreview }>(`/api/backups/${row.id}/restore?dry_run=1`, { method: "POST", body: "{}" })
                       .then((result) => setPreview({ id: row.id, preview: result.preview }))
                       .catch((err) => setError(errorMessage(err, "Preview failed")));
                   }}>Restore</button>
-                  <button type="button" className="danger sm" onClick={() => {
-                    if (!window.confirm(`Delete backup ${row.filename || row.fileName || row.file_name || row.id}?`)) return;
+                  <button type="button" className="danger" onClick={() => {
+                    if (!window.confirm(`Delete backup ${name}?`)) return;
                     void apiFetch(`/api/backups/${row.id}?confirm=1`, { method: "DELETE" }).then(load).catch((err) => setError(errorMessage(err, "Delete failed")));
                   }}>Delete</button>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      ) : (
+        <div className="table-wrap">
+          <table className="data-table">
+            <thead><tr><th>File</th><th>Status</th><th>Reason</th><th>Created</th><th /></tr></thead>
+            <tbody>
+              {rows.map((row) => (
+                <tr key={row.id}>
+                  <td>{row.filename || row.fileName || row.file_name || row.id}</td>
+                  <td>{row.status}{row.error ? ` · ${row.error}` : ""}</td>
+                  <td>{row.reason || "—"}</td>
+                  <td>{row.createdAt || row.created_at || "—"}</td>
+                  <td>
+                    <button type="button" className="secondary sm" onClick={() => void downloadBackup(row.id, `${row.filename || row.fileName || row.file_name || row.id}.json`).catch((err) => setError(errorMessage(err, "Download failed")))}>Download</button>
+                    <button type="button" className="secondary sm" onClick={() => {
+                      void apiFetch<{ preview: RestorePreview }>(`/api/backups/${row.id}/restore?dry_run=1`, { method: "POST", body: "{}" })
+                        .then((result) => setPreview({ id: row.id, preview: result.preview }))
+                        .catch((err) => setError(errorMessage(err, "Preview failed")));
+                    }}>Restore</button>
+                    <button type="button" className="danger sm" onClick={() => {
+                      if (!window.confirm(`Delete backup ${row.filename || row.fileName || row.file_name || row.id}?`)) return;
+                      void apiFetch(`/api/backups/${row.id}?confirm=1`, { method: "DELETE" }).then(load).catch((err) => setError(errorMessage(err, "Delete failed")));
+                    }}>Delete</button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       )}
       {preview && (
         <div className="card">

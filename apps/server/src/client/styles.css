@@ -19,9 +19,9 @@
   --accent-soft: #e8edff;
   --danger: #c92a2a;
   --danger-soft: #fff0f0;
-  --success: #2b8a3e;
+  --success: #1b5e2a;
   --success-soft: #ebfbee;
-  --warn: #e67700;
+  --warn: #8a4500;
   --warn-soft: #fff4e6;
   --info: #1864ab;
   --info-soft: #e7f5ff;
@@ -47,7 +47,7 @@
   --danger-border: #ffc9c9;
   --critical-border: #fcc2d7;
   --banner-danger: #9b1c1c;
-  --banner-success: #2b8a3e;
+  --banner-success: #1b5e2a;
   --overlay: rgba(15, 23, 42, 0.28);
   --sidebar-border: #12203a;
 }
@@ -1974,12 +1974,62 @@ pre.code-block code,
   }
 }
 
+.backup-cards,
 .key-cards,
 .audit-cards,
 .delivery-cards,
 .bound-key-cards {
   display: grid;
   gap: 0.75rem;
+}
+
+.settings-screen .card,
+.settings-screen .row,
+.settings-screen li,
+.settings-screen input,
+.settings-screen select,
+.settings-screen label {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.settings-screen input[type="file"] {
+  width: 100%;
+}
+
+.settings-screen .row,
+.settings-screen li {
+  flex-wrap: wrap;
+}
+
+.settings-screen code,
+.settings-screen p,
+.settings-screen span {
+  overflow-wrap: anywhere;
+}
+
+.backup-card {
+  display: grid;
+  gap: 0.35rem;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 0.75rem;
+}
+
+.backup-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.backup-card-actions button {
+  min-height: 44px;
+  min-width: 44px;
 }
 
 .key-card,
@@ -2020,9 +2070,5 @@ pre.code-block code,
 }
 
 .audit-table-phone {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip: rect(0 0 0 0);
+  display: none;
 }

@@ -1,6 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { adminJson as json } from "./admin";
-import { assertNoHorizontalOverflow, isPhoneProject, openArea, signInBoard } from "./helpers";
+import { assertNoHorizontalOverflow, contrastRatio, isPhoneProject, openArea, signInBoard } from "./helpers";
 
 async function applyTheme(page: Page, theme: "light" | "dark") {
   await page.evaluate((next) => {
@@ -10,7 +10,7 @@ async function applyTheme(page: Page, theme: "light" | "dark") {
   }, theme);
 }
 
-function contrastRatio(fg: string, bg: string): number {
+function buttonContrast(fg: string, bg: string): number {
   const parse = (value: string) => {
     const match = value.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
     if (!match) return [0, 0, 0] as const;
@@ -202,7 +202,90 @@ test.describe("PR 8 UX lane", () => {
         const style = getComputedStyle(node);
         return { color: style.color, background: style.backgroundColor };
       });
-      expect(contrastRatio(colors.color, colors.background), `${theme} primary contrast`).toBeGreaterThanOrEqual(4.5);
+      expect(buttonContrast(colors.color, colors.background), `${theme} primary contrast`).toBeGreaterThanOrEqual(4.5);
     }
+  });
+
+  test("chips and pills meet 4.5:1 contrast in light and dark", async ({ page, baseURL }) => {
+    await signInBoard(page, baseURL!);
+    await json(baseURL!, "/api/board", {
+      method: "POST",
+      body: JSON.stringify({ title: `Contrast ${Date.now()}`, kind: "task", priority: "normal" }),
+    });
+    await json(baseURL!, "/api/keys", { method: "POST", body: JSON.stringify({ label: `contrast-${Date.now()}` }) });
+    for (const theme of ["light", "dark"] as const) {
+      await applyTheme(page, theme);
+      await page.goto(`${baseURL}/#/work`);
+      if (await page.locator(".record-card-open").first().isVisible().catch(() => false)) {
+        await page.locator(".record-card-open").first().click();
+      }
+      await expect(page.locator(".pill").filter({ hasText: /^Normal$/ }).first()).toBeVisible();
+      for (const selector of [".live-chip", ".health-chip", ".pill"]) {
+        const chips = page.locator(selector);
+        const count = await chips.count();
+        for (let i = 0; i < count; i += 1) {
+          const chip = chips.nth(i);
+          if (!(await chip.isVisible())) continue;
+          const label = (await chip.innerText()).trim();
+          if (!/^(Live|Healthy|Normal|active)$/i.test(label)) continue;
+          expect(await contrastRatio(chip), `${theme} ${label}`).toBeGreaterThanOrEqual(4.5);
+        }
+      }
+      if (await page.locator(".sheet-header").getByRole("button", { name: "Close" }).isVisible().catch(() => false)) {
+        await page.locator(".sheet-header").getByRole("button", { name: "Close" }).click();
+      }
+      await openArea(page, "Connect");
+      const active = page.locator(".pill.ok").filter({ hasText: /^active$/i }).first();
+      await expect(active).toBeVisible();
+      expect(await contrastRatio(active), `${theme} active key pill`).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+
+  test("phone settings screens do not overflow sideways", async ({ page, baseURL }, testInfo) => {
+    test.skip(!isPhoneProject(testInfo), "phone settings overflow");
+    await signInBoard(page, baseURL!);
+    await json(baseURL!, "/api/backups", { method: "POST", body: "{}" });
+    const sections = ["spaces", "timezone", "public-url", "security", "network", "delivery", "hooks", "audit", "backups", "danger", "about"];
+    for (const section of sections) {
+      await page.goto(`${baseURL}/#/settings/${section}`);
+      await expect(page.locator(`#settings-${section}, .settings-screen, .card`).first()).toBeVisible();
+      await assertNoHorizontalOverflow(page);
+      const cards = page.locator(".card");
+      const count = await cards.count();
+      for (let i = 0; i < count; i += 1) {
+        const box = await cards.nth(i).evaluate((el) => ({
+          scrollWidth: el.scrollWidth,
+          clientWidth: el.clientWidth,
+          heading: el.querySelector("h2, h3")?.textContent ?? el.id,
+        }));
+        expect(box.scrollWidth, `${section} ${box.heading} card ${i} overflow`).toBeLessThanOrEqual(box.clientWidth + 1);
+      }
+    }
+    await page.goto(`${baseURL}/#/settings/backups`);
+    await expect(page.locator(".backup-card").first()).toBeVisible();
+    await expect(page.locator(".backup-card").getByRole("button", { name: "Download" }).first()).toBeVisible();
+    await expect(page.locator(".backup-card").getByRole("button", { name: "Restore" }).first()).toBeVisible();
+    await expect(page.locator(".backup-card").getByRole("button", { name: "Delete" }).first()).toBeVisible();
+  });
+
+  test("a ?space= deep link selects an accessible Space and ignores an unknown one", async ({ page, baseURL }) => {
+    await signInBoard(page, baseURL!);
+    const slug = `deeplink-${Date.now()}`;
+    const created = await json(baseURL!, "/api/spaces", {
+      method: "POST",
+      body: JSON.stringify({ name: `Deep ${slug}`, slug }),
+    });
+    expect(created.res.status).toBeLessThan(300);
+    await page.goto(`${baseURL}/#/work?space=${slug}`);
+    await expect(page.getByRole("heading", { name: "Work" }).first()).toBeVisible();
+    const spaceId = (created.body.space as { id?: string } | undefined)?.id ?? "";
+    await expect.poll(async () => page.evaluate(() => localStorage.getItem("open-mcp-space"))).toBe(spaceId);
+    const stored = spaceId;
+
+    const before = stored;
+    await page.goto(`${baseURL}/#/work?space=missing-space-slug`);
+    await expect(page.getByRole("heading", { name: "Work" }).first()).toBeVisible();
+    const after = await page.evaluate(() => localStorage.getItem("open-mcp-space"));
+    expect(after).toBe(before);
   });
 });

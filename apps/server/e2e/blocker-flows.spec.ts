@@ -163,7 +163,7 @@ test.describe("Board v2 blocker flows", () => {
     await json(baseURL!, "/api/board", { method: "POST", body: JSON.stringify({ title, kind: "task" }) });
     await page.goto(`${baseURL}/#/settings/backups`);
     await page.getByRole("button", { name: "Back up now" }).click();
-    await expect(page.locator("#settings-backups table").first()).toBeVisible();
+    await expect(page.locator("#settings-backups table, #settings-backups .backup-card").first()).toBeVisible();
     await page.getByRole("button", { name: "Restore" }).first().click();
     await expect(page.getByRole("heading", { name: "Restore preview" })).toBeVisible();
     await page.getByRole("button", { name: "Confirm restore" }).click();
