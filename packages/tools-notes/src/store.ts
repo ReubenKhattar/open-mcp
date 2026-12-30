@@ -3709,7 +3709,10 @@ export class NotesStore {
     patch: {
       assignedToId?: string;
       status?: string;
+      priority?: string;
+      addTag?: string;
       archive?: boolean;
+      restore?: boolean;
     } & MutationActorInput,
   ): Promise<BoardNote[]> {
     const unique = [...new Set(ids.map((id) => id.trim()).filter(Boolean))];
@@ -3723,7 +3726,21 @@ export class NotesStore {
         out.push(await this.trashNote(id, patch));
         continue;
       }
-      const next: NotePatchInput = { ...patch };
+      if (patch.restore) {
+        out.push(await this.restoreNote(id, patch));
+        continue;
+      }
+      const current = await this.getNoteById(id);
+      const addTag = patch.addTag?.trim();
+      const next: NotePatchInput = {
+        actorId: patch.actorId,
+        actor: patch.actor,
+        actorHandle: patch.actorHandle,
+        ...(patch.assignedToId !== undefined ? { assignedToId: patch.assignedToId } : {}),
+        ...(patch.status ? { status: patch.status } : {}),
+        ...(patch.priority ? { priority: patch.priority } : {}),
+        ...(addTag && current ? { tags: [...new Set([...current.tags, addTag])] } : {}),
+      };
       if (patch.status === "claimed" || patch.status === "in_progress") {
         next.status = "claimed";
         if (!next.claimedBy) next.claimedBy = "web-ui";

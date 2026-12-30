@@ -1278,7 +1278,10 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       const notes = await notesStore.bulkUpdate(ids, {
         assignedToId: body.assignedToId !== undefined ? String(body.assignedToId ?? "") : body.assigned_to_id !== undefined ? String(body.assigned_to_id ?? "") : undefined,
         status: body.status ? String(body.status) : undefined,
+        priority: body.priority ? String(body.priority) : undefined,
+        addTag: body.addTag ? String(body.addTag) : body.add_tag ? String(body.add_tag) : undefined,
         archive: Boolean(body.archive),
+        restore: Boolean(body.restore),
         actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
         actor: body.actor ? String(body.actor) : undefined,
       });

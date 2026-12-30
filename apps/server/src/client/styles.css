@@ -1641,6 +1641,18 @@ pre.code-block code,
   z-index: 33;
 }
 
+.bulk-panel {
+  flex: 1 0 100%;
+  display: grid;
+  gap: 0.35rem;
+}
+
+.bulk-panel select,
+.bulk-panel input {
+  min-height: 44px;
+  font-size: 16px;
+}
+
 .space-switcher.compact {
   min-width: 44px;
   min-height: 44px;

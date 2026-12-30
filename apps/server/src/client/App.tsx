@@ -745,6 +745,7 @@ export function App() {
                   body: JSON.stringify({ ids: selectedIds, ...action, actor_id: actingAsId || undefined }),
                 });
                 setSelectedIds([]);
+                setSelectMode(false);
                 await loadWorkspace();
               }}
               onManage={() => navigate({ ...route, area: "work", manage: true })}
@@ -828,11 +829,16 @@ export function App() {
           <BulkBar
             count={selectedIds.length}
             archived={route.workView === "archived"}
-            onAssign={() => undefined}
-            onStatus={() => undefined}
-            onLabel={() => undefined}
-            onArchive={() => undefined}
-            onRestore={() => undefined}
+            members={members}
+            onBulk={async (action) => {
+              await apiFetch("/api/board/bulk", {
+                method: "POST",
+                body: JSON.stringify({ ids: selectedIds, ...action, actor_id: actingAsId || undefined }),
+              });
+              setSelectedIds([]);
+              setSelectMode(false);
+              await loadWorkspace();
+            }}
             onClear={() => {
               setSelectedIds([]);
               setSelectMode(false);

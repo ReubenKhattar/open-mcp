@@ -1,4 +1,4 @@
-import { useState, type RefObject } from "react";
+import { useRef, useState, type RefObject } from "react";
 import { type BoardFilters } from "../components/BoardWorkspace";
 import { DesktopWorkView } from "../components/desktop/DesktopWorkView";
 import { ManagePanel } from "../components/desktop/ManagePanel";
@@ -70,6 +70,8 @@ export function WorkScreen({
   onNewRecord?: () => void;
 }) {
   const [localManage, setLocalManage] = useState(false);
+  const pressTimer = useRef<number | null>(null);
+  const longPressed = useRef(false);
   const manageOpen = manage ?? localManage;
   const slice =
     workView === "assigned" || workView === "opened" || workView === "unassigned"
@@ -153,7 +155,26 @@ export function WorkScreen({
             </div>
           )}
           {notes.map((note) => (
-            <article key={note.id} className="record-card">
+            <article
+              key={note.id}
+              className="record-card"
+              onPointerDown={() => {
+                longPressed.current = false;
+                pressTimer.current = window.setTimeout(() => {
+                  longPressed.current = true;
+                  onSelectMode(true);
+                  onSelectedIds(selectedIds.includes(note.id) ? selectedIds : [...selectedIds, note.id]);
+                }, 450);
+              }}
+              onPointerUp={() => {
+                if (pressTimer.current) window.clearTimeout(pressTimer.current);
+                pressTimer.current = null;
+              }}
+              onPointerCancel={() => {
+                if (pressTimer.current) window.clearTimeout(pressTimer.current);
+                pressTimer.current = null;
+              }}
+            >
               {selectMode && (
                 <label className="card-check">
                   <input
@@ -166,7 +187,21 @@ export function WorkScreen({
                   />
                 </label>
               )}
-              <button type="button" className="record-card-open" onClick={() => onOpen(note.id)}>
+              <button
+                type="button"
+                className="record-card-open"
+                onClick={() => {
+                  if (longPressed.current) {
+                    longPressed.current = false;
+                    return;
+                  }
+                  if (selectMode) {
+                    onSelectedIds(selectedIds.includes(note.id) ? selectedIds.filter((id) => id !== note.id) : [...selectedIds, note.id]);
+                    return;
+                  }
+                  onOpen(note.id);
+                }}
+              >
                 <strong>{note.title}</strong>
                 <span>{note.status || "open"}</span>
               </button>
