@@ -45,6 +45,7 @@ import { AdminAuthLimiter, adminClientIp, socketRemoteAddress } from "./admin-ra
 import { loadConfig, type ServerConfig } from "./config.js";
 import { ChangeBus } from "./events.js";
 import { DEFAULT_SPACE_NAME, cancelDeliveriesForReset, resetBoardSpace } from "./board-reset.js";
+import { runConnectTest } from "./connect-test.js";
 import { ensureFirstRunState, readFirstRunState, updateFirstRunState } from "./first-run.js";
 import { blocksOpenAdminFallback, presentedWellFormedOmcpBearer } from "./open-admin-credentials.js";
 import {
@@ -1778,6 +1779,21 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
   });
 
   // ---- API Keys & Audit API ----
+  app.post("/api/connect/test", async (c) => {
+    try {
+      const body = (await c.req.json().catch(() => ({}))) as { endpoint?: string; secret?: string; keyId?: string };
+      const result = await runConnectTest({
+        endpoint: body.endpoint,
+        secret: body.secret,
+        requestHost: currentHost(c),
+        publicUrl: (await adminStore.getSetting("public_url")) || config.publicUrl || "",
+      });
+      return c.json({ ok: result.ok, result: result.result, text: result.text });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Connection test failed" }, 400);
+    }
+  });
+
   app.get("/api/keys", async (c) => {
     const [keys, events] = await Promise.all([
       keyStore.listKeys(),
@@ -1961,7 +1977,11 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
 
   app.patch("/api/first-run", async (c) => {
     try {
-      const body = (await c.req.json()) as { status?: string; step?: string; memberId?: string | null; keyId?: string | null };
+      const body = (await c.req.json()) as { status?: string; step?: string; memberId?: string | null; keyId?: string | null; resume?: boolean };
+      if (body.resume === true) {
+        body.status = "in_progress";
+        body.step = "resume";
+      }
       const status = body.status === "in_progress" || body.status === "done" || body.status === "skipped" ? body.status : undefined;
       return c.json(await updateFirstRunState(db, {
         ...(status ? { status } : {}),
@@ -2071,8 +2091,17 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
         ...(body.webhookMaxAgeMs !== undefined || body.webhook_max_age_ms !== undefined
           ? { webhookMaxAgeMs: Number(body.webhookMaxAgeMs ?? body.webhook_max_age_ms) }
           : {}),
+        ...(body.timezone !== undefined ? { timezone: String(body.timezone) } : {}),
+        ...(body.timezoneConfirmed !== undefined || body.timezone_confirmed !== undefined
+          ? { timezoneConfirmed: Boolean(body.timezoneConfirmed ?? body.timezone_confirmed) }
+          : {}),
       });
-      return c.json({ settings });
+      return c.json({
+        settings: {
+          ...settings,
+          publicUrl: (await adminStore.getSetting("public_url")) ?? "",
+        },
+      });
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : "Failed to update settings" }, 400);
     }

@@ -272,6 +272,8 @@ export interface BoardSettings {
   webhookMaxAttempts: number;
   webhookRetryMs: number;
   webhookMaxAgeMs: number;
+  timezone?: string;
+  timezoneConfirmed?: boolean;
 }
 
 export interface NoteHookRecord {

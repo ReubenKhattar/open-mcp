@@ -94,14 +94,18 @@ export async function updateFirstRunState(
   const current = await readFirstRunState(db);
   const finished = current.status === "skipped" || current.status === "done";
   const restarting = patch.status === "in_progress" && patch.step === "restart";
-  if (finished && !restarting) {
+  const resuming = patch.status === "in_progress" && patch.step === "resume";
+  if (finished && !restarting && !resuming) {
     return current;
   }
+  const resumedStep = current.step && current.step !== "done" && current.step !== "restart" && current.step !== "resume"
+    ? current.step
+    : "password";
   const next = {
     status: patch.status ?? current.status,
-    step: patch.step ?? current.step,
-    memberId: patch.memberId === undefined ? current.memberId : patch.memberId,
-    keyId: patch.keyId === undefined ? current.keyId : patch.keyId,
+    step: restarting ? "password" : resuming ? resumedStep : (patch.step ?? current.step),
+    memberId: restarting ? null : (patch.memberId === undefined ? current.memberId : patch.memberId),
+    keyId: restarting ? null : (patch.keyId === undefined ? current.keyId : patch.keyId),
     updatedAt: new Date().toISOString(),
   };
   await writeSetting(db, "first_run", JSON.stringify(next));

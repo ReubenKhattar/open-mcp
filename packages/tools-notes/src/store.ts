@@ -24,6 +24,15 @@ import {
 } from "./labels.js";
 import { normalizeTags, slugify, todayKey } from "./match.js";
 import { isOverdue, isSlaBreached, parseIsoTimestamp } from "./schedule.js";
+
+function isIanaTimeZone(value: string): boolean {
+  try {
+    Intl.DateTimeFormat("en-US", { timeZone: value });
+    return true;
+  } catch {
+    return false;
+  }
+}
 import { generateSigningSecret } from "./signing.js";
 import type {
   ActivityKind,
@@ -3197,6 +3206,8 @@ export class NotesStore {
       webhookMaxAttempts: defaults.maxAttempts,
       webhookRetryMs: defaults.retryBaseMs,
       webhookMaxAgeMs: defaults.maxAgeMs,
+      timezone: process.env.OPEN_MCP_TIMEZONE?.trim() || "",
+      timezoneConfirmed: false,
     };
     try {
       const res = await this.db.query<{ key: string; value: string }>("select key, value from board_settings");
@@ -3206,6 +3217,8 @@ export class NotesStore {
         if (row.key === "webhook_max_attempts") settings.webhookMaxAttempts = Number(row.value) || settings.webhookMaxAttempts;
         if (row.key === "webhook_retry_ms") settings.webhookRetryMs = Number(row.value) || settings.webhookRetryMs;
         if (row.key === "webhook_max_age_ms") settings.webhookMaxAgeMs = Number(row.value) || settings.webhookMaxAgeMs;
+        if (row.key === "timezone" && row.value.trim()) settings.timezone = row.value.trim();
+        if (row.key === "timezone_confirmed") settings.timezoneConfirmed = row.value === "true";
       }
     } catch {
       // Settings table may not exist on a partially migrated database.
@@ -3216,12 +3229,18 @@ export class NotesStore {
 
   async updateSettings(patch: Partial<BoardSettings>): Promise<BoardSettings> {
     const current = await this.getSettings();
+    const nextTimezone = patch.timezone !== undefined ? patch.timezone.trim() : (current.timezone ?? "");
+    if (patch.timezone !== undefined && nextTimezone && !isIanaTimeZone(nextTimezone)) {
+      throw new Error("Timezone must be an IANA name.");
+    }
     const next: BoardSettings = {
       allowLanHttp: patch.allowLanHttp ?? current.allowLanHttp,
       revokeGrandfatheredLanHttp: patch.revokeGrandfatheredLanHttp ?? current.revokeGrandfatheredLanHttp,
       webhookMaxAttempts: patch.webhookMaxAttempts ?? current.webhookMaxAttempts,
       webhookRetryMs: patch.webhookRetryMs ?? current.webhookRetryMs,
       webhookMaxAgeMs: patch.webhookMaxAgeMs ?? current.webhookMaxAgeMs,
+      timezone: nextTimezone,
+      timezoneConfirmed: patch.timezoneConfirmed ?? current.timezoneConfirmed ?? false,
     };
     const rows: [string, string][] = [
       ["allow_lan_http", next.allowLanHttp ? "true" : "false"],
@@ -3229,6 +3248,8 @@ export class NotesStore {
       ["webhook_max_attempts", String(next.webhookMaxAttempts)],
       ["webhook_retry_ms", String(next.webhookRetryMs)],
       ["webhook_max_age_ms", String(next.webhookMaxAgeMs)],
+      ["timezone", next.timezone ?? ""],
+      ["timezone_confirmed", next.timezoneConfirmed ? "true" : "false"],
     ];
     for (const [key, value] of rows) {
       await this.db.query(
