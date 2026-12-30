@@ -1,3 +1,5 @@
+import { DEFAULT_SPACE_ID, SPACE_HEADER, readStoredSpaceId } from "./lib/space";
+
 export interface AppConfig {
   serverName: string;
   appName: string;
@@ -233,17 +235,78 @@ export interface WebhookPingResult {
   text: string;
 }
 
+let currentSpaceId = typeof localStorage === "undefined" ? DEFAULT_SPACE_ID : readStoredSpaceId();
+let onUnauthorized: (() => void) | null = null;
+
+export function setApiSpaceId(id: string): void {
+  currentSpaceId = id || DEFAULT_SPACE_ID;
+}
+
+export function getApiSpaceId(): string {
+  return currentSpaceId;
+}
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  onUnauthorized = handler;
+}
+
+export class ApiError extends Error {
+  status: number;
+  code: string;
+  retryAfter: string | null;
+  body: unknown;
+  constructor(message: string, status: number, code = "", retryAfter: string | null = null, body: unknown = null) {
+    super(message);
+    this.status = status;
+    this.code = code;
+    this.retryAfter = retryAfter;
+    this.body = body;
+  }
+}
+
+const BOARD_WIDE_PREFIXES = [
+  "/api/spaces",
+  "/api/backups",
+  "/api/auth/password",
+  "/api/settings",
+  "/api/config",
+  "/api/sessions",
+  "/api/first-run",
+  "/api/health",
+  "/api/auth/login",
+  "/api/auth/logout",
+  "/api/auth/setup-code",
+];
+
+function isBoardWide(path: string): boolean {
+  const clean = path.split("?")[0] ?? path;
+  return BOARD_WIDE_PREFIXES.some((prefix) => clean === prefix || clean.startsWith(`${prefix}/`));
+}
+
 export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers);
+  if (!headers.has("Content-Type") && init?.body && !(init.body instanceof FormData) && !(init.body instanceof Blob)) {
+    headers.set("Content-Type", "application/json");
+  }
+  if (!isBoardWide(path) && !headers.has(SPACE_HEADER)) headers.set(SPACE_HEADER, currentSpaceId);
   const res = await fetch(path, {
     ...init,
-    headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers ?? {}),
-    },
+    credentials: "same-origin",
+    headers,
   });
+  if (res.status === 401) {
+    onUnauthorized?.();
+  }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error((data as { error?: string; text?: string }).error || (data as { text?: string }).text || `Request failed (${res.status})`);
+    const payload = data as { error?: string; text?: string; code?: string };
+    throw new ApiError(
+      payload.error || payload.text || `Request failed (${res.status})`,
+      res.status,
+      payload.code ?? "",
+      res.headers.get("Retry-After"),
+      data,
+    );
   }
   return data as T;
 }

@@ -5,7 +5,7 @@ import type { ThemePreference } from "../lib/theme";
 import type { ViewId } from "./Sidebar";
 
 const LABELS: Record<ViewId, string> = {
-  board: "Board",
+  board: "Work",
   queue: "Queue / Handoffs",
   assigned: "Assigned to Me",
   opened: "Opened by Me",
