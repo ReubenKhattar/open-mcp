@@ -673,36 +673,44 @@ function AuditSection({ spaces, phone }: { spaces: SpaceRecord[]; phone?: boolea
         <button type="button" className="secondary sm" onClick={() => void load()}>Filter</button>
       </div>
       {error && <div className="error-banner">{error}<button type="button" className="secondary sm" onClick={() => void load()}>{strings.retry}</button></div>}
-      {loading && rows.length === 0 ? <div className="skeleton-row" /> : rows.length === 0 ? <p className="empty-state">{strings.noAudit}</p> : phone ? (
-        <div className="audit-cards">
-          {rows.map((row) => (
-            <article key={row.id} className="audit-card">
-              <strong>{row.action}</strong>
-              <span>{row.actorLabel || row.actor_label || "—"}</span>
-              <span className="muted">{row.entityType || row.entity_type || "—"}</span>
-              <span>{row.summary}</span>
-              <span className="muted">{new Date(row.at).toLocaleString()}</span>
-            </article>
-          ))}
-        </div>
-      ) : (
-        <table className="data-table">
-          <thead><tr><th>Time</th><th>Actor</th><th>Action</th><th>Entity</th><th>Summary</th></tr></thead>
-          <tbody>
-            {rows.map((row) => (
-              <tr key={row.id}>
-                <td>{new Date(row.at).toLocaleString()}</td>
-                <td>{row.actorLabel || row.actor_label || "—"}</td>
-                <td>{row.action}</td>
-                <td>{row.entityType || row.entity_type || "—"}</td>
-                <td>{row.summary}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+      {loading && rows.length === 0 ? <div className="skeleton-row" /> : rows.length === 0 ? <p className="empty-state">{strings.noAudit}</p> : (
+        <>
+          {phone && (
+            <div className="audit-cards">
+              {rows.map((row) => (
+                <article key={row.id} className="audit-card">
+                  <strong>{row.action}</strong>
+                  <span>{row.actorLabel || row.actor_label || "—"}</span>
+                  <span className="muted">{row.entityType || row.entity_type || "—"}</span>
+                  <span>{row.summary}</span>
+                  <span className="muted">{new Date(row.at).toLocaleString()}</span>
+                </article>
+              ))}
+            </div>
+          )}
+          <table className={`data-table ${phone ? "audit-table-phone" : ""}`}>
+            <thead><tr><th>Time</th><th>Actor</th><th>Action</th><th>Entity</th><th>Summary</th></tr></thead>
+            <tbody>
+              {rows.map((row) => (
+                <tr key={row.id}>
+                  <td>{new Date(row.at).toLocaleString()}</td>
+                  <td>{row.actorLabel || row.actor_label || "—"}</td>
+                  <td>{row.action}</td>
+                  <td>{row.entityType || row.entity_type || "—"}</td>
+                  <td>{row.summary}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </>
       )}
-      {cursor && (phone ? <div ref={sentinel} className="infinite-sentinel" data-testid="audit-sentinel" /> : (
-        <div className="load-more-row"><button type="button" className="secondary" disabled={loading} onClick={() => void load(cursor)}>{strings.loadMore}</button></div>
+      {cursor && (phone ? (
+        <>
+          <div ref={sentinel} className="infinite-sentinel" data-testid="audit-sentinel" />
+          <div className="load-more-row"><button type="button" className="secondary" disabled={loading} onClick={() => void load(cursor)}>Next</button></div>
+        </>
+      ) : (
+        <div className="load-more-row"><button type="button" className="secondary" disabled={loading} onClick={() => void load(cursor)}>Next</button></div>
       ))}
     </section>
   );

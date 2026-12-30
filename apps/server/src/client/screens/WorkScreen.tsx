@@ -163,8 +163,8 @@ export function WorkScreen({
   ).filter((note) => (workView === "archived" ? Boolean(note.trashedAt) : true));
 
   const loadMore = useCallback(() => {
-    if (cursor && !paging) void loadPage(cursor);
-  }, [cursor, paging, loadPage]);
+    if (cursor) void loadPage(cursor);
+  }, [cursor, loadPage]);
   const sentinel = useInfiniteScroll(Boolean(phone && cursor), loadMore, paging);
 
   return (

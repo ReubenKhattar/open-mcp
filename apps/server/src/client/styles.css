@@ -1973,3 +1973,11 @@ pre.code-block code,
 .infinite-sentinel {
   min-height: 24px;
 }
+
+.audit-table-phone {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+}

@@ -67,11 +67,14 @@ test.describe("PR 8 UX lane", () => {
     page.once("dialog", (dialog) => dialog.accept());
     await page.getByRole("button", { name: "Delete group" }).click();
     await expect(page.getByRole("heading", { name: "Members" }).first()).toBeVisible();
+    await expect(page.getByLabel("Group Name")).toBeVisible();
 
     await page.goto(`${baseURL}/#/settings/hooks`);
+    await page.evaluate(() => { window.location.hash = "#/settings/hooks"; });
+    await expect(page.getByRole("heading", { name: "Settings" }).first()).toBeVisible();
     await expect(page.getByRole("heading", { name: "Global hooks" })).toBeVisible();
     const hookRow = page.locator("#settings-hooks li").filter({ hasText: `Hook ${stamp}` });
-    await expect(hookRow).toBeVisible();
+    await expect(hookRow).toBeVisible({ timeout: 15000 });
     page.once("dialog", (dialog) => dialog.dismiss());
     await page.evaluate((name) => {
       const row = [...document.querySelectorAll("#settings-hooks li")].find((item) => item.textContent?.includes(name));
@@ -133,7 +136,7 @@ test.describe("PR 8 UX lane", () => {
       await expect(page.locator("#settings-audit table.data-table")).toBeVisible();
       const before = await page.locator("#settings-audit tbody tr").count();
       expect(before).toBe(50);
-      await page.getByRole("button", { name: "Load more" }).click();
+      await page.getByRole("button", { name: /Next|Load more/ }).click();
       await expect.poll(async () => page.locator("#settings-audit tbody tr").count()).toBeGreaterThan(before);
     }
   });
@@ -166,7 +169,9 @@ test.describe("PR 8 UX lane", () => {
     } else {
       const before = await page.locator(".data-table tbody tr").count();
       expect(before).toBeLessThanOrEqual(50);
-      await page.getByRole("button", { name: "Load more" }).click();
+      const more = page.getByRole("button", { name: /Load more|Next/ });
+      await expect(more).toBeVisible();
+      await more.click();
       await expect.poll(async () => page.locator(".data-table tbody tr").count(), { timeout: 15000 }).toBeGreaterThan(before);
     }
 

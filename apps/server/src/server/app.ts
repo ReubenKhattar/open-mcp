@@ -1302,6 +1302,16 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
         blockedBy: Array.isArray(body.blockedBy) ? body.blockedBy.map(String) : Array.isArray(body.blocked_by) ? body.blocked_by.map(String) : undefined,
         relatedTo: Array.isArray(body.relatedTo) ? body.relatedTo.map(String) : Array.isArray(body.related_to) ? body.related_to.map(String) : undefined,
       });
+      await adminStore.recordAudit({
+        spaceId: currentSpaceId(),
+        actorType: apiKeyFrom(c) ? "api_key" : "admin_session",
+        actorId: apiKeyFrom(c)?.id ?? "",
+        actorLabel: apiKeyFrom(c) ? "api_key" : "admin",
+        action: "create",
+        entityType: "record",
+        entityId: note.id,
+        summary: `Created record ${note.title}`.slice(0, 500),
+      });
       return c.json({ note }, 201);
     } catch (err) {
       return routeError(c, err, "Failed to create note");
