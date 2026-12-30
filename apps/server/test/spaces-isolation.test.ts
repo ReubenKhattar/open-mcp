@@ -444,7 +444,7 @@ describe("Space isolation on REST, MCP, SSE, search, counts, and sweeps", () => 
 
     const approve = await instance.app.request("http://127.0.0.1:3000/oauth/authorize", {
       method: "POST",
-      headers: { "content-type": "application/x-www-form-urlencoded" },
+      headers: { "content-type": "application/x-www-form-urlencoded", origin: "http://127.0.0.1:3000" },
       body: new URLSearchParams({
         client_id: client.client_id,
         redirect_uri: "http://localhost:9999/callback",
@@ -509,5 +509,30 @@ describe("Space isolation on REST, MCP, SSE, search, counts, and sweeps", () => 
       body: JSON.stringify({ target_space_id: "spc_missing" }),
     });
     expectNotFound(missingTarget.res.status, missingTarget.body);
+  });
+
+  it("REST PATCH resolves claimedBy inside the current Space and 404s a foreign handle", async () => {
+    const note = await rest(`/api/board/${ids.defaultNoteId}`, { space: DEFAULT_SPACE_ID });
+    const version = (note.body.note as { version: number; claimedBy: string }).version;
+    const before = (note.body.note as { claimedBy: string }).claimedBy;
+    const patched = await rest(`/api/board/${ids.defaultNoteId}`, {
+      space: DEFAULT_SPACE_ID,
+      method: "PATCH",
+      headers: { "If-Match": `"${version}"` },
+      body: JSON.stringify({ claimedBy: "work-bot" }),
+    });
+    expectNotFound(patched.res.status, patched.body);
+    const after = await rest(`/api/board/${ids.defaultNoteId}`, { space: DEFAULT_SPACE_ID });
+    expect((after.body.note as { claimedBy: string }).claimedBy).toBe(before);
+    expect((after.body.note as { version: number }).version).toBe(version);
+
+    const local = await rest(`/api/board/${ids.defaultNoteId}`, {
+      space: DEFAULT_SPACE_ID,
+      method: "PATCH",
+      headers: { "If-Match": `"${version}"` },
+      body: JSON.stringify({ claimedBy: "default-bot" }),
+    });
+    expect(local.res.status).toBe(200);
+    expect((local.body.note as { claimedBy: string }).claimedBy).toBe("Default Bot");
   });
 });

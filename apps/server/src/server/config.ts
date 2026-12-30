@@ -28,6 +28,8 @@ export interface ServerConfig {
   allowQueryToken: boolean;
   allowLanHttp: boolean;
   revokeGrandfatheredLanHttp: boolean;
+  allowedHosts?: string;
+  adminSessionTtlMs: number;
 }
 
 export function envFlagEnabled(value: string | undefined): boolean {
@@ -112,12 +114,19 @@ export function listenLogLines(input: {
   ];
 }
 
-export function assertSafeBind(config: Pick<ServerConfig, "host" | "adminPassword" | "adminToken">): void {
+export function assertSafeBind(config: Pick<ServerConfig, "host" | "adminPassword" | "adminToken"> & {
+  hasUiPassword?: boolean;
+  insecureOpenAdmin?: boolean;
+  openAdminDisabled?: boolean;
+}): void {
   if (isLoopbackHost(config.host)) return;
-  if (config.adminPassword?.trim() || config.adminToken?.trim()) return;
+  if (config.adminPassword?.trim() || config.adminToken?.trim() || config.hasUiPassword) return;
+  if (config.insecureOpenAdmin && !config.openAdminDisabled && !config.hasUiPassword && !config.adminPassword?.trim()) {
+    return;
+  }
   throw new Error(
     `Refusing to bind ${normalizeBindHost(config.host)} without ADMIN_PASSWORD. ` +
-      `Set ADMIN_PASSWORD (or ADMIN_TOKEN) before exposing the server on a non-loopback address, ` +
+      `Set ADMIN_PASSWORD (or ADMIN_TOKEN) or a UI admin password before exposing the server on a non-loopback address, ` +
       `or leave HOST unset / HOST=127.0.0.1 for local-only access.`,
   );
 }
@@ -130,7 +139,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     host: normalizeBindHost(env.HOST),
     serverName: env.OPEN_MCP_SERVER_NAME?.trim() || "open-mcp",
     appName: env.OPEN_MCP_APP_NAME?.trim() || "Board",
-    publicUrl: env.OPEN_MCP_BASE_URL?.trim() || env.OPEN_MCP_PUBLIC_URL?.trim() || undefined,
+    publicUrl: env.OPEN_MCP_BASE_URL?.trim() || env.OPEN_MCP_PUBLIC_URL?.trim() || env.PUBLIC_URL?.trim() || undefined,
     databaseUrl: env.DATABASE_URL?.trim() || undefined,
     pgliteDataDir: env.PGLITE_DATA_DIR?.trim() || ".open-mcp-data",
     staticToken: env.MCP_TOKEN?.trim() || undefined,
@@ -148,5 +157,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     allowQueryToken: env.ALLOW_QUERY_TOKEN === "true",
     allowLanHttp: envFlagEnabled(env.OPEN_MCP_ALLOW_LAN_HTTP),
     revokeGrandfatheredLanHttp: envFlagEnabled(env.OPEN_MCP_REVOKE_GRANDFATHERED_LAN_HTTP),
+    allowedHosts: env.OPEN_MCP_ALLOWED_HOSTS?.trim() || undefined,
+    adminSessionTtlMs: positiveEnv(env.OPEN_MCP_ADMIN_SESSION_TTL_MS, 14 * 24 * 60 * 60 * 1000),
   };
 }

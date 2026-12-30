@@ -46,9 +46,12 @@ export interface DirectoryMember {
   webhookUrl: string;
   hasWebhookSecret: boolean;
   hasWebhookSigningSecret: boolean;
+  webhookEnabled: boolean;
   webhookLabels: string[];
   webhookEvents: RoutingEvent[];
   lanHttpGrandfathered: boolean;
+  spaceId: string;
+  version: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -117,6 +120,7 @@ export interface BoardNote {
   slaAt: string;
   dueEscalatedAt: string;
   slaEscalatedAt: string;
+  version: number;
   blockedBy: LinkedRecordRef[];
   blocking: LinkedRecordRef[];
   relatedTo: LinkedRecordRef[];
@@ -166,6 +170,7 @@ export interface ProjectRecord {
   slug: string;
   description: string;
   archivedAt: string | null;
+  version: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -178,9 +183,12 @@ export interface AssignmentGroup {
   webhookUrl: string;
   hasWebhookBearer: boolean;
   hasWebhookSigningSecret: boolean;
+  webhookEnabled: boolean;
   webhookLabels: string[];
   lanHttpGrandfathered: boolean;
+  spaceId: string;
   members: MemberSummary[];
+  version: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -245,6 +253,7 @@ export interface WebhookDelivery {
   route: string;
   nextAttemptAt: string;
   lanHttpGrandfathered: boolean;
+  spaceId: string;
   createdAt: string;
   lastAttemptAt: string;
 }
@@ -269,6 +278,7 @@ export interface BoardSettings {
   webhookMaxAttempts: number;
   webhookRetryMs: number;
   webhookMaxAgeMs: number;
+  publicUrl: string;
 }
 
 export interface NoteHookRecord {
@@ -280,6 +290,9 @@ export interface NoteHookRecord {
   hasSigningSecret: boolean;
   webhookLabels: string[];
   lanHttpGrandfathered: boolean;
+  enabled: boolean;
+  spaceId: string;
+  version: number;
   updatedAt: string;
 }
 
@@ -328,6 +341,7 @@ export interface ExportedBoardNote {
   trashedAt?: string;
   createdAt: string;
   updatedAt: string;
+  version?: number;
   parentId?: string;
   dueAt?: string;
   slaAt?: string;

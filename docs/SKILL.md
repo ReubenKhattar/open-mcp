@@ -5,11 +5,22 @@
 - **Aliases:** `board`, `notes`, `notes board`, `tickets`, `ticket board`, `tasks`, `handoffs`, `queue`
 - **Never** identify yourself, another agent, or a Directory member as `open-mcp`.
 
-Use this skill whenever a user asks to check the **Board** or uses any alias above — for example: *"check the tickets"*, *"check the notes board"*, *"leave a handoff"*, *"check my queue"*, *"add a task"*, or *"save this note"*. All of these route to the same Board `/mcp` tools. Your API key label is stamped as `source`. Prefer a Directory handle that matches your key label. A revoked `omcp_` key stays revoked after a backup restore. Operators must set `OPEN_MCP_HOOK_KEY`. If `.env` has no hook key, setup reuses `OPEN_MCP_HOOK_KEY` from the environment, then legacy `NOTE_HOOK_KEY`, and generates a key only when none of those exist. Agents authenticate with an `omcp_` API key, `MCP_TOKEN`, or OAuth access token. Results are limited to the caller's Space. A record, member, or other id from another Space returns MCP `-32004` `Not found.` Do not use the Board admin password; that password is only for the human Web UI. Admin login rate limits key on the socket address unless `OPEN_MCP_TRUST_PROXY=1`. Leave that off for Tailscale Serve and most local proxies. During a lockout, login stays 429 even with the correct password. A valid session cookie or `ADMIN_TOKEN` keeps working and is the recovery path. Agents still use an `omcp_` API key.
+Use this skill whenever a user asks to check the **Board** or uses any alias above — for example: *"check the tickets"*, *"check the notes board"*, *"leave a handoff"*, *"check my queue"*, *"add a task"*, or *"save this note"*. All of these route to the same Board `/mcp` tools. Your API key label is stamped as `source`. Prefer a Directory handle that matches your key label. A revoked `omcp_` key stays revoked after a backup restore. Operators must set `OPEN_MCP_HOOK_KEY`. If `.env` has no hook key, setup reuses `OPEN_MCP_HOOK_KEY` from the environment, then legacy `NOTE_HOOK_KEY`. Agents authenticate with an `omcp_` API key, `MCP_TOKEN`, or OAuth access token. Results are limited to the caller's Space and key scope. A record, member, or other id from another Space, or outside the key's project or label scope, returns MCP `-32004` `Not found.` Do not use the Board admin password, setup code, or `ADMIN_TOKEN`; those are only for the human Web UI and local recovery. A presented `omcp_` key is never an admin credential. An invalid or revoked key returns 401 and never falls through to open admin.
 
 ## Spaces
 
-Your key is bound to one Space. The default Space is id `spc_default`, slug `default`. You cannot read another Space. You may pass `space` only when it matches your own Space. A different `space` returns `Not found.` Do not send `X-Open-MCP-Space`; that header is for admin REST. `MCP_TOKEN` is bound to `OPEN_MCP_MCP_TOKEN_SPACE`, default `spc_default`. OAuth consent binds the issued token to one Space.
+Your key is bound to one Space. The default Space is id `spc_default`, slug `default`. You cannot read another Space. You may pass `space` only when it matches your own Space. A different `space` returns `Not found.` Do not send `X-Open-MCP-Space`; that header is for admin REST. `MCP_TOKEN` is bound to `OPEN_MCP_MCP_TOKEN_SPACE`, default `spc_default`.
+
+## Key scopes
+
+- `read` keys can call read tools only. `write` keys can read and write, still limited by Space, projects, and labels.
+- A project or label restriction hides records outside that scope. Those records return `Not found.`
+- REST/MCP scope failures: `This key is read-only.` (`scope_read_only`), `This key cannot access that project.` (`scope_project`), `This key cannot access that label.` (`scope_label`), `This action requires admin.` (`admin_required`). MCP code `-32003`.
+- `add_to_named_note` creates a new record when the name has no match. When the name matches a record hidden from the key's scope, it returns Not found and does not create a second record. That reveals a hidden title exists. This is accepted behavior.
+
+## Versions and conflicts
+
+Reads return `version`. Updates require `expected_version`, except claim by title. A missing `expected_version` returns `-32602` `Version required.` A stale value returns `-32009`, message `Version conflict: current version is <n>. Reload and retry.`, with `data.current`. Restricted keys receive a redacted `current`. Reload and retry. Do not overwrite. Claim by id requires `expected_version`. Claim is atomic.
 
 ## Alias Map
 
@@ -22,12 +33,13 @@ Your key is bound to one Space. The default Space is id `spc_default`, slug `def
 ## Default Workflow: Directory + webhook-first routing
 
 1. **Discover people and bots:** Call `list_directory`. Use handles such as `roob` or `alfred`. Assignment Groups (`list_groups`) are optional shared queues.
-2. **Onboard a bot in one step:** Call `create_directory_member` with `name`, `kind: "bot"`, `role`, `webhook_url`, and `webhook_secret`. Optionally set `webhook_signing_secret` or `generate_signing_secret`, plus `webhook_labels` such as `["for:local-agent"]` or `["for:local-agent", "-watchdog"]`.
-3. **Leave work for a member:** Call `leave_handoff` with `assigned_to` (Directory handle/name). `caller` defaults to the actor. `watch_list` is optional. `for` / Assignment Group is optional.
+2. **Onboard a bot in one step:** Admin only. Call `create_directory_member` with `name`, `kind: "bot"`, `role`, `webhook_url`, and `webhook_secret`. A new webhook URL generates an HMAC signing secret by default.
+3. **Leave work for a member:** Call `leave_handoff` with `assigned_to` (Directory handle/name). `caller` defaults to the actor. `watch_list` is optional.
 4. **Prefer webhooks when the receiver is reachable.** If a local runtime may be offline, also poll `list_changes`.
-5. **Actor attribution:** If the `omcp_` key is bound to a Directory member, mutations automatically use that member as `actor_id`. Otherwise include `actor`, `actor_id`, or `actor_handle`. A member never receives a webhook for an action they triggered themselves.
-6. **Claim before starting:** Call `claim` with the card's `id` or title.
-7. **Finish cleanly:** Call `complete` with a concise `note`. Use `reopen_note` to send work back.
+5. **Actor attribution:** If the `omcp_` key is bound to a Directory member, mutations use that member as `actor_id` when `actor` is omitted. A passed `actor`, `actor_id`, or `actor_handle` still wins on this version. A member never receives a webhook for an action they triggered themselves.
+6. **Claim before starting:** Call `claim` with the card's `id` and `expected_version`, or with the title.
+7. **Finish cleanly:** Call `complete` with `expected_version` and a concise `note`. Use `reopen_note` to send work back.
+8. **Reload on conflict:** A missing or stale `expected_version` returns a version error. Reload and retry.
 
 ## Leaving a Handoff / Ticket
 
@@ -35,58 +47,61 @@ Call `leave_handoff` whenever you finish work that another agent or person must 
 - Prefer `assigned_to` set to a Directory handle (`alfred`) or name.
 - `caller` is who opened/requested the work.
 - `watch_list` is an optional array of Directory ids or handles.
-- `for` may still name an optional Assignment Group, or a Directory member for backwards compatibility.
 - `project` is optional and defaults to `Inbox`.
 - Put the **full context** in `body`.
-- Use `left_to_do` for remaining checklist items.
 
 ## Directory tools
 
-- `list_directory` — list users and bots in the caller's Space.
-- `create_directory_member` / `update_directory_member` — onboard or edit a Directory entry.
-- `preview_delete_directory_member` — preview removal side effects. Does not delete.
-- `delete_directory_member` — **destructive**. Bound keys are revoked by default.
-- `test_directory_webhook` — send a test ping.
+- `list_directory` — list users and bots in the caller's Space, including `version`.
+- `create_directory_member` / `update_directory_member` — admin. Upserting an existing handle requires `expected_version`.
+- `preview_delete_directory_member` — admin preview. Does not delete.
+- `delete_directory_member` — **destructive**, admin. Bound keys are revoked by default.
+- `test_directory_webhook` — admin test ping.
 
 ## Optional Assignment Groups
 
-- `list_groups` / `create_group` / `update_group` / `delete_group`
-- `list_group_members` / `add_group_member` / `remove_group_member` / `test_group_webhook`
-- Use a group when several people share a queue. Do not invent a one-person group for a 1-to-1 handoff.
+- `list_groups` / `list_group_members` — read.
+- `create_group` / `update_group` / `delete_group` / `add_group_member` / `remove_group_member` / `test_group_webhook` — admin. Updates and deletes need `expected_version`.
 
 ## Activity, comments, and webhook delivery
 
-- `add_comment` / `list_activity` — append a work note and read the structured record timeline.
-- `add_watcher` / `remove_watcher` — change Watch List membership without replacing the full array.
-- `list_webhook_deliveries` / `retry_webhook_delivery` / `replay_failed_webhook_deliveries` — inspect the persistent queue and replay failures.
+- `add_comment` / `list_activity` — comment requires `expected_version`.
+- `add_watcher` / `remove_watcher` — require `expected_version`.
+- `list_webhook_deliveries` / `retry_webhook_delivery` / `replay_failed_webhook_deliveries` — admin.
 - `list_changes` — poll records changed since an opaque cursor. Persist `next_cursor`.
-- `link_records` / `unlink_records` / `list_record_links` / `list_subtasks` — parent/subtask hierarchy plus `blocked_by` and `related_to` links.
+- `link_records` / `unlink_records` / `list_record_links` / `list_subtasks` — link and unlink require `expected_version`.
+- `create_label` / `rename_label` / `delete_label` — admin. Deleting a label disables hooks that lose their last include or exclude filter.
 
 ## Knowledge Capture, Search, and Backups
 
 - `capture` / `create_note` / `get_note` / `read_note` / `list_notes` / `search_notes` / `recall` / `open_tasks` / `briefing` / `pickup`
-- `add_to_named_note` / `append_to_note` / `update_note` / `set_project` / `set_tags` / `delete_note` / `restore_note` / `reopen_note`
-- `open_daily_note` — open or create a `YYYY-MM-DD` daily log note.
-- `export_board` / `import_board` — JSON board export and import. Encrypted full backups are an operator restore path.
+- `add_to_named_note` — append to a visible title match, or create the note when no match exists. A hidden title match returns Not found. Appending requires `expected_version`.
+- `append_to_note` / `update_note` / `set_project` / `set_tags` / `delete_note` / `restore_note` / `reopen_note` — updates require `expected_version`.
+- `export_board` / `import_board` — admin. Import emits one `import.completed` event after commit.
+- `list_backups` / `create_backup` / `restore_backup` / `delete_backup` — admin-only. Live restore requires `confirm: true`. Restore emits one `restore.completed` event per restored Space. That event goes to unfiltered hooks and exclude-only hooks, not to include-filtered hooks.
 
 ## Connecting a local agent runtime
 
-1. Verify HMAC signatures when a signing secret is configured. Headers: `X-Open-MCP-Timestamp` (Unix seconds) and `X-Open-MCP-Signature: sha256=<hex>` over `${timestamp}.${rawBody}`. Reject timestamps outside a 5-minute window.
+1. Verify HMAC signatures. Headers: `X-Open-MCP-Timestamp` and `X-Open-MCP-Signature: sha256=<hex>` over `${timestamp}.${rawBody}`. During the 24-hour rotation overlap, also accept `X-Open-MCP-Signature-Previous`. Reject timestamps outside a 5-minute window. Signed payloads include `space_id`, Space `slug`, and `record_url`.
 2. Deduplicate on `X-Open-MCP-Delivery` and `X-Open-MCP-Event-Id`.
 3. If the runtime was offline, call `list_changes` with the last `next_cursor`.
-4. Loopback HTTP is allowed. LAN HTTP requires the opt-in setting. Public webhook hosts still require HTTPS.
-5. The key can only see records in its own Space.
+4. Space-level `import.completed` and `restore.completed` events go to unfiltered hooks and exclude-only hooks.
+5. The key can only see records in its own Space and key scope.
 
 Node:
 
 ```js
 import { createHmac, timingSafeEqual } from "node:crypto";
-function verifyOpenMcpWebhook({ secret, timestamp, signature, rawBody }) {
+function verifyOpenMcpWebhook({ secret, previousSecret, timestamp, signature, previousSignature, rawBody }) {
   if (Math.abs(Math.floor(Date.now() / 1000) - Number(timestamp)) > 300) return false;
-  const expected = "sha256=" + createHmac("sha256", secret).update(`${timestamp}.${rawBody}`).digest("hex");
-  const a = Buffer.from(expected);
-  const b = Buffer.from(String(signature || ""));
-  return a.length === b.length && timingSafeEqual(a, b);
+  const matches = (key, header) => {
+    if (!key || !header) return false;
+    const expected = "sha256=" + createHmac("sha256", key).update(`${timestamp}.${rawBody}`).digest("hex");
+    const a = Buffer.from(expected);
+    const b = Buffer.from(String(header));
+    return a.length === b.length && timingSafeEqual(a, b);
+  };
+  return matches(secret, signature) || matches(previousSecret, previousSignature) || matches(previousSecret, signature);
 }
 ```
 
@@ -94,11 +109,15 @@ Python:
 
 ```python
 import hmac, hashlib, time
-def verify_open_mcp_webhook(secret, timestamp, signature, raw_body):
+def verify_open_mcp_webhook(secret, timestamp, signature, raw_body, previous_secret=None, previous_signature=None):
     if abs(int(time.time()) - int(timestamp)) > 300:
         return False
-    digest = hmac.new(secret.encode(), f"{timestamp}.".encode() + raw_body, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(f"sha256={digest}", signature or "")
+    def matches(key, header):
+        if not key or not header:
+            return False
+        digest = hmac.new(key.encode(), f"{timestamp}.".encode() + raw_body, hashlib.sha256).hexdigest()
+        return hmac.compare_digest(f"sha256={digest}", header)
+    return matches(secret, signature) or matches(previous_secret, previous_signature) or matches(previous_secret, signature)
 ```
 
 ## Direct HTTP MCP Example (without an MCP SDK)
@@ -124,6 +143,6 @@ curl -sf -X POST http://127.0.0.1:3000/mcp \
   }'
 ```
 
-Use `http://host.docker.internal:<port>/mcp` from a container, and the reachable base URL + `/mcp` from a phone or another device.
+Use `http://host.docker.internal:<port>/mcp` from a container, and Public URL + `/mcp` from a phone or another device.
 
 On **Windows PowerShell**, use `Invoke-RestMethod` (or `curl.exe`).

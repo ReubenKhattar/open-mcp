@@ -35,7 +35,7 @@ describe("Space correctness: groups, members, projects, and title lookup", () =>
     const { db, store } = await currentStore();
     const member = await store.createMember({ name: "Casey", handle: "casey", kind: "user" });
     const group = await store.createGroup({ name: "Ops" });
-    await store.addGroupMember(group.id, member.id);
+    await store.addGroupMember(group.id, member.id, group.version);
     const note = await store.createNote({
       title: "Grouped work",
       body: "keep",
@@ -44,7 +44,8 @@ describe("Space correctness: groups, members, projects, and title lookup", () =>
       audience: group.name,
     });
 
-    const deleted = await store.deleteGroup(group.id);
+    const currentGroup = await store.getGroup(group.id);
+    const deleted = await store.deleteGroup(group.id, currentGroup!.version);
     expect(deleted?.id).toBe(group.id);
     expect(await store.findGroup(group.id)).toBeNull();
     const roster = await db.query("select id from group_members where group_id = $1", [group.id]);
@@ -66,7 +67,8 @@ describe("Space correctness: groups, members, projects, and title lookup", () =>
     expect(watchers.rows.map((row) => row.member_id)).toContain(seeded.memberId);
 
     const store = new NotesStore(db, { hookSecret: HOOK, defaultProject: "Inbox" });
-    const deleted = await store.deleteMember(seeded.memberId, { revokeKeys: true });
+    const seededMember = await store.getMemberById(seeded.memberId);
+    const deleted = await store.deleteMember(seeded.memberId, { revokeKeys: true, expectedVersion: seededMember!.version });
     expect(deleted?.member.id).toBe(seeded.memberId);
     expect(await store.getMemberById(seeded.memberId)).toBeNull();
     const leftover = await db.query("select member_id from record_watchers where member_id = $1", [seeded.memberId]);
@@ -98,7 +100,7 @@ describe("Space correctness: groups, members, projects, and title lookup", () =>
       for each row execute function fail_member_delete();
     `);
 
-    await expect(store.deleteMember(member.id, { revokeKeys: true })).rejects.toThrow(/member delete blocked|Failed query|blocked/i);
+    await expect(store.deleteMember(member.id, { revokeKeys: true, expectedVersion: member.version })).rejects.toThrow(/member delete blocked|Failed query|blocked/i);
     expect(await store.getMemberById(member.id)).not.toBeNull();
     const after = readDenylist(stateDir);
     expect(after?.entries ?? []).toEqual([]);
@@ -184,5 +186,40 @@ describe("Space correctness: groups, members, projects, and title lookup", () =>
     );
     expect(workShadow.text).toContain("note-work-shadow");
     expect(workShadow.text).not.toContain(local.id);
+  });
+
+  it("rolls back the whole import when a later record uses a foreign-Space id", async () => {
+    const { db, store } = await currentStore();
+    await db.query(
+      `insert into spaces (id, name, slug, version)
+       values ('spc_work', 'Work', 'work', 1)
+       on conflict (id) do nothing`,
+    );
+    const foreign = await store.createNote({
+      id: "note-default-owned",
+      title: "Default owned",
+      body: "stay",
+      kind: "task",
+    });
+    await expect(runWithSpace("spc_work", () => store.importBoard([
+      {
+        id: "note-work-first",
+        title: "Should not land",
+        body: "partial",
+        updatedAt: new Date().toISOString(),
+      },
+      {
+        id: foreign.id,
+        title: "Hijack default id",
+        updatedAt: new Date().toISOString(),
+      },
+    ]))).rejects.toThrow(/record id already exists/i);
+    const leaked = await db.query<{ id: string }>("select id from board_notes where id = 'note-work-first'");
+    expect(leaked.rows).toHaveLength(0);
+    const kept = await db.query<{ title: string; space_id: string }>(
+      "select title, space_id from board_notes where id = $1",
+      [foreign.id],
+    );
+    expect(kept.rows[0]).toMatchObject({ title: "Default owned", space_id: "spc_default" });
   });
 });

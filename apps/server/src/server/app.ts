@@ -2,6 +2,7 @@ import { existsSync, mkdtempSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { extname, join, resolve } from "node:path";
 import { Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import { getCookie, setCookie, deleteCookie } from "hono/cookie";
 import {
   ApiKeyStore,
@@ -17,6 +18,11 @@ import {
   publicOriginFromRequest,
   backupDir,
   denylistMirrorWarning,
+  BackupManager,
+  BACKUP_UPLOAD_MAX_BYTES,
+  createBackupToolModule,
+  BackupError,
+  RestoreConflictError,
   flushMirrorQueue,
   prepareDatabase,
   resolveStateDir,
@@ -29,16 +35,51 @@ import {
   currentSpaceId,
   sha256Hex,
   timingSafeEqualStr,
+  authorizeScope,
+  restScopeFor,
+  ScopeError,
+  writeAdminAudit,
+  AdminStore,
+  boardHasExistingData,
+  ensureInstallMarkers,
+  registerAllowedHostFromUrl,
+  validateNewAdminPassword,
   type DbClient,
+  type KeyScope,
 } from "@open-mcp/core";
 import {
   createNotesToolModule,
   NOTES_MIGRATIONS,
+  ImportValidationError,
   NotesStore,
+  parseVersionValue,
+  applyCreateDefaults,
+  assertMoveAllowed,
+  assertNoteVisible,
+  noteVisible,
+  redactConflictPayload,
+  redactDeliveryPayloadJson,
+  redactNoteGraph,
+  redactVisibleNotes,
+  visibleNoteIds,
+  isVersionConflictError,
 } from "@open-mcp/tools-notes";
-import { AdminAuthLimiter, adminClientIp } from "./admin-rate-limit.js";
+import { AdminAuthLimiter, adminClientIp, socketRemoteAddress } from "./admin-rate-limit.js";
 import { loadConfig, type ServerConfig } from "./config.js";
 import { ChangeBus } from "./events.js";
+import { expectedVersionFrom, setEtag, storeError, versionConflict, versionRequired } from "./versions.js";
+import {
+  allowedOriginForHost,
+  buildAllowedOrigins,
+  cookieShouldBeSecure,
+  hasRegisteredPublicHost,
+  isLocalRequest,
+  isLoopbackAddress,
+  originAllowed,
+  originMatchesRequestHost,
+  requestHostHeader,
+  type AllowedOrigin,
+} from "./request-security.js";
 
 export interface OpenMcpAppInstance {
   app: Hono;
@@ -48,6 +89,9 @@ export interface OpenMcpAppInstance {
   notesStore: NotesStore;
   registry: McpToolRegistry;
   bus: ChangeBus;
+  adminStore: AdminStore;
+  hasUiPassword: boolean;
+  openAdminDisabled: boolean;
   close(): Promise<void>;
 }
 
@@ -115,10 +159,14 @@ export async function createOpenMcpApp(
       mirrorDir: process.env.OPEN_MCP_BACKUP_MIRROR_DIR,
     },
     globalWebhookUrl: config.globalWebhookUrl,
+    publicUrl: config.publicUrl,
     allowLanHttp: config.allowLanHttp,
     revokeGrandfatheredLanHttp: config.revokeGrandfatheredLanHttp,
     onChange: (event) => bus.emit(event.type, event.recordId, event.spaceId),
   });
+  const adminStore = new AdminStore(db);
+  await registerAllowedHostFromUrl(adminStore, config.publicUrl);
+  await ensureInstallMarkers(adminStore, await boardHasExistingData(db));
   if ((await notesStore.listMembers()).length === 0) {
     await notesStore.ensureOwnerMember({
       name: process.env.OPEN_MCP_OWNER_NAME?.trim() || "Owner",
@@ -127,8 +175,29 @@ export async function createOpenMcpApp(
     });
   }
 
+  const backups = new BackupManager({
+    db,
+    stateDir,
+    backupDir: backupDir(stateDir),
+    hookKey: config.hookSecret,
+    mirrorDir: process.env.OPEN_MCP_BACKUP_MIRROR_DIR,
+    restoreHooks: {
+      beginRestore: () => notesStore.beginBackupRestore(),
+      endRestore: async (spaceIds) => {
+        try {
+          for (const spaceId of spaceIds) {
+            await notesStore.afterBackupRestore(spaceId);
+          }
+        } finally {
+          notesStore.endBackupRestore();
+        }
+      },
+    },
+  });
+
   const registry = new McpToolRegistry();
-  registry.register(createNotesToolModule(notesStore));
+  registry.register(createNotesToolModule(notesStore, keyStore));
+  registry.register(createBackupToolModule(backups));
 
   const mcpHandler = createMcpHttpHandler({
     registry,
@@ -139,26 +208,75 @@ export async function createOpenMcpApp(
     serverVersion: "0.1.0",
     publicOrigin: config.publicUrl,
     staticToken: config.staticToken,
+    adminToken: config.adminToken || config.adminPassword,
     staticTokenSpace: config.mcpTokenSpace,
     allowQueryToken: config.allowQueryToken,
+    trustProxy: config.trustProxy,
   });
 
-  const adminSecret = config.adminToken || config.adminPassword || "";
-  const insecureOpenAdmin = Boolean(config.insecureOpenAdmin) && !adminSecret;
-  const adminLocked = !adminSecret && !insecureOpenAdmin;
-  const sessionToken = adminSecret ? sha256Hex(`open-mcp-session:${adminSecret}`) : "";
+  let hasUiPassword = await adminStore.hasUiPassword();
+  let openAdminDisabled = await adminStore.isOpenAdminDisabled();
+  let installKind = (await adminStore.getSetting("install_kind"))?.trim() || "fresh";
+  const persistedHosts = await adminStore.listAllowedHosts();
+  let allowedOrigins: AllowedOrigin[] = buildAllowedOrigins({
+    publicUrl: config.publicUrl,
+    allowedHostsEnv: config.allowedHosts,
+    persisted: persistedHosts,
+  });
+
+  async function refreshAdminState(): Promise<void> {
+    hasUiPassword = await adminStore.hasUiPassword();
+    openAdminDisabled = await adminStore.isOpenAdminDisabled();
+    installKind = (await adminStore.getSetting("install_kind"))?.trim() || installKind;
+    allowedOrigins = buildAllowedOrigins({
+      publicUrl: config.publicUrl,
+      allowedHostsEnv: config.allowedHosts,
+      persisted: await adminStore.listAllowedHosts(),
+    });
+  }
+
+  function hostAllowlistPending(): boolean {
+    if (installKind !== "upgrade") return false;
+    return !hasRegisteredPublicHost({
+      publicUrl: config.publicUrl,
+      allowedHostsEnv: config.allowedHosts,
+      persisted: allowedOrigins,
+    });
+  }
+
+  function passwordConfigured(): boolean {
+    return hasUiPassword || Boolean(config.adminPassword);
+  }
+
+  function insecureOpenAdminActive(): boolean {
+    return Boolean(config.insecureOpenAdmin) && !openAdminDisabled && !passwordConfigured();
+  }
+
+  function adminLockedNow(): boolean {
+    return !passwordConfigured() && !config.adminToken && !insecureOpenAdminActive();
+  }
+
   const loginLimiter = new AdminAuthLimiter({
     perIpMaxFailures: config.adminLoginMaxFailures ?? 10,
     globalMaxFailures: config.adminLoginGlobalMaxFailures ?? 30,
     windowMs: config.adminLoginWindowMs ?? 60_000,
   });
+  const setupCodeLimiter = new AdminAuthLimiter({
+    perIpMaxFailures: config.adminLoginMaxFailures ?? 10,
+    globalMaxFailures: config.adminLoginGlobalMaxFailures ?? 30,
+    windowMs: config.adminLoginWindowMs ?? 60_000,
+  });
 
-  function rateLimited(c: Parameters<Parameters<Hono["use"]>[1]>[0]) {
+  function rateLimited(c: Parameters<Parameters<Hono["use"]>[1]>[0], limiter = loginLimiter) {
     return c.json(
-      { error: "Too many login attempts. Try again later." },
+      { error: "Too many login attempts. Try again later.", code: "rate_limited" },
       429,
-      { "Retry-After": String(loginLimiter.retryAfterSec()) },
+      { "Retry-After": String(limiter.retryAfterSec()) },
     );
+  }
+
+  function clientIp(c: AdminContext): string {
+    return adminClientIp(c, Boolean(config.trustProxy));
   }
 
   function presentedAdminCredential(c: Parameters<Parameters<Hono["use"]>[1]>[0]): boolean {
@@ -168,18 +286,27 @@ export async function createOpenMcpApp(
     return Boolean(bearer || xAdmin);
   }
 
-  if (insecureOpenAdmin) {
+  if (insecureOpenAdminActive()) {
     console.warn(
       [
         "[open-mcp] WARNING: OPEN_MCP_INSECURE_OPEN_ADMIN is enabled.",
         "[open-mcp] The Board UI and admin API are open to anyone who can reach this port.",
         "[open-mcp] Docker, host.docker.internal, and reverse proxies such as Tailscale Serve can reach a loopback bind.",
-        "[open-mcp] Set ADMIN_PASSWORD or ADMIN_TOKEN and unset OPEN_MCP_INSECURE_OPEN_ADMIN.",
+        "[open-mcp] Set an admin password from the Board UI, or set ADMIN_PASSWORD, then unset OPEN_MCP_INSECURE_OPEN_ADMIN.",
       ].join("\n"),
     );
-  } else if (adminLocked) {
+  } else if (adminLockedNow()) {
     console.warn(
-      "[open-mcp] Admin UI and API are locked because ADMIN_PASSWORD and ADMIN_TOKEN are unset. Run pnpm run setup or set ADMIN_PASSWORD, then restart.",
+      "[open-mcp] Admin UI and API are locked because no UI password, ADMIN_PASSWORD, or ADMIN_TOKEN is set. Set a password locally, use a setup code, or run pnpm run setup.",
+    );
+  }
+  if (hostAllowlistPending()) {
+    console.warn(
+      [
+        "[open-mcp] WARNING: this upgrade has no registered Public URL or tailnet host.",
+        "[open-mcp] Host allowlist checks are off until a non-loopback host is registered.",
+        "[open-mcp] Run pnpm run setup -- --base-url https://<tailnet-host> or set OPEN_MCP_BASE_URL, then restart.",
+      ].join("\n"),
     );
   }
 
@@ -188,21 +315,59 @@ export async function createOpenMcpApp(
     return timingSafeEqualStr(sha256Hex(provided), sha256Hex(expected));
   }
 
-  function isAdminAuthorized(c: Parameters<Parameters<Hono["use"]>[1]>[0]): boolean {
-    if (insecureOpenAdmin) return true;
-    if (!adminSecret) return false;
+  type AdminContext = Parameters<Parameters<Hono["use"]>[1]>[0];
+
+  function machineCredential(c: AdminContext): string {
     const header = c.req.header("authorization") ?? "";
     const bearer = /^Bearer\s+(\S+)$/i.exec(header)?.[1] ?? "";
-    if (bearer && secretsMatch(bearer, adminSecret)) return true;
-    const xAdmin = c.req.header("x-admin-token") ?? "";
-    if (xAdmin && secretsMatch(xAdmin, adminSecret)) return true;
-    const cookie = getCookie(c, "omcp_admin") ?? "";
-    if (cookie && sessionToken && secretsMatch(cookie, sessionToken)) return true;
+    return bearer || (c.req.header("x-admin-token") ?? "");
+  }
+
+  function presentedApiKeyToken(c: AdminContext): string {
+    const presented = machineCredential(c);
+    if (presented.startsWith("omcp_")) return presented;
+    const headerKey = (c.req.header("x-api-key") ?? "").trim();
+    if (headerKey.startsWith("omcp_")) return headerKey;
+    return "";
+  }
+
+  function machineAuthorized(c: AdminContext): boolean {
+    const presented = machineCredential(c);
+    if (!presented) return false;
+    if (config.adminToken && secretsMatch(presented, config.adminToken)) return true;
+    // Existing installs and tests still send ADMIN_PASSWORD as a machine bearer.
+    if (!hasUiPassword && config.adminPassword && secretsMatch(presented, config.adminPassword)) return true;
     return false;
   }
 
   function notFound(c: Parameters<Parameters<Hono["use"]>[1]>[0]) {
     return c.json({ error: "not_found", code: "not_found" }, 404);
+  }
+
+  async function noteInSpace(id: string) {
+    return notesStore.getNoteById(id);
+  }
+
+  async function foreignNoteRefs(body: Record<string, unknown>): Promise<boolean> {
+    const refs = [
+      body.assignedToId ?? body.assigned_to_id,
+      body.assignedTo ?? body.assigned_to,
+      body.callerId ?? body.caller_id,
+      body.caller,
+    ]
+      .map((value) => (value == null ? "" : String(value).trim()))
+      .filter(Boolean);
+    const watch = body.watchList ?? body.watch_list;
+    if (Array.isArray(watch)) refs.push(...watch.map((value) => String(value).trim()).filter(Boolean));
+    for (const ref of refs) {
+      if (!(await notesStore.findMember(ref))) return true;
+    }
+    const claimed = body.claimedBy ?? body.claimed_by;
+    if (claimed != null && String(claimed).trim()) {
+      const value = String(claimed).trim();
+      if (!(await notesStore.findMember(value)) && (await notesStore.memberExistsAnywhere(value))) return true;
+    }
+    return false;
   }
 
   function routeError(
@@ -212,12 +377,31 @@ export async function createOpenMcpApp(
     status: 400 | 404 = 400,
   ) {
     const message = err instanceof Error ? err.message : fallback;
+    if (err instanceof ScopeError) return c.json(err.toRestBody(), err.status as 403 | 404);
     if (/not found|foreign key|violates foreign key/i.test(message)) return notFound(c);
     return c.json({ error: message }, status);
   }
 
-  function adminDenied(c: Parameters<Parameters<Hono["use"]>[1]>[0]) {
-    if (adminLocked) {
+  async function sessionFromRequest(c: AdminContext) {
+    const cookie = getCookie(c, "omcp_admin") ?? "";
+    if (!cookie) return null;
+    return adminStore.findValidSession(cookie);
+  }
+
+  async function isAdminAuthorized(c: AdminContext): Promise<boolean> {
+    await refreshAdminState();
+    // A presented MCP key is never an admin credential, including when open admin is on.
+    if (presentedApiKeyToken(c)) return false;
+    if (machineCredential(c)) {
+      // A presented machine credential must be valid. Do not fall through to the cookie.
+      return machineAuthorized(c);
+    }
+    if (insecureOpenAdminActive()) return true;
+    return Boolean(await sessionFromRequest(c));
+  }
+
+  function adminDenied(c: AdminContext) {
+    if (adminLockedNow()) {
       return c.json({
         error: "Admin is locked",
         message: "Set ADMIN_PASSWORD or ADMIN_TOKEN, or re-run pnpm run setup, then restart the server.",
@@ -226,19 +410,117 @@ export async function createOpenMcpApp(
     return c.json({ error: "Unauthorized" }, 401);
   }
 
+  function currentHost(c: AdminContext): string {
+    const headerHost = requestHostHeader(
+      (name) => c.req.header(name),
+      Boolean(config.trustProxy),
+      socketRemoteAddress(c),
+    );
+    if (headerHost) return headerHost;
+    try {
+      return new URL(c.req.url).host;
+    } catch {
+      return "";
+    }
+  }
+
+  function localRequest(c: AdminContext): boolean {
+    return isLocalRequest({
+      socketAddress: socketRemoteAddress(c),
+      hostHeader: c.req.header("host"),
+      header: (name) => c.req.header(name),
+    });
+  }
+
+  function cookieOptions(c: AdminContext, maxAge: number) {
+    return {
+      httpOnly: true,
+      sameSite: "Lax" as const,
+      path: "/",
+      maxAge,
+      secure: cookieShouldBeSecure(currentHost(c), allowedOrigins, { allowUnlistedHost: hostAllowlistPending() }),
+    };
+  }
+
+  async function verifyLoginPassword(password: string): Promise<boolean> {
+    await refreshAdminState();
+    if (hasUiPassword) return adminStore.verifyUiPassword(password);
+    if (config.adminPassword) return secretsMatch(password, config.adminPassword);
+    return false;
+  }
+
+  async function issueSession(c: AdminContext): Promise<void> {
+    const session = await adminStore.createSession({
+      userAgent: c.req.header("user-agent") ?? "",
+      ttlMs: config.adminSessionTtlMs,
+    });
+    setCookie(c, "omcp_admin", session.token, cookieOptions(c, Math.floor((config.adminSessionTtlMs ?? 14 * 24 * 60 * 60 * 1000) / 1000)));
+  }
+
   const app = new Hono();
+
+  app.use("*", async (c, next) => {
+    await refreshAdminState();
+    const host = currentHost(c);
+    if (!hostAllowlistPending() && !allowedOriginForHost(host, allowedOrigins)) {
+      return c.json({ error: "Host not allowed.", code: "host_not_allowed" }, 400);
+    }
+    if (config.trustProxy && isLoopbackAddress(socketRemoteAddress(c))) {
+      const forwardedHost = c.req.header("x-forwarded-host");
+      if (!hostAllowlistPending() && forwardedHost && !allowedOriginForHost(forwardedHost, allowedOrigins)) {
+        return c.json({ error: "Host not allowed.", code: "host_not_allowed" }, 400);
+      }
+    }
+    await next();
+  });
+
+  app.use("*", async (c, next) => {
+    const method = c.req.method.toUpperCase();
+    if (method === "GET" || method === "HEAD" || method === "OPTIONS") {
+      await next();
+      return;
+    }
+    const path = c.req.path;
+    if (path === "/oauth/token" || path === "/oauth/register" || path === "/mcp") {
+      await next();
+      return;
+    }
+    await refreshAdminState();
+    const cookie = getCookie(c, "omcp_admin") ?? "";
+    const cookieSession = cookie ? await adminStore.findValidSession(cookie) : null;
+    // Skip Origin only for a verified machine credential with no session cookie.
+    // A dummy Authorization header must not bypass CSRF on a cookie session.
+    if (machineAuthorized(c) && !cookieSession) {
+      await next();
+      return;
+    }
+    const presentedKey = machineCredential(c);
+    if (presentedKey.startsWith("omcp_") && !cookieSession && await keyStore.verifyToken(presentedKey)) {
+      await next();
+      return;
+    }
+    const origin = c.req.header("origin");
+    const host = currentHost(c);
+    const originOk = hostAllowlistPending()
+      ? originMatchesRequestHost(origin, host)
+      : originAllowed(origin, host, allowedOrigins);
+    if (!originOk) {
+      return c.json({ error: "Origin not allowed.", code: "origin_not_allowed" }, 403);
+    }
+    await next();
+  });
 
   // ---- MCP Endpoint ----
   app.all("/mcp", (c) => mcpHandler(c.req.raw));
 
   // ---- OAuth 2.1 + PKCE Discovery & Endpoints ----
   app.get("/.well-known/oauth-protected-resource", (c) => {
-    const origin = publicOriginFromRequest(c.req.raw, config.publicUrl);
+    const origin = publicOriginFromRequest(c.req.raw, config.publicUrl, Boolean(config.trustProxy));
     return c.json(protectedResourceMetadata(origin), 200, mcpCorsHeaders());
   });
 
   app.get("/.well-known/oauth-authorization-server", (c) => {
-    const origin = publicOriginFromRequest(c.req.raw, config.publicUrl);
+    const origin = publicOriginFromRequest(c.req.raw, config.publicUrl, Boolean(config.trustProxy));
     return c.json(authorizationServerMetadata(origin), 200, mcpCorsHeaders());
   });
 
@@ -305,7 +587,7 @@ button{background:#2563eb;color:#fff;border:none;font-weight:600;cursor:pointer}
 <input type="hidden" name="code_challenge" value="${escapeHtml(codeChallenge)}" />
 <label>Space<select name="space"><option value="spc_default">Default</option>${(await listSpaces(db)).filter((space) => space.id !== DEFAULT_SPACE_ID).map((space) => `<option value="${escapeHtml(space.id)}">${escapeHtml(space.name)}</option>`).join("")}</select></label>
 <label>Label / User ID<input name="user_id" value="workspace-user" required /></label>
-${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name="password" required /></label>' : ""}
+${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="password" name="password" required /></label>' : ""}
 <button type="submit">Approve Access</button>
 </form></div></body></html>`;
     return c.html(html);
@@ -323,13 +605,13 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       }
     }
 
-    if (adminLocked) {
-      return c.text("Admin is locked. Set ADMIN_PASSWORD or ADMIN_TOKEN, then restart.", 403);
+    if (adminLockedNow()) {
+      return c.text("Admin is locked. Set an admin password, then retry.", 403);
     }
-    if (adminSecret) {
-      const ip = adminClientIp(c, Boolean(config.trustProxy));
+    if (passwordConfigured()) {
+      const ip = clientIp(c);
       const pass = body.password ?? "";
-      const passwordOk = Boolean(pass) && secretsMatch(pass, adminSecret);
+      const passwordOk = Boolean(pass) && await verifyLoginPassword(pass);
       // Password attempts stay throttled even when the password is correct, so a lockout is not an oracle.
       if (loginLimiter.isLimited(ip)) {
         if (!passwordOk) loginLimiter.recordFailure(ip);
@@ -339,8 +621,17 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       }
       if (!passwordOk) {
         loginLimiter.recordFailure(ip);
+        await adminStore.recordAudit({
+          actorType: "admin_session",
+          actorLabel: "admin",
+          action: "login_failure",
+          entityType: "oauth",
+          summary: "OAuth authorize password failed.",
+        });
         return c.text("Unauthorized", 401);
       }
+    } else if (presentedApiKeyToken(c) || (!(await isAdminAuthorized(c)) && !insecureOpenAdminActive())) {
+      return c.text("Unauthorized", 401);
     }
 
     try {
@@ -403,18 +694,32 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
     }),
   );
 
-  app.get("/api/config", (c) => {
-    const origin = publicOriginFromRequest(c.req.raw, config.publicUrl);
+  app.get("/api/config", async (c) => {
+    await refreshAdminState();
+    const origin = publicOriginFromRequest(c.req.raw, config.publicUrl, Boolean(config.trustProxy));
+    const grant = await adminStore.findValidGrant(getCookie(c, "omcp_setup") ?? "");
+    const local = localRequest(c);
+    const locked = adminLockedNow();
     return c.json({
       serverName: config.serverName,
       appName: config.appName,
       publicUrl: origin,
       mcpUrl: `${origin}/mcp`,
       driver: db.driver,
-      authRequired: Boolean(adminSecret) || adminLocked,
-      authenticated: isAdminAuthorized(c),
-      adminLocked,
-      insecureOpenAdmin,
+      authRequired: passwordConfigured() || locked,
+      authenticated: await isAdminAuthorized(c),
+      adminLocked: locked,
+      insecureOpenAdmin: insecureOpenAdminActive(),
+      hasUiPassword,
+      passwordConfigured: passwordConfigured(),
+      openAdminDisabled,
+      localRequest: local,
+      setupCodeRequired: locked && !local,
+      canSetPassword: !passwordConfigured() && (local || insecureOpenAdminActive() || Boolean(grant)),
+      hostAllowlistPending: hostAllowlistPending(),
+      hostAllowlistWarning: hostAllowlistPending()
+        ? "Register the tailnet or Public URL host before phones can rely on the Host allowlist. Until then Board accepts any Host on this upgrade."
+        : "",
       defaultProject: config.defaultProject,
       toolCount: registry.listDescriptors().length,
       modules: registry.listModules().map((m) => ({
@@ -427,16 +732,16 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
   });
 
   app.post("/api/auth/login", async (c) => {
-    if (adminLocked) {
+    await refreshAdminState();
+    if (adminLockedNow() || !passwordConfigured()) {
       return c.json({
         error: "Admin is locked",
-        message: "Set ADMIN_PASSWORD or ADMIN_TOKEN, or re-run pnpm run setup, then restart the server.",
+        message: "Set an admin password from a local request or with a setup code.",
       }, 403);
     }
-    if (!adminSecret) return c.json({ ok: true });
-    const ip = adminClientIp(c, Boolean(config.trustProxy));
+    const ip = clientIp(c);
     const body = (await c.req.json().catch(() => ({}))) as { password?: string };
-    const passwordOk = Boolean(body.password) && secretsMatch(body.password ?? "", adminSecret);
+    const passwordOk = Boolean(body.password) && await verifyLoginPassword(body.password ?? "");
     // A correct password during lockout still returns 429, so login is not an oracle.
     // Recovery is an existing session cookie or ADMIN_TOKEN on admin routes.
     if (loginLimiter.isLimited(ip)) {
@@ -445,39 +750,153 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
     }
     if (!passwordOk) {
       loginLimiter.recordFailure(ip);
+      await adminStore.recordAudit({
+        actorType: "admin_session",
+        actorLabel: "admin",
+        action: "login_failure",
+        entityType: "session",
+        summary: "Admin login failed.",
+      });
       return c.json({ error: "Invalid credentials" }, 401);
     }
-    setCookie(c, "omcp_admin", sessionToken, {
-      httpOnly: true,
-      sameSite: "Lax",
-      path: "/",
-      maxAge: 60 * 60 * 24 * 14,
+    await issueSession(c);
+    await adminStore.recordAudit({
+      actorType: "admin_session",
+      actorLabel: "admin",
+      action: "login",
+      entityType: "session",
+      summary: "Admin signed in.",
     });
     return c.json({ ok: true });
   });
 
-  app.post("/api/auth/logout", (c) => {
+  app.post("/api/auth/logout", async (c) => {
+    const cookie = getCookie(c, "omcp_admin") ?? "";
+    if (cookie) await adminStore.deleteSessionByToken(cookie);
     deleteCookie(c, "omcp_admin", { path: "/" });
+    await adminStore.recordAudit({
+      actorType: "admin_session",
+      actorLabel: "admin",
+      action: "logout",
+      entityType: "session",
+      summary: "Admin signed out.",
+    });
     return c.json({ ok: true });
   });
 
+  app.post("/api/auth/setup-code", async (c) => {
+    await refreshAdminState();
+    if (passwordConfigured()) {
+      return c.json({ error: "An admin password is already configured." }, 400);
+    }
+    const ip = clientIp(c);
+    const body = (await c.req.json().catch(() => ({}))) as { code?: string };
+    if (setupCodeLimiter.isLimited(ip)) {
+      setupCodeLimiter.recordFailure(ip);
+      return rateLimited(c, setupCodeLimiter);
+    }
+    const grant = await adminStore.consumeSetupCode(body.code ?? "");
+    if (!grant) {
+      setupCodeLimiter.recordFailure(ip);
+      return c.json({ error: "Invalid or expired setup code." }, 401);
+    }
+    setCookie(c, "omcp_setup", grant.grantToken, cookieOptions(c, 10 * 60));
+    return c.json({ ok: true });
+  });
+
+  app.post("/api/auth/password", async (c) => {
+    await refreshAdminState();
+    const body = (await c.req.json().catch(() => ({}))) as {
+      password?: string;
+      confirm?: string;
+      currentPassword?: string;
+    };
+    const password = body.password ?? "";
+    const confirm = body.confirm ?? "";
+    const validation = validateNewAdminPassword(password, confirm);
+    if (validation) return c.json({ error: validation }, 400);
+
+    const session = await sessionFromRequest(c);
+    if (passwordConfigured() && (hasUiPassword || config.adminPassword)) {
+      if (!session) return c.json({ error: "Unauthorized" }, 401);
+      const currentOk = await verifyLoginPassword(body.currentPassword ?? "");
+      if (!currentOk) return c.json({ error: "Invalid credentials" }, 401);
+      await adminStore.changePassword({ currentSessionId: session.id, newPassword: password });
+      await refreshAdminState();
+      await adminStore.recordAudit({
+        actorType: "admin_session",
+        actorId: session.id,
+        actorLabel: "admin",
+        action: "password_change",
+        entityType: "admin_password",
+        summary: "Admin password changed. Other sessions were signed out.",
+      });
+      return c.json({ ok: true });
+    }
+
+    const grantToken = getCookie(c, "omcp_setup") ?? "";
+    const grant = await adminStore.findValidGrant(grantToken);
+    const allowed = localRequest(c) || insecureOpenAdminActive() || Boolean(grant);
+    if (!allowed) {
+      return c.json({ error: "A local request, open admin, or a setup-code grant is required to set the first password." }, 403);
+    }
+    try {
+      const saved = await adminStore.saveFirstPassword({
+        password,
+        grantToken: grant ? grantToken : undefined,
+        userAgent: c.req.header("user-agent") ?? "",
+        sessionTtlMs: config.adminSessionTtlMs,
+      });
+      await refreshAdminState();
+      setCookie(c, "omcp_admin", saved.sessionToken, cookieOptions(c, Math.floor((config.adminSessionTtlMs ?? 14 * 24 * 60 * 60 * 1000) / 1000)));
+      deleteCookie(c, "omcp_setup", { path: "/" });
+      await adminStore.recordAudit({
+        actorType: "admin_session",
+        actorId: saved.sessionId,
+        actorLabel: "admin",
+        action: "password_set",
+        entityType: "admin_password",
+        summary: "Admin password set. Open admin is disabled.",
+      });
+      return c.json({ ok: true });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Failed to save password" }, 400);
+    }
+  });
+
   // ---- Admin API Guard ----
-  // Public: /api/health, /api/config, /api/auth/login, /api/auth/logout.
-  // Every other /api route, including SSE, settings, hooks, keys, directory, and delivery replay, requires admin.
+  // Public: /api/health, /api/config, login, logout, setup-code, and first password set.
   app.use("/api/*", async (c, next) => {
     const path = c.req.path;
-    if (path === "/api/health" || path === "/api/config" || path === "/api/auth/login" || path === "/api/auth/logout") {
+    if (
+      path === "/api/health" ||
+      path === "/api/config" ||
+      path === "/api/auth/login" ||
+      path === "/api/auth/logout" ||
+      path === "/api/auth/setup-code" ||
+      path === "/api/auth/password"
+    ) {
       await next();
       return;
     }
     // Validate the session cookie or admin token before the limiter.
     // A valid credential keeps working during a lockout and is not counted as a failure.
-    if (isAdminAuthorized(c)) {
+    if (await isAdminAuthorized(c)) {
       await next();
       return;
     }
-    if (!adminLocked && presentedAdminCredential(c)) {
-      const ip = adminClientIp(c, Boolean(config.trustProxy));
+    const presented = presentedApiKeyToken(c);
+    if (presented) {
+      const key = await keyStore.verifyToken(presented);
+      if (key) {
+        (c as unknown as { set: (k: string, v: unknown) => void }).set("apiKey", key);
+        await next();
+        return;
+      }
+      return c.json({ error: "Unauthorized" }, 401);
+    }
+    if (!adminLockedNow() && presentedAdminCredential(c)) {
+      const ip = clientIp(c);
       if (loginLimiter.isLimited(ip)) {
         loginLimiter.recordFailure(ip);
         return rateLimited(c);
@@ -495,7 +914,8 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       await next();
       return;
     }
-    const header = c.req.header("x-open-mcp-space")?.trim() || DEFAULT_SPACE_ID;
+    const key = (c as unknown as { get: (k: string) => unknown }).get("apiKey") as { spaceId?: string } | undefined;
+    const header = key?.spaceId || c.req.header("x-open-mcp-space")?.trim() || DEFAULT_SPACE_ID;
     if (header === "board") {
       return c.json({ error: "not_found", code: "not_found" }, 404);
     }
@@ -507,14 +927,180 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
     });
   });
 
+  app.use("/api/*", async (c, next) => {
+    const path = c.req.path;
+    if (path === "/api/health" || path === "/api/config" || path === "/api/auth/login" || path === "/api/auth/logout") {
+      await next();
+      return;
+    }
+    const key = (c as unknown as { get: (k: string) => unknown }).get("apiKey") as {
+      access?: "read" | "write";
+      projectIds?: string[];
+      labelNames?: string[];
+      restrictionMode?: "open" | "deny_all";
+      spaceId?: string;
+    } | undefined;
+    if (!key) {
+      await next();
+      return;
+    }
+    try {
+      authorizeScope({
+        required: restScopeFor(c.req.method, path),
+        admin: false,
+        key: {
+          access: key.access === "read" ? "read" : "write",
+          projectIds: key.projectIds ?? [],
+          labelNames: key.labelNames ?? [],
+          restrictionMode: key.restrictionMode === "deny_all" ? "deny_all" : "open",
+          spaceId: key.spaceId || DEFAULT_SPACE_ID,
+        },
+      });
+    } catch (err) {
+      if (err instanceof ScopeError) return c.json(err.toRestBody(), err.status as 403);
+      throw err;
+    }
+    await next();
+  });
+
+  function keyScopeOf(key: {
+    access?: "read" | "write";
+    projectIds?: string[];
+    labelNames?: string[];
+    restrictionMode?: "open" | "deny_all";
+    spaceId?: string;
+  } | undefined): KeyScope | null {
+    if (!key) return null;
+    return {
+      access: key.access === "read" ? "read" : "write",
+      projectIds: key.projectIds ?? [],
+      labelNames: key.labelNames ?? [],
+      restrictionMode: key.restrictionMode === "deny_all" ? "deny_all" : "open",
+      spaceId: key.spaceId || DEFAULT_SPACE_ID,
+    };
+  }
+
+  async function visibleNote(c: { get: (key: string) => unknown }, id: string) {
+    const note = await notesStore.getNoteById(id);
+    const key = (c as unknown as { get: (k: string) => unknown }).get("apiKey") as Parameters<typeof keyScopeOf>[0];
+    if (!key) return note;
+    const projects = await notesStore.listProjects(true);
+    try {
+      return assertNoteVisible(note, keyScopeOf(key), projects);
+    } catch {
+      return null;
+    }
+  }
+
+  async function requireVisibleRefs(c: { get: (key: string) => unknown }, ids: Array<string | undefined>) {
+    for (const raw of ids) {
+      const id = String(raw ?? "").trim();
+      if (!id) continue;
+      if (!(await visibleNote(c, id))) return false;
+    }
+    return true;
+  }
+
+  async function redactConflictForRequest(c: { get: (key: string) => unknown }, current: unknown) {
+    const key = (c as unknown as { get: (k: string) => unknown }).get("apiKey") as Parameters<typeof keyScopeOf>[0];
+    if (!key) return current;
+    const scope = keyScopeOf(key);
+    const projects = await notesStore.listProjects(true);
+    const all = await notesStore.listAllNotes(true);
+    return redactConflictPayload(current, scope, projects, all);
+  }
+
+  async function scopedStoreError(
+    c: Parameters<typeof storeError>[0],
+    err: unknown,
+    fallback: string,
+    status: 400 | 404 = 400,
+  ) {
+    if (isVersionConflictError(err)) {
+      return versionConflict(c, await redactConflictForRequest(c, err.current));
+    }
+    return storeError(c, err, fallback, status);
+  }
+
+  async function redactDeliveriesForRequest(
+    c: { get: (key: string) => unknown },
+    deliveries: Awaited<ReturnType<NotesStore["listDeliveries"]>>,
+  ) {
+    const key = (c as unknown as { get: (k: string) => unknown }).get("apiKey") as Parameters<typeof keyScopeOf>[0];
+    if (!key) return deliveries;
+    const scope = keyScopeOf(key);
+    const projects = await notesStore.listProjects(true);
+    const all = await notesStore.listAllNotes(true);
+    return deliveries.map((delivery) => ({
+      ...delivery,
+      payloadJson: redactDeliveryPayloadJson(delivery.payloadJson, scope, projects, all),
+    }));
+  }
+
+  async function scopedNote(c: { get: (key: string) => unknown }, note: Awaited<ReturnType<NotesStore["getNoteById"]>>) {
+    if (!note) return note;
+    const key = (c as unknown as { get: (k: string) => unknown }).get("apiKey") as Parameters<typeof keyScopeOf>[0];
+    if (!key) return note;
+    const scope = keyScopeOf(key);
+    const projects = await notesStore.listProjects(true);
+    const all = await notesStore.listAllNotes(true);
+    return redactNoteGraph(note, visibleNoteIds(all, scope, projects), all);
+  }
+
   app.get("/api/spaces", async (c) => c.json({ spaces: await listSpaces(db), addSpaceEnabled: false }));
 
   app.post("/api/spaces", (c) =>
     c.json({ error: "Add Space stays disabled until the v2 screens land.", code: "add_space_disabled" }, 403),
   );
 
+  app.use("/api/*", async (c, next) => {
+    await next();
+    const method = c.req.method.toUpperCase();
+    if (method === "GET" || method === "HEAD" || method === "OPTIONS") return;
+    if (!insecureOpenAdminActive()) return;
+    if (c.res.status >= 400) return;
+    await adminStore.recordAudit({
+      actorType: "admin_session",
+      actorLabel: "open-admin",
+      action: "open_admin_mutation",
+      entityType: "http",
+      entityId: c.req.path,
+      summary: `Open-admin ${method} ${c.req.path}`,
+    });
+  });
+
+  app.get("/api/sessions", async (c) => {
+    const sessions = await adminStore.listSessions();
+    const current = await sessionFromRequest(c);
+    return c.json({
+      sessions: sessions.map((session) => ({
+        ...session,
+        current: session.id === current?.id,
+      })),
+    });
+  });
+
+  app.delete("/api/sessions", async (c) => {
+    await adminStore.deleteAllSessions();
+    deleteCookie(c, "omcp_admin", { path: "/" });
+    await adminStore.recordAudit({
+      actorType: "admin_session",
+      actorLabel: "admin",
+      action: "logout",
+      entityType: "session",
+      summary: "Admin signed out every device.",
+    });
+    return c.json({ ok: true });
+  });
+
+  app.delete("/api/sessions/:id", async (c) => {
+    await adminStore.deleteSessionById(c.req.param("id"));
+    return c.json({ ok: true });
+  });
+
   app.get("/api/events", async (c) => {
-    const requested = c.req.header("x-open-mcp-space")?.trim() || DEFAULT_SPACE_ID;
+    const key = (c as unknown as { get: (k: string) => unknown }).get("apiKey") as { spaceId?: string } | undefined;
+    const requested = key?.spaceId || c.req.header("x-open-mcp-space")?.trim() || DEFAULT_SPACE_ID;
     const space = await resolveSpaceRef(db, requested);
     if (!space) return c.json({ error: "not_found", code: "not_found" }, 404);
     const spaceId = space.id;
@@ -527,9 +1113,25 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
           controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`));
         };
         send({ type: "hello", at: new Date().toISOString() }, "hello");
+        const scope = keyScopeOf((c as unknown as { get: (k: string) => unknown }).get("apiKey") as Parameters<typeof keyScopeOf>[0]);
         unsubscribe = bus.subscribe((change) => {
           if (!change.spaceId || change.spaceId !== spaceId) return;
-          send(change, change.type);
+          if (!scope) {
+            send(change, change.type);
+            return;
+          }
+          if (!change.recordId) {
+            if (scope.restrictionMode === "deny_all" || scope.projectIds.length > 0 || scope.labelNames.length > 0) return;
+            send(change, change.type);
+            return;
+          }
+          void runWithSpace(spaceId, async () => {
+            const note = await notesStore.getNoteById(change.recordId!);
+            if (!note) return;
+            const projects = await notesStore.listProjects(true);
+            if (!noteVisible(note, scope, projects)) return;
+            send(change, change.type);
+          }).catch(() => undefined);
         });
         heartbeat = setInterval(() => {
           try {
@@ -566,25 +1168,47 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
   // ---- Board API ----
   app.get("/api/board", async (c) => {
     const includeTrashed = c.req.query("includeTrashed") === "true";
-    const [notes, projects, groups, members] = await Promise.all([
+    const [allNotes, projects, groups, members] = await Promise.all([
       notesStore.listAllNotes(includeTrashed),
       notesStore.listProjects(true),
       notesStore.listGroups(),
       notesStore.listMembers(),
     ]);
-    return c.json({ notes, projects, groups, members });
+    const scope = keyScopeOf((c as unknown as { get: (k: string) => unknown }).get("apiKey") as Parameters<typeof keyScopeOf>[0]);
+    const notes = redactVisibleNotes(allNotes, scope, projects);
+    const visibleProjects = scope?.projectIds.length
+      ? projects.filter((project) => scope.projectIds.includes(project.id))
+      : scope?.restrictionMode === "deny_all"
+        ? []
+        : projects;
+    return c.json({ notes, projects: visibleProjects, groups, members });
   });
 
   app.post("/api/board", async (c) => {
     try {
       const body = (await c.req.json()) as Record<string, unknown>;
+      const scope = keyScopeOf((c as unknown as { get: (k: string) => unknown }).get("apiKey") as Parameters<typeof keyScopeOf>[0]);
+      const projects = await notesStore.listProjects(true);
+      const defaults = applyCreateDefaults(
+        scope,
+        {
+          project: body.project ? String(body.project) : undefined,
+          tags: Array.isArray(body.tags) ? body.tags.map(String) : undefined,
+        },
+        projects,
+      );
+      const parentRef = body.parentId !== undefined ? String(body.parentId ?? "") : body.parent_id !== undefined ? String(body.parent_id ?? "") : "";
+      const relatedRefs = Array.isArray(body.relatedTo) ? body.relatedTo.map(String) : Array.isArray(body.related_to) ? body.related_to.map(String) : [];
+      const blockedRefs = Array.isArray(body.blockedBy) ? body.blockedBy.map(String) : Array.isArray(body.blocked_by) ? body.blocked_by.map(String) : [];
+      if (!(await requireVisibleRefs(c, [parentRef, ...relatedRefs, ...blockedRefs]))) return notFound(c);
       const note = await notesStore.createNote({
+        scopeGuard: scope ? (next) => assertMoveAllowed(scope, next, projects) : undefined,
         title: String(body.title ?? ""),
         body: String(body.body ?? ""),
-        project: body.project ? String(body.project) : undefined,
+        project: defaults.project ?? (body.project ? String(body.project) : undefined),
         folder: body.folder ? String(body.folder) : undefined,
         source: body.source ? String(body.source) : "web-ui",
-        tags: Array.isArray(body.tags) ? body.tags.map(String) : undefined,
+        tags: defaults.tags ?? (Array.isArray(body.tags) ? body.tags.map(String) : undefined),
         kind: body.kind === "handoff" || body.kind === "task" ? body.kind : "note",
         audience: body.audience ? String(body.audience) : body.for ? String(body.for) : undefined,
         priority: body.priority ? String(body.priority) : undefined,
@@ -612,7 +1236,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
         blockedBy: Array.isArray(body.blockedBy) ? body.blockedBy.map(String) : Array.isArray(body.blocked_by) ? body.blocked_by.map(String) : undefined,
         relatedTo: Array.isArray(body.relatedTo) ? body.relatedTo.map(String) : Array.isArray(body.related_to) ? body.related_to.map(String) : undefined,
       });
-      return c.json({ note }, 201);
+      return c.json({ note: await scopedNote(c, note) }, 201);
     } catch (err) {
       return routeError(c, err, "Failed to create note");
     }
@@ -621,8 +1245,25 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
   app.patch("/api/board/:id", async (c) => {
     try {
       const id = c.req.param("id");
+      const existing = await visibleNote(c, id);
+      if (!existing) return notFound(c);
       const body = (await c.req.json()) as Record<string, unknown>;
+      if (await foreignNoteRefs(body)) return notFound(c);
+      const scope = keyScopeOf((c as unknown as { get: (k: string) => unknown }).get("apiKey") as Parameters<typeof keyScopeOf>[0]);
+      const projects = await notesStore.listProjects(true);
+      const parentRef = body.parentId !== undefined || body.parent_id !== undefined ? String(body.parentId ?? body.parent_id ?? "") : "";
+      const relatedRefs = body.relatedTo !== undefined || body.related_to !== undefined
+        ? (Array.isArray(body.relatedTo) ? body.relatedTo.map(String) : Array.isArray(body.related_to) ? body.related_to.map(String) : [])
+        : [];
+      const blockedRefs = body.blockedBy !== undefined || body.blocked_by !== undefined
+        ? (Array.isArray(body.blockedBy) ? body.blockedBy.map(String) : Array.isArray(body.blocked_by) ? body.blocked_by.map(String) : [])
+        : [];
+      if (!(await requireVisibleRefs(c, [parentRef, ...relatedRefs, ...blockedRefs]))) return notFound(c);
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
       const note = await notesStore.updateNote(id, {
+        expectedVersion,
+        scopeGuard: scope ? (next) => assertMoveAllowed(scope, next, projects) : undefined,
         ...(body.title !== undefined ? { title: String(body.title) } : {}),
         ...(body.body !== undefined ? { body: String(body.body) } : {}),
         ...(body.project !== undefined ? { project: String(body.project) } : {}),
@@ -683,35 +1324,48 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
         actor: body.actor ? String(body.actor) : undefined,
         actorHandle: body.actorHandle ? String(body.actorHandle) : body.actor_handle ? String(body.actor_handle) : undefined,
       });
-      return c.json({ note });
+      setEtag(c, note.version);
+      return c.json({ note: await scopedNote(c, note) });
     } catch (err) {
-      return routeError(c, err, "Failed to update note");
+      return scopedStoreError(c, err, "Failed to update note");
     }
   });
 
   app.post("/api/board/:id/trash", async (c) => {
     try {
+      const existing = await visibleNote(c, c.req.param("id"));
+      if (!existing) return notFound(c);
       const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!(await noteInSpace(c.req.param("id")))) return notFound(c);
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
       const note = await notesStore.trashNote(c.req.param("id"), {
+        expectedVersion,
         actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
         actor: body.actor ? String(body.actor) : undefined,
       });
-      return c.json({ note });
+      return c.json({ note: await scopedNote(c, note) });
     } catch (err) {
-      return routeError(c, err, "Not found", 404);
+      return scopedStoreError(c, err, "Not found", 404);
     }
   });
 
   app.post("/api/board/:id/restore", async (c) => {
     try {
+      const existing = await visibleNote(c, c.req.param("id"));
+      if (!existing) return notFound(c);
       const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!(await noteInSpace(c.req.param("id")))) return notFound(c);
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
       const note = await notesStore.restoreNote(c.req.param("id"), {
+        expectedVersion,
         actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
         actor: body.actor ? String(body.actor) : undefined,
       });
-      return c.json({ note });
+      return c.json({ note: await scopedNote(c, note) });
     } catch (err) {
-      return routeError(c, err, "Not found", 404);
+      return scopedStoreError(c, err, "Not found", 404);
     }
   });
 
@@ -724,34 +1378,66 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
     try {
       const body = (await c.req.json()) as { notes?: Record<string, unknown>[] };
       const result = await notesStore.importBoard(Array.isArray(body.notes) ? body.notes : []);
-      return c.json(result);
+      return c.json(await redactConflictForRequest(c, result));
     } catch (err) {
-      const message = err instanceof Error ? err.message : "Import failed";
-      if (/duplicate key|unique constraint|23505|already exists/i.test(message)) {
-        return c.json({ error: "record id already exists" }, 409);
+      if (err instanceof ImportValidationError && err.code === "import_id_exists") {
+        return c.json({ error: err.code, code: err.code, message: err.message }, 409);
       }
-      if (/not found|foreign key|violates|constraint|sql/i.test(message)) {
-        if (/not found|foreign key|violates/i.test(message)) return notFound(c);
-        return c.json({ error: "Import failed" }, 400);
+      if (err instanceof ImportValidationError && err.code === "import_member_not_found") {
+        return notFound(c);
       }
-      return c.json({ error: message }, 400);
+      if (err instanceof ImportValidationError && err.code !== "import_failed") {
+        return c.json({ error: err.code, code: err.code, message: err.message }, 400);
+      }
+      console.error("[open-mcp] Import failed:", err);
+      return c.json({ error: "import_failed", code: "import_failed" }, 400);
     }
   });
 
   app.post("/api/board/bulk", async (c) => {
     try {
       const body = (await c.req.json()) as Record<string, unknown>;
-      const ids = Array.isArray(body.ids) ? body.ids.map(String) : [];
-      const notes = await notesStore.bulkUpdate(ids, {
+      const ids = Array.isArray(body.ids) ? body.ids.map((id) => String(id).trim()).filter(Boolean) : [];
+      for (const id of ids) {
+        if (!(await visibleNote(c, id))) return notFound(c);
+      }
+      const rawVersions =
+        body.expected_versions && typeof body.expected_versions === "object" && !Array.isArray(body.expected_versions)
+          ? (body.expected_versions as Record<string, unknown>)
+          : body.expectedVersions && typeof body.expectedVersions === "object" && !Array.isArray(body.expectedVersions)
+            ? (body.expectedVersions as Record<string, unknown>)
+            : null;
+      if (!rawVersions) return versionRequired(c);
+      const versionById = new Map<string, unknown>();
+      for (const [key, value] of Object.entries(rawVersions)) versionById.set(key.trim(), value);
+      const expectedVersions: Record<string, number> = {};
+      for (const id of ids) {
+        if (!versionById.has(id)) return versionRequired(c);
+        const raw = versionById.get(id);
+        if (raw === undefined || raw === null || raw === "") return versionRequired(c);
+        const version = parseVersionValue(raw);
+        if (version == null) {
+          return c.json({ error: "expected_versions values must be integers from 1 to 2147483647.", code: "invalid_version" }, 400);
+        }
+        expectedVersions[id] = version;
+      }
+      const result = await notesStore.bulkUpdateDetailed(ids, {
         assignedToId: body.assignedToId !== undefined ? String(body.assignedToId ?? "") : body.assigned_to_id !== undefined ? String(body.assigned_to_id ?? "") : undefined,
         status: body.status ? String(body.status) : undefined,
         archive: Boolean(body.archive),
+        expectedVersions,
         actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
         actor: body.actor ? String(body.actor) : undefined,
       });
-      return c.json({ notes });
+      const redacted = [];
+      for (const note of result.updated) redacted.push(await scopedNote(c, note));
+      const results = [];
+      for (const item of result.results) {
+        results.push(item.current ? { ...item, current: await redactConflictForRequest(c, item.current) } : item);
+      }
+      return c.json({ notes: redacted, results });
     } catch (err) {
-      return routeError(c, err, "Bulk update failed");
+      return scopedStoreError(c, err, "Bulk update failed");
     }
   });
 
@@ -778,6 +1464,9 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
 
   app.get("/api/board/:id/activity", async (c) => {
     try {
+      const note = await visibleNote(c, c.req.param("id"));
+      if (!note) return notFound(c);
+      setEtag(c, note.version);
       const activity = await notesStore.listActivity(c.req.param("id"));
       return c.json({ activity });
     } catch (err) {
@@ -786,8 +1475,25 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
   });
 
   app.get("/api/board/:id/links", async (c) => {
+    const visible = await visibleNote(c, c.req.param("id"));
+    if (!visible) return notFound(c);
     try {
-      return c.json(await notesStore.listRecordLinks(c.req.param("id")));
+      const listed = await notesStore.listRecordLinks(c.req.param("id"));
+      setEtag(c, listed.record.version);
+      const scope = keyScopeOf((c as unknown as { get: (k: string) => unknown }).get("apiKey") as Parameters<typeof keyScopeOf>[0]);
+      if (!scope) return c.json(listed);
+      const projects = await notesStore.listProjects(true);
+      const all = await notesStore.listAllNotes(true);
+      const visibleIds = visibleNoteIds(all, scope, projects);
+      return c.json({
+        record: redactNoteGraph(listed.record, visibleIds, all),
+        parent: listed.parent && visibleIds.has(listed.parent.id) ? listed.parent : null,
+        subtasks: listed.subtasks.filter((note) => visibleIds.has(note.id)).map((note) => redactNoteGraph(note, visibleIds, all)),
+        blockedBy: listed.blockedBy.filter((item) => visibleIds.has(item.id)),
+        blocking: listed.blocking.filter((item) => visibleIds.has(item.id)),
+        relatedTo: listed.relatedTo.filter((item) => visibleIds.has(item.id)),
+        links: listed.links.filter((link) => visibleIds.has(link.fromId) && visibleIds.has(link.toId)),
+      });
     } catch (err) {
       return routeError(c, err, "Not found", 404);
     }
@@ -795,7 +1501,13 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
 
   app.get("/api/board/:id/subtasks", async (c) => {
     try {
-      return c.json({ notes: await notesStore.listSubtasks(c.req.param("id")) });
+      const parent = await visibleNote(c, c.req.param("id"));
+      if (!parent) return notFound(c);
+      setEtag(c, parent.version);
+      const scope = keyScopeOf((c as unknown as { get: (k: string) => unknown }).get("apiKey") as Parameters<typeof keyScopeOf>[0]);
+      const projects = await notesStore.listProjects(true);
+      const notes = (await notesStore.listSubtasks(c.req.param("id"))).filter((note) => noteVisible(note, scope, projects));
+      return c.json({ notes });
     } catch (err) {
       return routeError(c, err, "Not found", 404);
     }
@@ -804,70 +1516,108 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
   app.post("/api/board/:id/links", async (c) => {
     try {
       const body = (await c.req.json()) as Record<string, unknown>;
+      const toId = String(body.toId ?? body.to_id ?? body.target ?? "");
+      if (!(await visibleNote(c, c.req.param("id"))) || !(await visibleNote(c, toId))) return notFound(c);
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
       const link = await notesStore.linkRecords(
         c.req.param("id"),
         String(body.toId ?? body.to_id ?? body.target ?? ""),
         String(body.kind ?? "blocked_by"),
         {
+          expectedVersion,
           actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
           actor: body.actor ? String(body.actor) : undefined,
         },
       );
-      return c.json({ link }, 201);
+      setEtag(c, link.version);
+      return c.json({ link, version: link.version }, 201);
     } catch (err) {
-      return routeError(c, err, "Failed to link records");
+      return scopedStoreError(c, err, "Failed to link records");
     }
   });
 
   app.post("/api/board/:id/unlink", async (c) => {
     try {
       const body = (await c.req.json()) as Record<string, unknown>;
+      const toId = String(body.toId ?? body.to_id ?? body.target ?? "");
+      if (!(await visibleNote(c, c.req.param("id"))) || !(await visibleNote(c, toId))) return notFound(c);
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
       const result = await notesStore.unlinkRecords(
         c.req.param("id"),
         String(body.toId ?? body.to_id ?? body.target ?? ""),
         String(body.kind ?? "blocked_by"),
         {
+          expectedVersion,
           actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
           actor: body.actor ? String(body.actor) : undefined,
         },
       );
+      setEtag(c, result.version);
       return c.json(result);
     } catch (err) {
-      return routeError(c, err, "Failed to unlink records");
+      return scopedStoreError(c, err, "Failed to unlink records");
     }
   });
 
-  app.get("/api/board/:id", async (c) => {
-    const note = await notesStore.getNoteById(c.req.param("id"));
-    if (!note) return c.json({ error: "not_found", code: "not_found" }, 404);
-    return c.json({ note });
-  });
-
-  app.post("/api/board/:id/reopen", async (c) => {
+  app.delete("/api/board/:id", async (c) => {
     try {
-      const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
-      const note = await notesStore.updateNote(c.req.param("id"), {
-        status: "open",
-        claimedBy: "",
-        actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
-        actor: body.actor ? String(body.actor) : undefined,
-      });
-      return c.json({ note });
+      await notesStore.purgeNote(c.req.param("id"));
+      return c.json({ ok: true });
     } catch (err) {
       return routeError(c, err, "Not found", 404);
     }
   });
 
-  app.post("/api/board/:id/comment", async (c) => {
+  app.get("/api/board/:id", async (c) => {
+    const note = await visibleNote(c, c.req.param("id"));
+    if (!note) return c.json({ error: "not_found", code: "not_found" }, 404);
+    setEtag(c, note.version);
+    const scope = keyScopeOf((c as unknown as { get: (k: string) => unknown }).get("apiKey") as Parameters<typeof keyScopeOf>[0]);
+    if (!scope) return c.json({ note });
+    const projects = await notesStore.listProjects(true);
+    const all = await notesStore.listAllNotes(true);
+    return c.json({ note: redactNoteGraph(note, visibleNoteIds(all, scope, projects), all) });
+  });
+
+  app.post("/api/board/:id/reopen", async (c) => {
     try {
-      const body = (await c.req.json()) as Record<string, unknown>;
-      const note = await notesStore.appendToNote(c.req.param("id"), String(body.comment ?? body.text ?? ""), {
+      const existing = await visibleNote(c, c.req.param("id"));
+      if (!existing) return notFound(c);
+      const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!(await noteInSpace(c.req.param("id")))) return notFound(c);
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
+      const note = await notesStore.updateNote(c.req.param("id"), {
+        expectedVersion,
+        status: "open",
+        claimedBy: "",
         actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
         actor: body.actor ? String(body.actor) : undefined,
       });
-      return c.json({ note });
+      return c.json({ note: await scopedNote(c, note) });
     } catch (err) {
-      return routeError(c, err, "Failed to add comment");
+      return scopedStoreError(c, err, "Not found", 404);
+    }
+  });
+
+  app.post("/api/board/:id/comment", async (c) => {
+    try {
+      const existing = await visibleNote(c, c.req.param("id"));
+      if (!existing) return notFound(c);
+      const body = (await c.req.json()) as Record<string, unknown>;
+      if (!(await noteInSpace(c.req.param("id")))) return notFound(c);
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
+      const note = await notesStore.appendToNote(c.req.param("id"), String(body.comment ?? body.text ?? ""), {
+        expectedVersion,
+        actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
+        actor: body.actor ? String(body.actor) : undefined,
+      });
+      return c.json({ note: await scopedNote(c, note) });
+    } catch (err) {
+      return scopedStoreError(c, err, "Failed to add comment");
     }
   });
 
@@ -878,6 +1628,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
     try {
       const body = (await c.req.json()) as Record<string, unknown>;
       notesStore.lastGeneratedSigningSecret = "";
+      const expectedVersion = expectedVersionFrom(c, body);
       const member = await notesStore.createMember({
         name: String(body.name ?? ""),
         handle: body.handle ? String(body.handle) : undefined,
@@ -894,20 +1645,25 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
             ? body.webhook_events.map(String)
             : undefined,
         upsert: body.upsert !== false,
+        expectedVersion: expectedVersion ?? undefined,
       });
       const signingSecret = notesStore.lastGeneratedSigningSecret || undefined;
       notesStore.lastGeneratedSigningSecret = "";
       return c.json({ member, ...(signingSecret ? { signingSecret } : {}) }, 201);
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Failed to save directory member" }, 400);
+      return scopedStoreError(c, err, "Failed to save directory member");
     }
   });
 
   app.patch("/api/directory/:id", async (c) => {
     try {
       const body = (await c.req.json()) as Record<string, unknown>;
+      if (!(await notesStore.findMember(c.req.param("id")))) return notFound(c);
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
       notesStore.lastGeneratedSigningSecret = "";
       const member = await notesStore.updateMember(c.req.param("id"), {
+        expectedVersion,
         ...(body.name !== undefined ? { name: String(body.name) } : {}),
         ...(body.handle !== undefined ? { handle: String(body.handle) } : {}),
         ...(body.kind !== undefined ? { kind: String(body.kind) } : {}),
@@ -922,6 +1678,9 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
           ? { webhookSigningSecret: String(body.webhookSigningSecret ?? body.webhook_signing_secret ?? "") }
           : {}),
         ...(body.generateSigningSecret === true || body.generate_signing_secret === true ? { generateSigningSecret: true } : {}),
+        ...(body.webhookEnabled !== undefined || body.webhook_enabled !== undefined
+          ? { webhookEnabled: body.webhookEnabled === true || body.webhook_enabled === true }
+          : {}),
         ...(body.webhookLabels !== undefined || body.webhook_labels !== undefined
           ? { webhookLabels: Array.isArray(body.webhookLabels) ? body.webhookLabels.map(String) : Array.isArray(body.webhook_labels) ? body.webhook_labels.map(String) : [] }
           : {}),
@@ -933,40 +1692,48 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       notesStore.lastGeneratedSigningSecret = "";
       return c.json({ member, ...(signingSecret ? { signingSecret } : {}) });
     } catch (err) {
-      const message = err instanceof Error ? err.message : "Failed to update member";
-      if (/not found/i.test(message)) return c.json({ error: "not_found", code: "not_found" }, 404);
-      return c.json({ error: message }, 400);
+      return scopedStoreError(c, err, "Failed to update directory member");
     }
   });
 
   app.get("/api/directory/:id/delete-preview", async (c) => {
     const preview = await notesStore.previewDeleteMember(c.req.param("id"));
     if (!preview) return c.json({ error: "not_found", code: "not_found" }, 404);
+    setEtag(c, preview.member.version);
     return c.json({ preview });
   });
 
   app.delete("/api/directory/:id", async (c) => {
-    const query = (c.req.query("revoke_keys") ?? "").trim().toLowerCase();
-    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
-    const bodyFlag = body.revoke_keys ?? body.revokeKeys;
-    const revokeKeys = query
-      ? !(query === "false" || query === "0" || query === "no")
-      : bodyFlag === undefined
-        ? true
-        : !(bodyFlag === false || bodyFlag === "false" || bodyFlag === 0 || bodyFlag === "0");
-    const deleted = await notesStore.deleteMember(c.req.param("id"), {
-      revokeKeys,
-      actor: {
-        actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
-        actor: body.actor ? String(body.actor) : undefined,
-      },
-    });
-    if (!deleted) return c.json({ error: "not_found", code: "not_found" }, 404);
-    return c.json({
-      deleted: deleted.member,
-      revokeKeys: deleted.revokeKeys,
-      preview: deleted.preview,
-    });
+    try {
+      const query = (c.req.query("revoke_keys") ?? "").trim().toLowerCase();
+      const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+      const existing = await notesStore.findMember(c.req.param("id"));
+      if (!existing) return notFound(c);
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
+      const bodyFlag = body.revoke_keys ?? body.revokeKeys;
+      const revokeKeys = query
+        ? !(query === "false" || query === "0" || query === "no")
+        : bodyFlag === undefined
+          ? true
+          : !(bodyFlag === false || bodyFlag === "false" || bodyFlag === 0 || bodyFlag === "0");
+      const deleted = await notesStore.deleteMember(c.req.param("id"), {
+        revokeKeys,
+        expectedVersion,
+        actor: {
+          actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
+          actor: body.actor ? String(body.actor) : undefined,
+        },
+      });
+      if (!deleted) return notFound(c);
+      return c.json({
+        deleted: deleted.member,
+        revokeKeys: deleted.revokeKeys,
+        preview: deleted.preview,
+      });
+    } catch (err) {
+      return scopedStoreError(c, err, "Failed to delete directory member", 404);
+    }
   });
 
   app.post("/api/directory/:id/test-webhook", async (c) => {
@@ -1039,6 +1806,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
 
   app.patch("/api/groups/:id", async (c) => {
     try {
+      if (!(await notesStore.getGroup(c.req.param("id")))) return notFound(c);
       const body = (await c.req.json()) as {
         name?: string;
         description?: string;
@@ -1046,26 +1814,45 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
         webhookBearer?: string | null;
         webhookSigningSecret?: string | null;
         generateSigningSecret?: boolean;
+        webhookEnabled?: boolean;
+        webhook_enabled?: boolean;
         webhookLabels?: string[];
-      };
+      } & Record<string, unknown>;
+      if (body.webhookEnabled === undefined && body.webhook_enabled !== undefined) {
+        body.webhookEnabled = body.webhook_enabled === true;
+      }
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
       notesStore.lastGeneratedSigningSecret = "";
-      const group = await notesStore.updateGroup(c.req.param("id"), body);
+      const group = await notesStore.updateGroup(c.req.param("id"), { ...body, expectedVersion });
       const signingSecret = notesStore.lastGeneratedSigningSecret || undefined;
       notesStore.lastGeneratedSigningSecret = "";
       return c.json({ group, ...(signingSecret ? { signingSecret } : {}) });
     } catch (err) {
-      return routeError(c, err, "Failed to update group");
+      return scopedStoreError(c, err, "Failed to update group");
     }
   });
 
   app.delete("/api/groups/:id", async (c) => {
-    const deleted = await notesStore.deleteGroup(c.req.param("id"));
-    if (!deleted) return c.json({ error: "not_found", code: "not_found" }, 404);
-    return c.json({ deleted });
+    try {
+      const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+      const existing = await notesStore.getGroup(c.req.param("id"));
+      if (!existing) return notFound(c);
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
+      const deleted = await notesStore.deleteGroup(c.req.param("id"), expectedVersion);
+      if (!deleted) return notFound(c);
+      return c.json({ deleted });
+    } catch (err) {
+      return scopedStoreError(c, err, "Failed to delete group", 404);
+    }
   });
 
   app.get("/api/groups/:id/members", async (c) => {
     try {
+      const group = await notesStore.getGroup(c.req.param("id"));
+      if (!group) return notFound(c);
+      setEtag(c, group.version);
       const members = await notesStore.listGroupMembers(c.req.param("id"));
       return c.json({ members });
     } catch (err) {
@@ -1075,23 +1862,38 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
 
   app.post("/api/groups/:id/members", async (c) => {
     try {
-      const body = (await c.req.json()) as { member?: string; memberId?: string; member_id?: string };
+      const body = (await c.req.json()) as { member?: string; memberId?: string; member_id?: string } & Record<string, unknown>;
+      if (!(await notesStore.getGroup(c.req.param("id")))) return notFound(c);
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
+      const before = await notesStore.getGroup(c.req.param("id"));
       const members = await notesStore.addGroupMember(
         c.req.param("id"),
         String(body.member ?? body.memberId ?? body.member_id ?? ""),
+        expectedVersion,
       );
-      return c.json({ members }, 201);
+      const after = await notesStore.getGroup(c.req.param("id"));
+      if (!after) return notFound(c);
+      setEtag(c, after.version);
+      return c.json({ members, version: after.version }, after.version === before?.version ? 200 : 201);
     } catch (err) {
-      return routeError(c, err, "Failed to add group member");
+      return scopedStoreError(c, err, "Failed to add group member");
     }
   });
 
   app.delete("/api/groups/:id/members/:memberId", async (c) => {
     try {
-      const members = await notesStore.removeGroupMember(c.req.param("id"), c.req.param("memberId"));
-      return c.json({ members });
+      const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!(await notesStore.getGroup(c.req.param("id")))) return notFound(c);
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
+      const members = await notesStore.removeGroupMember(c.req.param("id"), c.req.param("memberId"), expectedVersion);
+      const group = await notesStore.getGroup(c.req.param("id"));
+      if (!group) return notFound(c);
+      setEtag(c, group.version);
+      return c.json({ members, version: group.version });
     } catch (err) {
-      return routeError(c, err, "Failed to remove group member");
+      return scopedStoreError(c, err, "Failed to remove group member");
     }
   });
 
@@ -1109,7 +1911,14 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
   // ---- Projects API ----
   app.get("/api/projects", async (c) => {
     const includeArchived = c.req.query("includeArchived") !== "false";
-    return c.json({ projects: await notesStore.listProjects(includeArchived) });
+    const projects = await notesStore.listProjects(includeArchived);
+    const scope = keyScopeOf((c as unknown as { get: (k: string) => unknown }).get("apiKey") as Parameters<typeof keyScopeOf>[0]);
+    const visible = scope?.projectIds.length
+      ? projects.filter((project) => scope.projectIds.includes(project.id))
+      : scope?.restrictionMode === "deny_all"
+        ? []
+        : projects;
+    return c.json({ projects: visible });
   });
 
   app.post("/api/projects", async (c) => {
@@ -1126,21 +1935,33 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
   });
 
   app.post("/api/projects/:id/archive", async (c) => {
-    const project = await notesStore.archiveProject(c.req.param("id"));
-    if (!project) return c.json({ error: "not_found", code: "not_found" }, 404);
-    return c.json({ project });
+    try {
+      const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!(await notesStore.findProject(c.req.param("id")))) return notFound(c);
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
+      const project = await notesStore.archiveProject(c.req.param("id"), expectedVersion);
+      if (!project) return c.json({ error: "not_found", code: "not_found" }, 404);
+      return c.json({ project });
+    } catch (err) {
+      return scopedStoreError(c, err, "Failed to archive project", 404);
+    }
   });
 
   app.patch("/api/projects/:id", async (c) => {
     try {
-      const body = (await c.req.json()) as { name?: string; description?: string };
+      const body = (await c.req.json()) as { name?: string; description?: string } & Record<string, unknown>;
+      if (!(await notesStore.findProject(c.req.param("id")))) return notFound(c);
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
       const project = await notesStore.updateProject(c.req.param("id"), {
+        expectedVersion,
         ...(body.name !== undefined ? { name: String(body.name) } : {}),
         ...(body.description !== undefined ? { description: String(body.description) } : {}),
       });
       return c.json({ project });
     } catch (err) {
-      return routeError(c, err, "Failed to update project");
+      return scopedStoreError(c, err, "Failed to update project");
     }
   });
 
@@ -1155,7 +1976,17 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
 
   app.post("/api/keys", async (c) => {
     try {
-      const body = (await c.req.json()) as { label?: string; note?: string; memberId?: string; member_id?: string };
+      const body = (await c.req.json()) as {
+        label?: string;
+        note?: string;
+        memberId?: string;
+        member_id?: string;
+        access?: string;
+        projectIds?: string[];
+        project_ids?: string[];
+        labelNames?: string[];
+        label_names?: string[];
+      };
       const memberRaw = (body.memberId ?? body.member_id ?? "").trim();
       let memberId: string | null = null;
       if (memberRaw) {
@@ -1168,6 +1999,9 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
         note: body.note,
         createdBy: "web-ui",
         memberId,
+        access: body.access === "read" ? "read" : "write",
+        projectIds: body.projectIds ?? body.project_ids,
+        labelNames: body.labelNames ?? body.label_names,
       });
       bus.emit("keys", created.key.id, currentSpaceId());
       return c.json(created, 201);
@@ -1178,7 +2012,16 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
 
   app.patch("/api/keys/:id", async (c) => {
     try {
-      const body = (await c.req.json()) as { note?: string; memberId?: string | null; member_id?: string | null };
+      const body = (await c.req.json()) as {
+        note?: string;
+        memberId?: string | null;
+        member_id?: string | null;
+        access?: string;
+        projectIds?: string[];
+        project_ids?: string[];
+        labelNames?: string[];
+        label_names?: string[];
+      };
       let memberId: string | null | undefined;
       if (body.memberId !== undefined || body.member_id !== undefined) {
         const raw = body.memberId !== undefined ? body.memberId : body.member_id;
@@ -1189,16 +2032,77 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
           memberId = member.id;
         }
       }
+      const before = (await keyStore.listKeys()).find((item) => item.id === c.req.param("id"));
       const key = await keyStore.updateKey(c.req.param("id"), {
         ...(body.note !== undefined ? { note: String(body.note) } : {}),
         ...(memberId !== undefined ? { memberId } : {}),
+        ...(body.access !== undefined ? { access: body.access === "read" ? "read" as const : "write" as const } : {}),
+        ...(body.projectIds !== undefined || body.project_ids !== undefined
+          ? { projectIds: body.projectIds ?? body.project_ids ?? [] }
+          : {}),
+        ...(body.labelNames !== undefined || body.label_names !== undefined
+          ? { labelNames: body.labelNames ?? body.label_names ?? [] }
+          : {}),
       });
       if (!key) return c.json({ error: "not_found", code: "not_found" }, 404);
+      if (
+        before &&
+        (before.access !== key.access ||
+          JSON.stringify(before.projectIds) !== JSON.stringify(key.projectIds) ||
+          JSON.stringify(before.labelNames) !== JSON.stringify(key.labelNames) ||
+          before.restrictionMode !== key.restrictionMode)
+      ) {
+        await writeAdminAudit(db, {
+          spaceId: key.spaceId,
+          actorType: "admin_session",
+          actorLabel: "admin",
+          action: "scope change",
+          entityType: "api_key",
+          entityId: key.id,
+          summary: `Scope change on key ${key.label}: access ${before.access} -> ${key.access}; projects ${JSON.stringify(before.projectIds)} -> ${JSON.stringify(key.projectIds)}; labels ${JSON.stringify(before.labelNames)} -> ${JSON.stringify(key.labelNames)}`,
+        });
+      }
       bus.emit("keys", key.id, currentSpaceId());
       return c.json({ key });
     } catch (err) {
       return routeError(c, err, "Failed to update key");
     }
+  });
+
+  app.delete("/api/keys/:id", async (c) => {
+    try {
+      const deleted = await keyStore.deleteRevokedKey(c.req.param("id"), "web-ui");
+      await writeAdminAudit(db, {
+        spaceId: deleted.spaceId,
+        actorType: "admin_session",
+        actorLabel: "admin",
+        action: "key delete",
+        entityType: "api_key",
+        entityId: deleted.id,
+        summary: `Deleted revoked key ${deleted.label} (${deleted.tokenPrefix})`,
+      });
+      bus.emit("keys", deleted.id, currentSpaceId());
+      return c.json({ key: deleted });
+    } catch (err) {
+      if (err instanceof Error && "reason" in err && (err as { reason: string }).reason === "active") {
+        return c.json({ error: err.message, code: "key_active" }, 409);
+      }
+      return notFound(c);
+    }
+  });
+
+  app.post("/api/keys/:id/rotate", async (c) => {
+    const previous = await keyStore.getKey(c.req.param("id"));
+    const rotated = await keyStore.rotateKey(c.req.param("id"), "web-ui");
+    if (!previous || !rotated) return notFound(c);
+    bus.emit("keys", rotated.key.id, currentSpaceId());
+    return c.json({
+      ...rotated,
+      oldKeyStillActive: true,
+      oldKeyId: previous.id,
+      oldKeyPrefix: previous.tokenPrefix,
+      message: "old key still active, revoke it when clients are switched",
+    }, 201);
   });
 
   app.post("/api/keys/:id/revoke", async (c) => {
@@ -1220,10 +2124,16 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
         bearer?: string;
         signingSecret?: string;
         generateSigningSecret?: boolean;
+        enabled?: boolean;
+        webhookEnabled?: boolean;
+        webhook_enabled?: boolean;
         webhookLabels?: string[];
         webhook_labels?: string[];
         environment?: "preview" | "production" | "all";
-      };
+      } & Record<string, unknown>;
+      if (body.id && !(await notesStore.listHooks()).some((hook) => hook.id === body.id)) return notFound(c);
+      const expectedVersion = body.id ? expectedVersionFrom(c, body) : null;
+      if (body.id && expectedVersion == null) return versionRequired(c);
       notesStore.lastGeneratedSigningSecret = "";
       const hook = await notesStore.saveHook({
         id: body.id,
@@ -1232,25 +2142,84 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
         bearer: body.bearer,
         signingSecret: body.signingSecret,
         generateSigningSecret: body.generateSigningSecret === true,
+        webhookEnabled:
+          body.webhookEnabled !== undefined
+            ? body.webhookEnabled === true
+            : body.webhook_enabled !== undefined
+              ? body.webhook_enabled === true
+              : body.enabled !== undefined
+                ? body.enabled === true
+                : undefined,
         webhookLabels: Array.isArray(body.webhookLabels)
           ? body.webhookLabels.map(String)
           : Array.isArray(body.webhook_labels)
             ? body.webhook_labels.map(String)
             : undefined,
         environment: body.environment ?? "all",
+        expectedVersion: expectedVersion ?? undefined,
       });
       const signingSecret = notesStore.lastGeneratedSigningSecret || undefined;
       notesStore.lastGeneratedSigningSecret = "";
       return c.json({ hook, ...(signingSecret ? { signingSecret } : {}) }, 201);
     } catch (err) {
-      return routeError(c, err, "Failed to save webhook");
+      return scopedStoreError(c, err, "Failed to save webhook");
+    }
+  });
+
+  app.patch("/api/hooks/:id", async (c) => {
+    try {
+      const body = (await c.req.json()) as Record<string, unknown>;
+      const existing = (await notesStore.listHooks()).find((hook) => hook.id === c.req.param("id"));
+      if (!existing) return notFound(c);
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
+      notesStore.lastGeneratedSigningSecret = "";
+      const hook = await notesStore.saveHook({
+        id: existing.id,
+        name: body.name !== undefined ? String(body.name) : existing.name,
+        url: body.url !== undefined ? String(body.url) : existing.url,
+        bearer: body.bearer !== undefined ? String(body.bearer) : undefined,
+        signingSecret: body.signingSecret !== undefined ? String(body.signingSecret) : undefined,
+        generateSigningSecret: body.generateSigningSecret === true,
+        webhookEnabled:
+          body.webhookEnabled !== undefined
+            ? body.webhookEnabled === true
+            : body.webhook_enabled !== undefined
+              ? body.webhook_enabled === true
+              : body.enabled !== undefined
+                ? body.enabled === true
+                : undefined,
+        webhookLabels: Array.isArray(body.webhookLabels)
+          ? body.webhookLabels.map(String)
+          : Array.isArray(body.webhook_labels)
+            ? body.webhook_labels.map(String)
+            : undefined,
+        environment: body.environment === "preview" || body.environment === "production" || body.environment === "all"
+          ? body.environment
+          : existing.environment,
+        expectedVersion,
+      });
+      const signingSecret = notesStore.lastGeneratedSigningSecret || undefined;
+      notesStore.lastGeneratedSigningSecret = "";
+      return c.json({ hook, ...(signingSecret ? { signingSecret } : {}) });
+    } catch (err) {
+      return scopedStoreError(c, err, "Failed to update webhook");
     }
   });
 
   app.delete("/api/hooks/:id", async (c) => {
-    const ok = await notesStore.deleteHook(c.req.param("id"));
-    if (!ok) return c.json({ error: "not_found", code: "not_found" }, 404);
-    return c.json({ ok: true });
+    try {
+      const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+      const existing = (await notesStore.listHooks()).find((hook) => hook.id === c.req.param("id"));
+      if (!existing) return notFound(c);
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
+      const ok = await notesStore.deleteHook(c.req.param("id"), expectedVersion);
+      if (!ok) return notFound(c);
+      return c.json({ ok: true });
+    } catch (err) {
+      return scopedStoreError(c, err, "Failed to delete webhook", 404);
+    }
   });
 
   app.post("/api/hooks/:id/test", async (c) => {
@@ -1280,14 +2249,16 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       recordId: c.req.query("record_id") || c.req.query("recordId") || undefined,
       limit: c.req.query("limit") ? Number(c.req.query("limit")) : 100,
     });
-    return c.json({ deliveries });
+    return c.json({ deliveries: await redactDeliveriesForRequest(c, deliveries) });
   });
 
   app.post("/api/webhooks/deliveries/:id/retry", async (c) => {
     try {
       const delivery = await notesStore.retryDelivery(c.req.param("id"));
-      return c.json({ delivery });
+      const [redacted] = await redactDeliveriesForRequest(c, [delivery]);
+      return c.json({ delivery: redacted });
     } catch (err) {
+      if (isVersionConflictError(err)) return scopedStoreError(c, err, "Retry failed");
       return routeError(c, err, "Retry failed");
     }
   });
@@ -1296,10 +2267,59 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
     try {
       const body = (await c.req.json().catch(() => ({}))) as { targetId?: string; target_id?: string };
       const deliveries = await notesStore.replayFailedDeliveries(body.targetId || body.target_id || c.req.query("target_id") || undefined);
-      return c.json({ deliveries });
+      return c.json({ deliveries: await redactDeliveriesForRequest(c, deliveries) });
     } catch (err) {
+      if (isVersionConflictError(err)) return scopedStoreError(c, err, "Replay failed");
       return c.json({ error: err instanceof Error ? err.message : "Replay failed" }, 400);
     }
+  });
+
+  app.get("/api/labels", async (c) => c.json({ labels: await notesStore.listLabels() }));
+
+  app.post("/api/labels", async (c) => {
+    try {
+      const body = (await c.req.json()) as { name?: string };
+      const label = await notesStore.createLabel(String(body.name ?? ""));
+      return c.json({ label }, 201);
+    } catch (err) {
+      return routeError(c, err, "Failed to create label");
+    }
+  });
+
+  app.patch("/api/labels/:name", async (c) => {
+    try {
+      const body = (await c.req.json()) as Record<string, unknown>;
+      const labels = await notesStore.listLabels();
+      const name = decodeURIComponent(c.req.param("name")).trim().toLowerCase();
+      if (!labels.some((item) => item.name === name)) return notFound(c);
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
+      const label = await notesStore.renameLabel(name, String(body.name ?? ""), expectedVersion);
+      setEtag(c, label.version);
+      return c.json({ label });
+    } catch (err) {
+      return scopedStoreError(c, err, "Failed to rename label");
+    }
+  });
+
+  app.delete("/api/labels/:name", async (c) => {
+    try {
+      const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+      const labels = await notesStore.listLabels();
+      const name = decodeURIComponent(c.req.param("name")).trim().toLowerCase();
+      if (!labels.some((item) => item.name === name)) return notFound(c);
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
+      await notesStore.deleteLabel(name, expectedVersion);
+      return c.json({ ok: true });
+    } catch (err) {
+      return scopedStoreError(c, err, "Failed to delete label");
+    }
+  });
+
+  app.get("/api/audit", async (c) => {
+    const rows = await db.query("select * from admin_audit_log order by at desc limit 100");
+    return c.json({ audit: rows.rows });
   });
 
   app.get("/api/changes", async (c) => {
@@ -1311,16 +2331,125 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
         group: c.req.query("group") || c.req.query("group_id") || undefined,
         limit: c.req.query("limit") ? Number(c.req.query("limit")) : 50,
       });
-      return c.json(result);
+      const scope = keyScopeOf((c as unknown as { get: (k: string) => unknown }).get("apiKey") as Parameters<typeof keyScopeOf>[0]);
+      if (!scope) return c.json(result);
+      const projects = await notesStore.listProjects(true);
+      const changes = [];
+      for (const change of result.changes) {
+        const note = await notesStore.getNoteById(change.recordId);
+        if (note && noteVisible(note, scope, projects)) changes.push(change);
+      }
+      return c.json({ ...result, changes });
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : "Failed to list changes" }, 400);
     }
   });
 
   app.get("/api/settings", async (c) => c.json({
-    settings: await notesStore.getSettings(),
+    settings: {
+      ...(await notesStore.getSettings()),
+      backupSchedule: await backups.readSchedule(),
+    },
     denylistWarning: denylistMirrorWarning(stateDir),
   }));
+
+  app.get("/api/backups", async (c) => c.json(await backups.list()));
+
+  app.post("/api/backups", async (c) => {
+    try {
+      const backup = await backups.create("manual");
+      return c.json({ backup }, 201);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Backup failed";
+      return c.json({ error: message }, 400);
+    }
+  });
+
+  app.post("/api/backups/upload", bodyLimit({
+    maxSize: BACKUP_UPLOAD_MAX_BYTES,
+    onError: (c) => c.json({ error: `Backup upload exceeds the ${BACKUP_UPLOAD_MAX_BYTES} byte limit.` }, 413),
+  }), async (c) => {
+    try {
+      const contentType = c.req.header("content-type") || "";
+      let bytes: Buffer;
+      if (contentType.includes("multipart/form-data")) {
+        const body = await c.req.parseBody();
+        const file = body.file ?? body.backup;
+        if (!file || typeof file === "string") {
+          return c.json({ error: "Backup file is required." }, 400);
+        }
+        bytes = Buffer.from(await file.arrayBuffer());
+      } else {
+        bytes = Buffer.from(await c.req.arrayBuffer());
+      }
+      if (bytes.length > BACKUP_UPLOAD_MAX_BYTES) {
+        return c.json({ error: `Backup upload exceeds the ${BACKUP_UPLOAD_MAX_BYTES} byte limit.` }, 413);
+      }
+      const uploaded = await backups.upload(bytes);
+      return c.json(uploaded);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Upload failed" }, 400);
+    }
+  });
+
+  app.get("/api/backups/:id/download", async (c) => {
+    try {
+      const path = await backups.filePath(c.req.param("id"));
+      const record = await backups.find(c.req.param("id"));
+      const body = readFileSync(path);
+      return new Response(body, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Content-Disposition": `attachment; filename="${record?.filename || "backup.json"}"`,
+        },
+      });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Backup not found", code: "not_found" }, 404);
+    }
+  });
+
+  app.post("/api/backups/:id/restore", async (c) => {
+    try {
+      const dryRun = c.req.query("dry_run") === "1" || c.req.query("dry_run") === "true";
+      const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+      const result = await backups.restore(c.req.param("id"), {
+        dryRun,
+        confirm: body.confirm === true,
+        keepKeysInactive: Boolean(body.keepKeysInactive ?? body.keep_keys_inactive),
+        revokeAllRestoredKeys: Boolean(body.revokeAllRestoredKeys ?? body.revoke_all_restored_keys),
+      });
+      return c.json(result);
+    } catch (err) {
+      if (err instanceof RestoreConflictError) {
+        return c.json({ error: err.code, code: err.code, message: err.message }, 409);
+      }
+      if (err instanceof BackupError) {
+        return c.json({ error: err.code, code: err.code, message: err.message }, 400);
+      }
+      console.error("[open-mcp] Backup restore failed:", err);
+      return c.json({ error: "restore_failed", code: "restore_failed" }, 400);
+    }
+  });
+
+  app.post("/api/backups/:id/restore-cancel", async (c) => {
+    try {
+      await backups.cancelPreview(c.req.param("id"));
+      return c.json({ ok: true });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Cancel failed" }, 400);
+    }
+  });
+
+  app.delete("/api/backups/:id", async (c) => {
+    try {
+      const confirm = c.req.query("confirm") === "1" || c.req.query("confirm") === "true";
+      await backups.delete(c.req.param("id"), confirm);
+      return c.json({ ok: true });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Delete failed" }, 400);
+    }
+  });
 
   app.post("/api/webhooks/revoke-grandfathered-lan-http", async (c) => {
     try {
@@ -1351,7 +2480,20 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
           ? { webhookMaxAgeMs: Number(body.webhookMaxAgeMs ?? body.webhook_max_age_ms) }
           : {}),
       });
-      return c.json({ settings });
+      const interval = body.backupInterval ?? body.backup_interval;
+      const retention = (body.backupRetention ?? body.backup_retention) as Record<string, unknown> | undefined;
+      const backupSchedule = interval !== undefined || retention
+        ? await backups.updateSchedule({
+            ...(interval !== undefined ? { interval: String(interval) as "off" | "hourly" | "daily" } : {}),
+            ...(retention ? { retention: {
+              scheduled: Number(retention.scheduled),
+              manual: Number(retention.manual),
+              pre_restore: Number(retention.pre_restore ?? retention.preRestore),
+            } } : {}),
+            confirmRetention: Boolean(body.confirmRetention ?? body.confirm_retention),
+          })
+        : await backups.readSchedule();
+      return c.json({ settings: { ...settings, backupSchedule } });
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : "Failed to update settings" }, 400);
     }
@@ -1416,6 +2558,13 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
     mirrorTimer.unref();
   }
 
+  const backupTimer = setInterval(() => {
+    void backups.runScheduledIfDue().catch(() => undefined);
+  }, 60_000);
+  if (typeof backupTimer === "object" && "unref" in backupTimer) {
+    backupTimer.unref();
+  }
+
   return {
     app,
     db,
@@ -1424,9 +2573,17 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
     notesStore,
     registry,
     bus,
+    adminStore,
+    get hasUiPassword() {
+      return hasUiPassword;
+    },
+    get openAdminDisabled() {
+      return openAdminDisabled;
+    },
     async close() {
       if (sweepTimer) clearInterval(sweepTimer);
       if (mirrorTimer) clearInterval(mirrorTimer);
+      clearInterval(backupTimer);
       await notesStore.close();
       await db.close();
     },

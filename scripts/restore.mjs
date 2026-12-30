@@ -87,6 +87,7 @@ if (!file) {
 if (flag("--rollback-pre-v2")) await rollbackPreflight();
 
 const core = await import(pathToFileURL(resolve(ROOT, "packages/mcp-core/dist/index.js")).href);
+const notes = await import(pathToFileURL(resolve(ROOT, "packages/tools-notes/dist/index.js")).href);
 const envFile = readEnvFile(resolve(process.cwd(), ".env"));
 const hookKey = process.env.OPEN_MCP_HOOK_KEY || envFile.OPEN_MCP_HOOK_KEY || "";
 const databaseUrl = process.env.DATABASE_URL || envFile.DATABASE_URL || "";
@@ -112,7 +113,10 @@ try {
     mirrorDir: process.env.OPEN_MCP_BACKUP_MIRROR_DIR || envFile.OPEN_MCP_BACKUP_MIRROR_DIR,
   });
   console.log(JSON.stringify({ path: preview.path, warning: preview.warning, inactiveKeys: preview.inactiveKeys, revoked: preview.revoked.length }, null, 2));
-  if (!flag("--yes")) {
+  const yesIndex = process.argv.indexOf("--yes");
+  const yesValue = yesIndex === -1 ? "" : (process.argv[yesIndex + 1] ?? "");
+  const confirmed = yesIndex !== -1 && (yesValue === "" || yesValue.startsWith("--"));
+  if (!confirmed) {
     console.error("Preview only. Rerun with --yes to restore.");
     process.exit(2);
   }
@@ -126,7 +130,42 @@ try {
     keepKeysInactive: flag("--keep-keys-inactive"),
     revokeAllRestoredKeys: flag("--revoke-all-restored-keys"),
     rollbackPreV2: flag("--rollback-pre-v2"),
+    migrations: [...core.CORE_MIGRATIONS, ...notes.NOTES_MIGRATIONS],
   });
+  let boardReady = false;
+  try {
+    await db.query("select 1 from note_hooks limit 1");
+    boardReady = true;
+  } catch {
+    boardReady = false;
+  }
+  if (boardReady && !flag("--rollback-pre-v2")) {
+    const notes = await import(pathToFileURL(resolve(ROOT, "packages/tools-notes/dist/index.js")).href);
+    const store = new notes.NotesStore(db, {
+      hookSecret: hookKey,
+      publicUrl: process.env.OPEN_MCP_BASE_URL || envFile.OPEN_MCP_BASE_URL || process.env.OPEN_MCP_PUBLIC_URL || envFile.OPEN_MCP_PUBLIC_URL || process.env.PUBLIC_URL || envFile.PUBLIC_URL || "",
+      globalWebhookUrl: process.env.OPEN_MCP_WEBHOOK_URL || envFile.OPEN_MCP_WEBHOOK_URL || "",
+      startQueueWorker: false,
+    });
+    try {
+      await store.afterBackupRestore();
+    } finally {
+      await store.close();
+    }
+  }
+  if (flag("--rollback-pre-v2")) {
+    await db.query("drop index if exists webhook_deliveries_space_due_idx");
+    await db.query("alter table if exists directory_members drop column if exists webhook_signing_secret_previous_encrypted");
+    await db.query("alter table if exists directory_members drop column if exists webhook_signing_rotated_at");
+    await db.query("alter table if exists directory_members drop column if exists webhook_enabled");
+    await db.query("alter table if exists assignment_groups drop column if exists webhook_signing_secret_previous_enc");
+    await db.query("alter table if exists assignment_groups drop column if exists webhook_signing_rotated_at");
+    await db.query("alter table if exists assignment_groups drop column if exists webhook_enabled");
+    await db.query("alter table if exists note_hooks drop column if exists signing_secret_previous_enc");
+    await db.query("alter table if exists note_hooks drop column if exists signing_rotated_at");
+    await db.query("alter table if exists note_hooks drop column if exists enabled");
+    await db.query("delete from open_mcp_migrations where id = 'notes_0013_webhook_space'");
+  }
   console.log("Restore complete.");
 } finally {
   await db.close();

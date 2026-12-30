@@ -15,6 +15,15 @@ import {
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, "..");
 
+function isServeBaseUrl(url) {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" && parsed.hostname.toLowerCase().endsWith(".ts.net");
+  } catch {
+    return false;
+  }
+}
+
 function parseArgs(argv) {
   const opts = {
     label: "",
@@ -86,17 +95,19 @@ Options:
   --bot-secret <value> Optional bot webhook Bearer secret (never printed)
   --group <name>       Optional assignment group (queues are optional; 1-to-1 handoffs use Directory members)
   --port <port>        Server port written to .env (default: 3000). If omitted and 3000 is busy, setup picks a free port.
-  --base-url <url>     Reachable base URL written to .env (default: http://localhost:<port>)
+  --base-url <url>     Public/LAN base URL written to .env and registered as an allowed host (default: http://localhost:<port>)
   --data-dir <path>    PGlite storage directory (default: .open-mcp-data)
   --env-file <path>    Path to .env file to create if missing (default: ./.env)
   --non-interactive    Skip interactive prompts and use flags/defaults
   -h, --help           Show this help message
 
-Setup writes OPEN_MCP_HOOK_KEY and ADMIN_PASSWORD when they are missing.
+Setup writes OPEN_MCP_HOOK_KEY when it is missing. Setup never writes ADMIN_PASSWORD.
 If .env has no hook key, setup reuses OPEN_MCP_HOOK_KEY from the environment, then legacy NOTE_HOOK_KEY.
 Store OPEN_MCP_HOOK_KEY separately from backups, for example in a password manager.
+Set a UI password from a local Board request, or use pnpm run admin:setup-code from a phone.
 Agents use the omcp_ API key on /mcp, not the admin password.
 The initial key is bound to the default Space (spc_default). Add Space stays disabled until the v2 screens land.
+Take an on-demand encrypted backup with: pnpm run backup
 Restore a backup with the server stopped:
   pnpm run restore -- --file <backup> --yes
 If revoked-keys.json is corrupt, move it aside, then restore. CLI restore takes the disaster path.
@@ -247,16 +258,17 @@ async function main() {
       content = setVar(content, "OPEN_MCP_BASE_URL", baseUrl);
       content = setVar(content, "PGLITE_DATA_DIR", dataDir);
       content = setVar(content, "OPEN_MCP_HOOK_KEY", hookKey);
-      const adminPassword = randomBytes(24).toString("base64url");
-      content = setVar(content, "ADMIN_PASSWORD", adminPassword);
+      if (isServeBaseUrl(baseUrl)) {
+        content = setVar(content, "OPEN_MCP_TRUST_PROXY", "1");
+      }
 
       writeFileSync(envPath, content, { encoding: "utf8", mode: 0o600 });
       try { chmodSync(envPath, 0o600); } catch { /* Windows may ignore POSIX modes. */ }
       createdEnv = true;
-      console.log(`[open-mcp setup] Created ${envPath} with generated 64-char OPEN_MCP_HOOK_KEY and ADMIN_PASSWORD.`);
+      console.log(`[open-mcp setup] Created ${envPath} with generated 64-char OPEN_MCP_HOOK_KEY.`);
       console.log("[open-mcp setup] Store OPEN_MCP_HOOK_KEY separately from backups, for example in a password manager. Backups cannot be decrypted without it.");
-      console.log(`[open-mcp setup] Admin password (shown once): ${adminPassword}`);
-      console.log(`[open-mcp setup] Stored in ${envPath}. Use it to sign in to the Board UI. Agents use the omcp_ API key, not this password.`);
+      console.log("[open-mcp setup] Scheduled encrypted backups default to daily. Run pnpm run backup for an on-demand snapshot. Set OPEN_MCP_BACKUP_MIRROR_DIR to copy them to a second directory.");
+      console.log("[open-mcp setup] Setup does not write ADMIN_PASSWORD. Set a UI password from a local Board request, or use pnpm run admin:setup-code from a phone. The setup code is used up only when that password is saved.");
     } else {
       console.log(`[open-mcp setup] Using existing env file: ${envPath} (not overwritten).`);
       const existing = readEnvFile(envPath);
@@ -267,27 +279,27 @@ async function main() {
         try { chmodSync(envPath, 0o600); } catch { /* Windows may ignore POSIX modes. */ }
         console.log(`[open-mcp setup] Added OPEN_MCP_HOOK_KEY to ${envPath}.`);
         console.log("[open-mcp setup] Store OPEN_MCP_HOOK_KEY separately from backups, for example in a password manager. Backups cannot be decrypted without it.");
-      }
-      const afterHook = readEnvFile(envPath);
-      if (!afterHook.ADMIN_PASSWORD && !afterHook.ADMIN_TOKEN) {
-        const adminPassword = randomBytes(24).toString("base64url");
-        const current = readFileSync(envPath, "utf8");
-        writeFileSync(envPath, `${current.trimEnd()}\nADMIN_PASSWORD=${adminPassword}\n`, { encoding: "utf8", mode: 0o600 });
-        try { chmodSync(envPath, 0o600); } catch { /* Windows may ignore POSIX modes. */ }
-        console.log(`[open-mcp setup] Added ADMIN_PASSWORD to ${envPath}.`);
-        console.log(`[open-mcp setup] Admin password (shown once): ${adminPassword}`);
-        console.log(`[open-mcp setup] Stored in ${envPath}. Use it to sign in to the Board UI. Agents use the omcp_ API key, not this password.`);
+      console.log("[open-mcp setup] Scheduled encrypted backups default to daily. Run pnpm run backup for an on-demand snapshot. Set OPEN_MCP_BACKUP_MIRROR_DIR to copy them to a second directory.");
       }
       try { chmodSync(envPath, 0o600); } catch { /* Windows may ignore POSIX modes. */ }
     }
 
-    const fileEnv = readEnvFile(envPath);
+    let fileEnv = readEnvFile(envPath);
     const fileBaseUrl = fileEnv.OPEN_MCP_BASE_URL || fileEnv.OPEN_MCP_PUBLIC_URL || "";
     const effectiveBaseUrl = (
       opts.baseUrl ||
       (createdEnv ? baseUrl : fileBaseUrl) ||
       baseUrl
     ).replace(/\/+$/, "");
+    if (isServeBaseUrl(effectiveBaseUrl) && fileEnv.OPEN_MCP_TRUST_PROXY !== "1") {
+      const current = readFileSync(envPath, "utf8");
+      const next = /^#?\s*OPEN_MCP_TRUST_PROXY=.*$/m.test(current)
+        ? current.replace(/^#?\s*OPEN_MCP_TRUST_PROXY=.*$/m, "OPEN_MCP_TRUST_PROXY=1")
+        : `${current.trimEnd()}\nOPEN_MCP_TRUST_PROXY=1\n`;
+      writeFileSync(envPath, next, { encoding: "utf8", mode: 0o600 });
+      fileEnv = readEnvFile(envPath);
+      console.log("[open-mcp setup] Set OPEN_MCP_TRUST_PROXY=1 because the base URL is a Tailscale Serve host. Serve connects from loopback and sets X-Forwarded-For and Tailscale-User-Login.");
+    }
     const effectiveServerName = process.env.OPEN_MCP_SERVER_NAME || fileEnv.OPEN_MCP_SERVER_NAME || "open-mcp";
     const effectiveDbUrl = process.env.DATABASE_URL || fileEnv.DATABASE_URL || "";
     const effectiveDataDir = opts.dataDir || process.env.PGLITE_DATA_DIR || fileEnv.PGLITE_DATA_DIR || ".open-mcp-data";
@@ -330,6 +342,24 @@ async function main() {
         mirrorDir: process.env.OPEN_MCP_BACKUP_MIRROR_DIR || fileEnv.OPEN_MCP_BACKUP_MIRROR_DIR,
       });
 
+      const adminStore = new coreMod.AdminStore(db);
+      await coreMod.registerAllowedHostFromUrl(adminStore, effectiveBaseUrl);
+      const hadData = await coreMod.boardHasExistingData(db);
+      const installKind = await coreMod.ensureInstallMarkers(adminStore, hadData);
+      if (installKind === "upgrade") {
+        try {
+          const host = new URL(effectiveBaseUrl).hostname.toLowerCase();
+          if (host === "localhost" || host === "127.0.0.1" || host === "::1") {
+            console.log("[open-mcp setup] Upgrade: register the tailnet host with --base-url https://<tailnet-host> (or set OPEN_MCP_BASE_URL) so phones can reach Board and Host checks can turn on.");
+          }
+        } catch {
+          console.log("[open-mcp setup] Upgrade: register the tailnet host with --base-url https://<tailnet-host>.");
+        }
+      }
+      const openAdmin = ["1", "true", "yes", "on"].includes(
+        String(process.env.OPEN_MCP_INSECURE_OPEN_ADMIN || fileEnv.OPEN_MCP_INSECURE_OPEN_ADMIN || "").trim().toLowerCase(),
+      ) && !(await adminStore.isOpenAdminDisabled());
+
       notesStore = new notesMod.NotesStore(db, { hookSecret: effectiveHookKey });
       const ownerMember = await notesStore.ensureOwnerMember({
         name: owner.trim() || "Owner",
@@ -347,6 +377,7 @@ async function main() {
           webhookUrl: botWebhook.trim() || undefined,
           webhookSecret: botSecret.trim() || undefined,
           upsert: true,
+          internal: true,
         });
       }
 
@@ -361,15 +392,22 @@ async function main() {
         }
       }
 
-      const keyStore = new coreMod.ApiKeyStore(db);
-      const bindTarget = createdBot?.handle || label.trim();
-      const boundMember = bindTarget ? await notesStore.findMember(bindTarget) : null;
-      const { key, token } = await keyStore.createKey({
-        label: label.trim() || "default-agent",
-        note: "Minted via pnpm run setup",
-        createdBy: "setup-cli",
-        memberId: boundMember?.id ?? null,
-      });
+      const shouldMintKey = !openAdmin || Boolean(opts.label.trim());
+      let key = null;
+      let token = "";
+      if (shouldMintKey) {
+        const keyStore = new coreMod.ApiKeyStore(db);
+        const bindTarget = createdBot?.handle || label.trim();
+        const boundMember = bindTarget ? await notesStore.findMember(bindTarget) : null;
+        const minted = await keyStore.createKey({
+          label: label.trim() || "default-agent",
+          note: "Minted via pnpm run setup",
+          createdBy: "setup-cli",
+          memberId: boundMember?.id ?? null,
+        });
+        key = minted.key;
+        token = minted.token;
+      }
 
       const mcpUrl = `${effectiveBaseUrl}/mcp`;
       const snippet = JSON.stringify(
@@ -378,7 +416,7 @@ async function main() {
             [effectiveServerName]: {
               url: mcpUrl,
               headers: {
-                Authorization: `Bearer ${token}`,
+                Authorization: `Bearer ${token || "omcp_YOUR_API_KEY"}`,
               },
             },
           },
@@ -407,12 +445,21 @@ async function main() {
       console.log(`Server port     : ${fileEnv.PORT || port}`);
       console.log(`Health check    : ${effectiveBaseUrl}/api/health`);
       console.log(`MCP endpoint    : ${mcpUrl}`);
-      console.log("Bind default    : HOST=127.0.0.1 (set HOST=0.0.0.0 for LAN/Docker; ADMIN_PASSWORD is always required for the UI)");
-      console.log("Admin UI        : sign in with ADMIN_PASSWORD from the env file. Agents use the omcp_ API key on /mcp.");
+      console.log(`Install kind    : ${installKind}`);
+      console.log("Bind default    : HOST=127.0.0.1 (set HOST=0.0.0.0 for LAN/Docker).");
+      console.log("Admin UI        : set a UI password from a local request. Phone setup uses pnpm run admin:setup-code. Recovery is pnpm run admin:recover. Setup does not write ADMIN_PASSWORD. Agents use the omcp_ API key on /mcp.");
       console.log("Spaces          : existing data lives in the default Space (spc_default). Add Space stays disabled until the v2 screens land.");
-      console.log("Trust proxy     : leave OPEN_MCP_TRUST_PROXY off unless a trusted reverse proxy sets X-Forwarded-For. Tailscale Serve and most local proxies connect from loopback.");
-      console.log(`API key label   : ${key.label}`);
-      console.log(`API key (once)  : ${token}`);
+      if (openAdmin) {
+        console.log("Open admin      : OPEN_MCP_INSECURE_OPEN_ADMIN is set. First run can set the password. Setup does not mint a key unless --label is passed.");
+      }
+      console.log(`Allowed host    : registered ${effectiveBaseUrl} for Board, plus loopback and host.docker.internal.`);
+      console.log("Trust proxy     : set OPEN_MCP_TRUST_PROXY=1 for Tailscale Serve. Forwarded client headers are trusted only when that flag is on and the socket peer is loopback.");
+      if (key) {
+        console.log(`API key label   : ${key.label}`);
+        console.log(`API key (once)  : ${token}`);
+      } else {
+        console.log("API key         : not minted. First run or Connect can create one.");
+      }
       console.log("\nCopy-paste MCP client config:");
       console.log(snippet);
       console.log("\nStart the server:");

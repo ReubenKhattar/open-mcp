@@ -33,7 +33,7 @@ pnpm run setup
 pnpm start
 ```
 
-`pnpm run setup` creates `.env` with a generated 64-char `OPEN_MCP_HOOK_KEY` and a random `ADMIN_PASSWORD`, builds the workspace, runs migrations on embedded PGlite, seeds the Directory owner, optionally onboards a bot, mints your first `omcp_` API key, and prints ready-to-paste MCP config snippets. If `.env` has no hook key, setup reuses `OPEN_MCP_HOOK_KEY` from the process environment, then legacy `NOTE_HOOK_KEY`, and generates a key only when none of those exist. The admin password is printed once and stored in `.env`. Store `OPEN_MCP_HOOK_KEY` separately from backups, for example in a password manager. Restore a backup with `pnpm run restore -- --file <backup> --yes` while the server is stopped. If `revoked-keys.json` is corrupt, move that file aside and run the same restore. CLI restore then takes the disaster path and does not mint a new install id over the bad file. Agents use the `omcp_` API key on `/mcp`, not the admin password. Assignment Groups are optional. If you do not pass `--port` or `PORT` and `3000` is already in use, setup selects a free port and writes it to `.env`. An explicit `--port` or `PORT` that is already taken fails immediately with a collision message.
+`pnpm run setup` creates `.env` with a generated 64-char `OPEN_MCP_HOOK_KEY`, builds the workspace, runs migrations on embedded PGlite, seeds the Directory owner, optionally onboards a bot, mints the first `omcp_` API key, and prints ready-to-paste MCP config snippets. If `.env` has no hook key, setup reuses `OPEN_MCP_HOOK_KEY` from the process environment, then legacy `NOTE_HOOK_KEY`, and generates a key only when none of those exist. Setup never writes `ADMIN_PASSWORD`. Set a UI password from a local Board request, or run `pnpm run admin:setup-code` from a phone. Store `OPEN_MCP_HOOK_KEY` separately from backups, for example in a password manager. Take an on-demand encrypted backup with `pnpm run backup`. Restore a backup with `pnpm run restore -- --file <backup> --yes` while the server is stopped. If `revoked-keys.json` is corrupt, move that file aside and run the same restore. CLI restore then takes the disaster path and does not mint a new install id over the bad file. Agents use the `omcp_` API key on `/mcp`, not the admin password. Assignment Groups are optional. If you do not pass `--port` or `PORT` and `3000` is already in use, setup selects a free port and writes it to `.env`. An explicit `--port` or `PORT` that is already taken fails immediately with a collision message.
 
 Non-interactive bootstrap:
 
@@ -45,17 +45,12 @@ pnpm run setup -- --non-interactive --owner "Roob" --bot "Alfred" --bot-role "Ch
 
 - **Zero-config local run:** Works immediately on embedded PGlite with no database install. Set `DATABASE_URL` to switch to PostgreSQL automatically.
 - **Modular MCP architecture:** `@open-mcp/core` handles the HTTP JSON-RPC transport (protocol `2025-03-26` and `2024-11-05`, batching, CORS, optional SSE), pluggable tool modules, API keys, OAuth 2.1 + PKCE, rate limiting, and audit logs.
-- **Board module (`@open-mcp/tools-notes`):** 60 MCP tools covering Directory users/bots, notes, handoffs, optional assignment groups and rosters, projects, activity timeline, signed webhook delivery queue, label routing, changed-since polling, parent/subtask and dependency links, due dates/SLAs, search, daily notes, trash/restore, and JSON export/import.
-- **Spaces:** Board stores records, members, groups, projects, hooks, keys, deliveries, and OAuth tokens in a Space. The default Space is id `spc_default`, name `Default`, slug `default`. Handles, project slugs, and group slugs are unique inside one Space.
+- **Board module (`@open-mcp/tools-notes`):** 67 Board MCP tools covering Directory users/bots, notes, handoffs, optional assignment groups and rosters, projects, labels, activity timeline, signed webhook delivery queue, label routing, changed-since polling, parent/subtask and dependency links, due dates/SLAs, search, daily notes, trash/restore, and JSON export/import. Admin backup tools `list_backups`, `create_backup`, `restore_backup`, and `delete_backup` bring the `/mcp` total to **71**.
+- **Spaces:** Board stores records, members, groups, projects, labels, hooks, keys, deliveries, and OAuth tokens in a Space. The default Space is id `spc_default`, name `Default`, slug `default`. Handles, project slugs, group slugs, and label names are unique inside one Space.
 - **Directory + webhook-first routing:** Onboard a user or bot in one step. Records default to **Caller**, **Assigned To**, and optional **Watch List**. The acting member never receives their own webhook.
 - **Reliable webhook queue:** Deliveries are persisted before send. Failures retry with exponential backoff and jitter, then become dead. Delivery is **at-least-once**. Receivers should drop duplicate `X-Open-MCP-Delivery` ids.
-- **Webhook Delivery Log:** Every delivery is recorded with status (`pending` / `retrying` / `delivered` / `dead`), attempt count, next attempt time, last error, delivery id, and event id. Replay a single delivery or all failed deliveries for a target.
-- **Optional Assignment Groups:** Shared queues remain available, with Directory member rosters and **My Groups' Work**. 1-to-1 bot/human handoffs do not require a fake one-person group.
-- **Encrypted webhooks:** AES-256-GCM encrypted Bearer and HMAC signing secrets at rest. Directory member webhooks are the default delivery path. The global webhook remains an optional firehose for the default Space. Includes such as `for:alfred` limit it to matching records; excludes such as `-watchdog` skip those records and win over includes.
-- **Changed-since polling:** `GET /api/changes` and MCP `list_changes` return records after an opaque sequence cursor, filterable by assignee, label, and group.
 - **Encrypted backups:** Full snapshots are AES-256-GCM encrypted with a key derived from `OPEN_MCP_HOOK_KEY`. Public JSON exports stay redacted.
-- **Dual authentication:** Labeled, individually revocable `omcp_` Bearer API keys plus OAuth 2.1 + PKCE. Each key and each OAuth token is bound to one Space.
-- **Responsive Web UI:** Full-width workspace with Light / Dark / System theme, live SSE refresh, Acting as, Assigned to Me / Opened by Me / My Groups' Work / Unassigned, Directory + Delivery Log, Board list and Kanban, record detail, Groups & Projects, API Keys & Connect, and Setup.
+- **Dual authentication:** Labeled, individually revocable `omcp_` Bearer API keys plus OAuth 2.1 + PKCE. Each key and each OAuth token is bound to one Space. Keys can be read-only or limited to projects and labels.
 
 ## Spaces and `X-Open-MCP-Space`
 
@@ -67,57 +62,80 @@ An `omcp_` key is bound to one Space. Every `/mcp` tool called with that key use
 
 `MCP_TOKEN`, when set, is bound to `OPEN_MCP_MCP_TOKEN_SPACE`, default `spc_default`. A different `space` argument returns `-32004`. Unsetting `MCP_TOKEN` disables it. OAuth consent names the Space and binds the issued token to that Space.
 
+Admin MCP calls authenticate with `ADMIN_TOKEN`, or with `ADMIN_PASSWORD` when no UI password hash is stored, and pass the `space` argument. A Space-scoped admin MCP call that omits `space` returns JSON-RPC `-32602` `Space required.`
+
 Admin copy moves a record into another Space: `POST /api/board/:id/copy` with the source Space in `X-Open-MCP-Space` and `target_space_id` in the body. The copy gets a new id in the target Space's Inbox and keeps title, body, kind, status, priority, and due date. The source record stays in the selected Space.
 
 Lists, search, counts, SSE, and the overdue sweep filter by Space. The environment firehose `OPEN_MCP_WEBHOOK_URL` receives events from the default Space only.
 
-## Key and Space errors
+## Key scopes and errors
+
+Each key has `access` (`read` or `write`), optional `projectIds`, and optional `labelNames`. An empty project list means every project in the key's Space. An empty label list means every label in the key's Space. Both restrictions apply together when both are set. A restriction whose last project or last label was deleted stays restricted and matches nothing (`restriction_mode=deny_all`). A key cannot be moved to another Space. Rotate copies the old key's Space and scopes onto the new key. The rotate response includes `oldKeyStillActive: true`. The old secret is never returned.
+
+A presented `omcp_` credential is never an admin credential. An invalid or revoked `omcp_` key returns HTTP 401. It does not fall through to open admin, even when `OPEN_MCP_INSECURE_OPEN_ADMIN=1`.
 
 | Case | REST | MCP |
 | --- | --- | --- |
-| Missing or unknown `omcp_` key, `MCP_TOKEN`, or OAuth token | 401 | 401 |
-| Id in another Space, unknown Space, or a key that names another Space | 404 `{ "error": "not_found", "code": "not_found" }` | `-32004` `Not found.` |
-| Add Space while the v2 screens are not shipped | 403 `add_space_disabled` | not an MCP tool |
+| Missing, unknown, or revoked `omcp_` key | 401 | 401 |
+| Read-only key on a write | 403 `{ "error": "This key is read-only.", "code": "scope_read_only" }` | `-32003`, same message, `data.code` `scope_read_only` |
+| Project outside the key | 403 `scope_project` | `-32003` `scope_project` |
+| Label outside the key | 403 `scope_label` | `-32003` `scope_label` |
+| Admin-only action with a key | 403 `{ "error": "This action requires admin.", "code": "admin_required" }` | `-32003` `admin_required` |
+| Id in another Space, or outside project/label scope | 404 `{ "error": "not_found", "code": "not_found" }` | `-32004` `Not found.` |
 
-Read-only key scopes, project and label restrictions, `expected_version`, and 409 conflicts are not shipped yet.
+A read-only key receives `scope_read_only` before `admin_required`. A restricted key that asks for a record outside its project or label scope receives 404. Export, import, purge, backups, Spaces, password changes, and the audit log are admin-only.
 
-## Admin password and sessions
+`add_to_named_note` creates a new record when the name has no match. When the name matches a record hidden from the key's scope, it returns Not found and does not create a second record. That Not found response reveals that a hidden title exists. This is accepted behavior.
 
-The Web UI and admin API require `ADMIN_PASSWORD` or `ADMIN_TOKEN`. If both are unset, admin routes stay locked, including on loopback. Setup generates `ADMIN_PASSWORD` when it is missing. Agents use an `omcp_` API key on `/mcp`, not the admin password.
+If a key is bound to a Directory member, mutations use that member as `actor_id` when the caller omits `actor`, `actor_id`, and `actor_handle`. A passed actor still wins on this version.
 
-`ADMIN_TOKEN` authorizes admin routes. Login uses `ADMIN_PASSWORD`. The session cookie `omcp_admin` lasts 14 days.
+## Versions, `expected_version`, and If-Match
 
-`OPEN_MCP_INSECURE_OPEN_ADMIN=1` reopens admin with no password and is unsafe. Use it only as a last resort.
+Editable entities start at version 1 and increase by 1 on every successful write: records, members, groups, projects, labels, hooks, and Spaces. GET responses include `version` and `ETag: "<version>"`.
 
-Login lockout: HTTP 429 with `Retry-After` and `{ "error": "Too many login attempts. Try again later." }`. A correct password during lockout still returns 429. An existing session cookie or a valid `ADMIN_TOKEN` keeps working and is the recovery path. Defaults: 10 failures per address and 30 global per 60 seconds. The address is the socket address unless `OPEN_MCP_TRUST_PROXY=1`.
+REST updates send `If-Match`. Accepted values are a strong quoted ETag `"5"` or a bare integer `5`, with no surrounding whitespace. Weak tags (`W/"5"`), `*`, lists, surrounding whitespace, and other values return HTTP 400 `{ "error": "If-Match must be a quoted ETag (\"5\") or a bare integer (5), with no surrounding whitespace.", "code": "invalid_if_match" }`. A missing version returns HTTP 428 `{ "error": "Version required.", "code": "version_required" }`. A mismatch returns HTTP 409 `{ "error": "Version conflict.", "code": "version_conflict", "current": { ... } }`. A restricted key receives a redacted `current`: hidden linked ids and titles are stripped.
 
-Argon2 UI password hashes, server-side session rows, `pnpm run admin:recover`, and setup codes are not shipped yet.
+MCP update tools require `expected_version`, except claim by title. A missing `expected_version` returns JSON-RPC `-32602` `Version required.` A stale value returns JSON-RPC `-32009`, message `Version conflict: current version is <n>. Reload and retry.`, with `data.current` set to the current entity. Restricted keys receive a redacted `current`. Existing bots that omit `expected_version` receive the conflict, reload, and retry.
 
-## Endpoints per client location
+Claim is atomic. Claim by record id requires `expected_version`. Claim by title may omit it. The loser receives 409 on REST or `-32009` on MCP. Upserting an existing Directory member, and member, group, and webhook deletes, also require the current version.
+
+## Admin password, sessions, recovery, and setup code
+
+Password sources, in order: the UI hash if one is stored, otherwise `ADMIN_PASSWORD`. The UI hash is Argon2id. `ADMIN_TOKEN` is a separate machine credential for admin routes. It is not accepted on the login form. Setup never writes `ADMIN_PASSWORD`.
+
+Sessions are server-side rows. The cookie `omcp_admin` is HttpOnly, SameSite=Lax, and Path=/. Expiry is 14 days. Setting or changing the password signs out every other session.
+
+A request is local only when the socket remote address is loopback, the `Host` header is a loopback name or address, and the request has none of the forwarded or Tailscale identity headers.
+
+Local recovery: stop the server, then run `pnpm run admin:recover` on the machine that holds the data directory. It clears the UI hash and deletes every session. It does not change `ADMIN_PASSWORD`, and it does not turn open admin back on. On Windows, stop the Board process first because PGlite locks the data directory.
+
+Setup code: `pnpm run admin:setup-code` prints a single-use code. The phone submits it to `POST /api/auth/setup-code`. The code is used up only when the password is saved.
+
+`OPEN_MCP_INSECURE_OPEN_ADMIN=1` opens admin with no password only while open admin has never been disabled and no UI hash and no `ADMIN_PASSWORD` exist. Saving a password sets `open_admin_disabled`. A presented `omcp_` key still cannot use open admin.
+
+Login lockout: HTTP 429 with `Retry-After`. A correct password during lockout still returns 429. An existing session or `ADMIN_TOKEN` still works. A session cookie plus an invalid machine header returns 401. Login and setup-code failures use separate buckets.
+
+Browser mutations require an `Origin` that matches the registered scheme, host, and port. A `Host` outside the allowlist returns 400 `host_not_allowed` once a Public URL or tailnet host is registered. `OPEN_MCP_TRUST_PROXY=1` is required for Tailscale Serve. Forwarded headers are trusted only when that flag is on and the socket peer is loopback. `Tailscale-User-Login` wins over `X-Forwarded-For`.
+
+## Endpoints per client location and Public URL
 
 | Where the client runs | Endpoint it should use | Example when the server listens on port 3200 |
 | --- | --- | --- |
 | Same machine as the server | `http://127.0.0.1:<port>` | `http://127.0.0.1:3200` |
 | A container on that machine | `http://host.docker.internal:<port>` | `http://host.docker.internal:3200` |
-| A phone or another device | The reachable base URL, typically the tailnet HTTPS URL | `https://board.tailnet.example` |
+| A phone or another device | The Public URL, typically the tailnet HTTPS URL | `https://board.tailnet.example` |
 
-Set `OPEN_MCP_BASE_URL` or `OPEN_MCP_PUBLIC_URL` to the reachable URL so OAuth metadata and copy-paste MCP snippets use that host. The Connect endpoint chooser and Settings Public URL override are not shipped yet.
+Environment, read at process start: `OPEN_MCP_BASE_URL`, then `OPEN_MCP_PUBLIC_URL`, then `PUBLIC_URL`. `pnpm run setup -- --base-url <url>` writes that URL and registers the host. Extra hosts can be listed in `OPEN_MCP_ALLOWED_HOSTS`.
 
 ## Encrypted backups, hook key, mirror, restore, and rollback
 
-Store `OPEN_MCP_HOOK_KEY` separately from backups, for example in a password manager. Backups cannot be decrypted without it. The key must be at least 16 characters. The development fallback `open-mcp-local-dev-hook-encryption-key` cannot write a full backup. Encryption is AES-256-GCM. The key is HKDF-SHA256 of `OPEN_MCP_HOOK_KEY` with info `open-mcp-backup-v1`. A later rotation can keep the previous key in `OPEN_MCP_HOOK_KEY_PREVIOUS` so older backups still decrypt.
+Store `OPEN_MCP_HOOK_KEY` separately from backups, for example in a password manager. Backups cannot be decrypted without it. The key must be at least 16 characters. Encryption is AES-256-GCM. A later rotation can keep the previous key in `OPEN_MCP_HOOK_KEY_PREVIOUS`.
 
-A backup is an encrypted full snapshot. It includes key hashes, webhook secrets, and the revoked-key denylist, still encrypted inside the snapshot. Public exports stay redacted and do not restore key hashes or webhook secrets.
+A backup is an encrypted full snapshot. It includes key hashes, webhook secrets, and the revoked-key denylist. It excludes the admin password hash, session rows, and setup-code rows. Restore keeps the current admin rows, the current `install_kind`, and `open_admin_disabled`.
 
-Backup directory: `OPEN_MCP_BACKUP_DIR`, default `backups/` under the state directory. Optional second copy: `OPEN_MCP_BACKUP_MIRROR_DIR`. The denylist mirror file is `revoked-keys.json.enc` under the mirror directory. If a corrupt denylist blocks the mirror flush, the server stays up, logs the error, and Settings shows the denylist warning from `GET /api/settings`.
+Backup directory: `OPEN_MCP_BACKUP_DIR`, default `backups/` under the state directory. Optional second copy: `OPEN_MCP_BACKUP_MIRROR_DIR`. Scheduled backups default to daily. Retention defaults: scheduled 14, manual 14, `pre_restore` 7. Setup shows the backup catalog, schedule, retention, upload, and restore. `pnpm run backup` writes an on-demand snapshot. When the server is running, that command calls the backup API.
 
 If the database freshness check fails during startup, Board stops before migration. It does not treat that error as an empty database.
-
-Denylist paths:
-
-- PGlite: `<PGLITE_DATA_DIR>/revoked-keys.json`, default `.open-mcp-data/revoked-keys.json`
-- Postgres: `<OPEN_MCP_STATE_DIR>/revoked-keys.json`
-- Docker default when `OPEN_MCP_STATE_DIR` is unset: `/data/open-mcp/revoked-keys.json`
 
 CLI restore, with the server stopped:
 
@@ -126,21 +144,15 @@ pnpm run restore -- --file <backup>
 pnpm run restore -- --file <backup> --yes
 ```
 
-The first command prints a preview. `--yes` applies the restore. Same-install means the local install id matches the backup. Disaster means a fresh install, a mismatched id, a missing or unreadable local list, or a genuinely pre-v2 backup restored onto a different install. A disaster restore with no trusted list refuses unless `--keep-keys-inactive` or `--revoke-all-restored-keys` is passed. Every merge is union-only. A revoked key stays revoked. A pre-Spaces backup rolls the schema back to the pre-Spaces layout.
+Live restore requires `confirm: true`. Typed restore errors include `backup_malformed`, `backup_decrypt_failed`, `backup_unsupported_version`, `backup_not_found`, `backup_id_required`, `backup_mirror_timeout`, `restore_confirm_required`, `restore_keys_confirm_required`, `restore_schema_blocked`, `restore_schema_unknown`, and `restore_conflict`. An unexpected restore failure returns REST 400 `{ "error": "restore_failed", "code": "restore_failed" }` or MCP `-32000` `restore_failed`. The response does not include database text.
 
-If `revoked-keys.json` is corrupt or unreadable, Board refuses to start and refuses to mint a new install id. Stop the server. Move the corrupt file aside, for example to `revoked-keys.json.corrupt`. Then run CLI restore. With no readable local list, restore takes the disaster path and does not mint a new install id over the bad file. If the server is already running and a later corrupt denylist only blocks the mirror flush, Board stays up and Settings shows the denylist warning.
+If `revoked-keys.json` is corrupt or unreadable, Board refuses to start and refuses to mint a new install id. Stop the server. Move the corrupt file aside, for example to `revoked-keys.json.corrupt`. Then run CLI restore. With no readable local list, restore takes the disaster path.
 
-Backup schedule, retention UI, and phone upload are not shipped yet.
+Rollback to the previous Board version:
 
-Rollback to the previous Board version after a successful upgrade:
-
-1. Export or back up with the new version first if those writes must be kept. The pre-migration backup does not contain writes made after the upgrade.
-2. Stop the server.
-3. Run `pnpm run restore -- --file <pre-migration backup> --yes --rollback-pre-v2`.
-4. The command checks that `ADMIN_PASSWORD` or `ADMIN_TOKEN` is set. If neither is set, it aborts and prints: `Set ADMIN_PASSWORD or ADMIN_TOKEN before rollback. The previous version cannot use the v2 UI password.`
-5. It then looks for `OPEN_MCP_INSECURE_OPEN_ADMIN` in the current process environment, `.env`, Windows user environment variables, Windows system environment variables, the scheduled task or service environment, and Docker Compose including `env_file`. If the flag is set in a place the command cannot clear, it aborts and prints the matching instruction to unset or remove it, then rerun rollback.
-6. Only after those checks pass does restore replace the database with the snapshot, mark denylisted keys revoked in that database, and mark undelivered deliveries `dead` with reason `held_for_replay`.
-7. Start the previous Board version only after the preflight passes.
+1. Stop the server.
+2. Run `pnpm run restore -- --file <pre-migration backup> --yes --rollback-pre-v2`.
+3. The command checks that `ADMIN_PASSWORD` or `ADMIN_TOKEN` is set, and that `OPEN_MCP_INSECURE_OPEN_ADMIN` is unset in every checked location.
 
 ## Webhooks
 
@@ -151,17 +163,21 @@ When a signing secret is set, every delivery includes:
 - `X-Open-MCP-Delivery` and `X-Open-MCP-Event-Id`
 - `X-Open-MCP-Event`
 
-Reject timestamps older than 5 minutes. HMAC signing secrets are optional. `X-Open-MCP-Signature-Previous` and Space fields on the signed payload are not shipped yet.
+During the 24-hour overlap after HMAC rotation, Board also sends `X-Open-MCP-Signature-Previous`. A new member, group, or global webhook generates an HMAC secret by default.
 
-LAN HTTP stays off by default. Loopback HTTP is always allowed. Public hosts still require HTTPS. HTTPS to private or loopback addresses is allowed. Already-stored private HTTP targets remain grandfathered until revoked.
+The signed payload includes `space_id`, the Space `slug`, and `record_url`. Hooks fire only for events in their own Space. Import and restore suppress per-record webhooks and emit one `import.completed` or `restore.completed` event for that Space after commit. `restore.completed` is a Space-level event. It goes to unfiltered hooks and exclude-only hooks such as `-watchdog`. Include-filtered hooks such as `for:alfred` do not receive it. A failed restore emits nothing. `record_url` is empty on those Space-level events.
+
+Deleting a label disables member, group, and global hooks in that Space when the deleted label was their last include or last exclude filter. Queued deliveries for a disabled hook become dead with reason `hook_disabled`.
+
+LAN HTTP stays off by default. Loopback HTTP is always allowed. Public hosts still require HTTPS.
 
 ## Rate limits, pagination, and time zones
 
-Admin login, OAuth authorize, and invalid admin tokens are rate-limited. Defaults: 10 failures per address and 30 global per 60 seconds. Per-key and per-Space request caps are not shipped yet.
+Admin login, setup-code attempts, OAuth authorize, and invalid admin tokens are rate-limited. Defaults: 10 failures per address and 30 global per 60 seconds. Per-key 120/min and per-Space 600/min caps are not shipped yet.
 
-`list_changes` and `GET /api/changes` use an opaque sequence cursor. Cursor pagination of 50 rows on every list is not shipped yet.
+`list_changes` and `GET /api/changes` use an opaque sequence cursor. Cursor pagination of 50 rows on every Board list is not shipped yet.
 
-Due dates are stored as timestamps. A Board timezone setting and date-only due dates are not shipped yet.
+Due dates are stored as timestamps. A Board timezone setting is not shipped yet.
 
 ## Default Board workflow
 
@@ -169,14 +185,15 @@ Due dates are stored as timestamps. A Board timezone setting and date-only due d
 2. Onboard each bot with its webhook URL and Bearer secret in Directory.
 3. Create records with Caller and Assigned To. Assignment Group is optional.
 4. Rely on member webhooks instead of polling. Bind the bot's `omcp_` key to its Directory member, or pass `actor` / `actor_id`, so self-actions do not loop.
+5. Pass `expected_version` on updates. Reload and retry after a conflict.
 
 ## Upgrading
 
-1. Pull the new version and restart. Before the first pre-migration backup, Board creates the install id and seeds the denylist from keys already revoked in the database. Then Board writes the pre-migration backup. Each migration runs in its own transaction. On success the process listens.
-2. If a migration fails, that migration rolls back. Earlier successful migrations in this boot stay applied. The process does not listen and exits non-zero. The log names the migration id, the error, and the backup file.
-3. Existing rows move into the default Space. The current UI keeps working because a missing `X-Open-MCP-Space` header uses `spc_default`. Add Space stays disabled.
-4. Keys, webhooks, HMAC secrets, and MCP clients keep working. Existing keys gain the default Space.
-5. Existing installs with no admin secret lock the Board UI and every admin API. Run `pnpm run setup` so it can append `ADMIN_PASSWORD`, then restart. Agents keep using their `omcp_` key.
+1. Pull the new version and restart. Before the first pre-migration backup, Board creates the install id and seeds the denylist. Each migration runs in its own transaction.
+2. Existing rows move into the default Space. The current UI keeps working because a missing `X-Open-MCP-Space` header uses `spc_default`. Add Space stays disabled.
+3. Existing keys become read-write on the default Space, with no project or label restriction.
+4. Setup never writes `ADMIN_PASSWORD`. If the install has no UI password, `ADMIN_PASSWORD`, or `ADMIN_TOKEN`, the Board UI and admin API stay locked. Set a UI password from a local request, or run `pnpm run admin:setup-code`.
+5. Existing bots that omit `expected_version` receive the version error and should reload and retry.
 6. If a later problem appears, use the rollback steps above.
 
 ## Environment Variables
@@ -187,33 +204,23 @@ Due dates are stored as timestamps. A Board timezone setting and date-only due d
 | `HOST` | `127.0.0.1` | Bind address. Use `0.0.0.0` to listen on all interfaces (LAN/Docker). |
 | `OPEN_MCP_SERVER_NAME` | `open-mcp` | Server name shown in MCP `initialize` and Web UI |
 | `OPEN_MCP_APP_NAME` | `Board` | Primary display name shown in the Web UI wordmark |
-| `OPEN_MCP_BASE_URL` | *(inferred)* | Reachable base URL for OAuth metadata and connect snippets. Alias: `OPEN_MCP_PUBLIC_URL` |
+| `OPEN_MCP_BASE_URL` | *(inferred)* | Public URL. Aliases: `OPEN_MCP_PUBLIC_URL`, then `PUBLIC_URL` |
+| `OPEN_MCP_ALLOWED_HOSTS` | *(unset)* | Extra allowed `Host` values |
 | `OPEN_MCP_OWNER_NAME` | `Owner` | Directory owner display name seeded on first boot |
-| `OPEN_MCP_OWNER_HANDLE` | *(derived)* | Optional Directory owner handle |
 | `DATABASE_URL` | *(unset)* | PostgreSQL connection string; omit to use embedded PGlite |
 | `PGLITE_DATA_DIR` | `.open-mcp-data` | Local directory for PGlite storage |
-| `MCP_TOKEN` | *(unset)* | Optional Space-bound MCP bearer. Bound to `OPEN_MCP_MCP_TOKEN_SPACE` |
+| `MCP_TOKEN` | *(unset)* | Optional Space-bound MCP bearer |
 | `OPEN_MCP_MCP_TOKEN_SPACE` | `spc_default` | Space id bound to `MCP_TOKEN` |
-| `OPEN_MCP_HOOK_KEY` | *(required; generated by setup)* | Secret (>= 16 chars) for webhook encryption and encrypted backups. Store it separately from backups, for example in a password manager. Setup reuses an existing environment value, then legacy `NOTE_HOOK_KEY`, before generating a new key. |
-| `NOTE_HOOK_KEY` | *(unset)* | Legacy hook-key alias. Setup copies it to `OPEN_MCP_HOOK_KEY` when the new name is missing. |
+| `OPEN_MCP_HOOK_KEY` | *(required; generated by setup)* | Secret for webhook encryption and encrypted backups. Setup reuses an existing environment value, then legacy `NOTE_HOOK_KEY`. |
+| `NOTE_HOOK_KEY` | *(unset)* | Legacy hook-key alias |
 | `OPEN_MCP_HOOK_KEY_PREVIOUS` | *(unset)* | Previous hook key, only while older backups still need to decrypt |
-| `OPEN_MCP_STATE_DIR` | *(data dir or `/data/open-mcp` in Docker)* | Directory for `revoked-keys.json` when using Postgres, and in Docker |
 | `OPEN_MCP_BACKUP_DIR` | `backups/` under the state directory | Local encrypted backup directory |
 | `OPEN_MCP_BACKUP_MIRROR_DIR` | *(unset)* | Optional second copy of backups and the encrypted denylist |
-| `OPEN_MCP_WEBHOOK_URL` | *(unset)* | Optional global firehose webhook URL. Default Space only |
-| `OPEN_MCP_WEBHOOK_SIGNING_SECRET` | *(unset)* | Optional HMAC signing secret for the env firehose URL |
-| `OPEN_MCP_WEBHOOK_MAX_ATTEMPTS` | `8` | Max delivery attempts before a webhook is marked dead |
-| `OPEN_MCP_WEBHOOK_RETRY_MS` | `500` | Base delay for exponential backoff with jitter |
-| `OPEN_MCP_WEBHOOK_MAX_AGE_MS` | `86400000` | Max age of a queued delivery before it is marked dead |
-| `OPEN_MCP_ALLOW_LAN_HTTP` | `false` | Allow plain HTTP webhook targets on RFC1918, link-local, `.local`, and `host.docker.internal` |
-| `OPEN_MCP_REVOKE_GRANDFATHERED_LAN_HTTP` | `false` | Stop delivering to already-stored LAN HTTP targets after LAN HTTP is turned off |
-| `ADMIN_PASSWORD` | *(unset)* | Web UI password. Setup generates it when missing. |
+| `OPEN_MCP_WEBHOOK_URL` | *(unset)* | Optional global firehose. Default Space only |
+| `ADMIN_PASSWORD` | *(unset)* | UI password fallback when no UI hash is stored. Setup does not write it. |
 | `ADMIN_TOKEN` | *(unset)* | Machine credential for admin routes |
-| `OPEN_MCP_INSECURE_OPEN_ADMIN` | *(unset)* | Dangerous last resort. Opens admin with no password. |
-| `OPEN_MCP_TRUST_PROXY` | *(unset)* | Set to `1` only behind a trusted reverse proxy |
-| `OPEN_MCP_ADMIN_LOGIN_MAX_FAILURES` | `10` | Failed admin password/token attempts allowed per client IP in the window |
-| `OPEN_MCP_ADMIN_LOGIN_GLOBAL_MAX_FAILURES` | `30` | Failed admin attempts allowed across all IPs in the window |
-| `OPEN_MCP_ADMIN_LOGIN_WINDOW_MS` | `60000` | Window for the per-IP and global admin failure caps |
+| `OPEN_MCP_INSECURE_OPEN_ADMIN` | *(unset)* | Dangerous last resort. A presented `omcp_` key never uses open admin. |
+| `OPEN_MCP_TRUST_PROXY` | *(unset)* | Set to `1` for Tailscale Serve or another trusted reverse proxy |
 | `DEFAULT_PROJECT` | `Inbox` | Default project name when omitted |
 | `ALLOW_QUERY_TOKEN` | `false` | Set to `true` to allow `?token=` auth on `/mcp` |
 
@@ -236,6 +243,7 @@ apps/
 scripts/
   setup.mjs       Cross-platform bootstrap: owner seed, optional bot onboarding, API key
   restore.mjs     CLI restore and pre-v2 rollback
+  backup.mjs      On-demand encrypted backup
 docs/
   SKILL.md        Shareable Board skill for Directory + assigned_to webhook routing
 ```
@@ -251,10 +259,10 @@ Keep the new module's public name distinct from `open-mcp` and from Board.
 ## Connecting a local agent runtime
 
 1. Onboard the runtime in Directory with a webhook URL, optional Bearer secret, and an HMAC signing secret.
-2. Verify `X-Open-MCP-Signature`.
+2. Verify `X-Open-MCP-Signature`. During rotation, also accept `X-Open-MCP-Signature-Previous`.
 3. Drop duplicate `X-Open-MCP-Delivery` ids.
 4. Poll `list_changes` or `GET /api/changes` if the runtime was offline. Persist `next_cursor`.
-5. The key can only see records in its own Space.
+5. Read `space_id` and `record_url` from the payload. `restore.completed` is Space-level and has an empty `record_url`.
 
 ## Verification
 

@@ -22,17 +22,17 @@ describe("directory member delete REST and MCP", () => {
   });
 
   async function json(path: string, init?: RequestInit) {
-    const res = await instance.app.request(`http://127.0.0.1:3000${path}`, {
-      ...init,
-      headers: { ...adminHeaders(), ...(init?.headers ?? {}) },
-    });
-    return { res, body: await res.json() as Record<string, unknown> };
+    const { adminRequest } = await import("./if-match.js");
+    return adminRequest(instance, path, init);
   }
 
   it("requires admin credentials for preview and delete", async () => {
     const preview = await instance.app.request("http://127.0.0.1:3000/api/directory/missing/delete-preview");
     expect(preview.status).toBe(401);
-    const del = await instance.app.request("http://127.0.0.1:3000/api/directory/missing", { method: "DELETE" });
+    const del = await instance.app.request("http://127.0.0.1:3000/api/directory/missing", {
+      method: "DELETE",
+      headers: { origin: "http://127.0.0.1:3000" },
+    });
     expect(del.status).toBe(401);
   });
 
@@ -76,12 +76,12 @@ describe("directory member delete REST and MCP", () => {
     const token = key.body.token as string;
     const previewCall = await instance.app.request("http://127.0.0.1:3000/mcp", {
       method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+      headers: { "content-type": "application/json", authorization: `Bearer ${TEST_ADMIN_PASSWORD}` },
       body: JSON.stringify({
         jsonrpc: "2.0",
         id: 1,
         method: "tools/call",
-        params: { name: "preview_delete_directory_member", arguments: { handle: "mcp-delete-bot" } },
+        params: { name: "preview_delete_directory_member", arguments: { handle: "mcp-delete-bot", space: "spc_default" } },
       }),
     });
     expect(previewCall.status).toBe(200);
@@ -90,12 +90,12 @@ describe("directory member delete REST and MCP", () => {
 
     const deleteCall = await instance.app.request("http://127.0.0.1:3000/mcp", {
       method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+      headers: { "content-type": "application/json", authorization: `Bearer ${TEST_ADMIN_PASSWORD}` },
       body: JSON.stringify({
         jsonrpc: "2.0",
         id: 2,
         method: "tools/call",
-        params: { name: "delete_directory_member", arguments: { handle: "mcp-delete-bot", revoke_keys: false } },
+        params: { name: "delete_directory_member", arguments: { handle: "mcp-delete-bot", revoke_keys: false, space: "spc_default", expected_version: (mcpMember.body.member as { version: number }).version } },
       }),
     });
     expect(deleteCall.status).toBe(200);

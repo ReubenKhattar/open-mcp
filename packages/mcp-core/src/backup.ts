@@ -1,20 +1,42 @@
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
-import type { DbClient } from "./db.js";
+import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
+import type { DbClient, DbMigration } from "./db.js";
+import { CORE_MIGRATIONS } from "./migrations.js";
 import {
   denylistHas,
   durableWriteJson,
   ensureDenylist,
   hookKeyId,
   readDenylist,
-  readMirror,
+  readMirrorAsync,
   unionDenylist,
   usableHookKey,
   writeDenylist,
   type DenylistEntry,
   type DenylistFile,
 } from "./denylist.js";
+
+export class BackupError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = "BackupError";
+    this.code = code;
+  }
+}
+
+export const BACKUP_REASONS = [
+  "scheduled",
+  "manual",
+  "pre_reset",
+  "pre_delete",
+  "pre_migration",
+  "pre_restore",
+] as const;
+
+export type BackupReasonName = (typeof BACKUP_REASONS)[number];
 
 export interface BackupHeader {
   format: "open-mcp-backup";
@@ -23,6 +45,8 @@ export interface BackupHeader {
   install_id: string;
   created_at: string;
   reason: string;
+  scope?: "board" | "space";
+  space_id?: string;
   nonce: string;
   tag: string;
   ciphertext: string;
@@ -34,24 +58,83 @@ export interface BackupSnapshot {
   tables: Record<string, Record<string, unknown>[]>;
 }
 
-const SKIP_TABLES = new Set<string>();
+export function assertBackupSnapshot(value: unknown): BackupSnapshot {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new BackupError("backup_malformed", "Backup snapshot is malformed.");
+  }
+  const snapshot = value as BackupSnapshot;
+  if (typeof snapshot.installId !== "string" || !snapshot.installId.trim()) {
+    throw new BackupError("backup_malformed", "Backup snapshot is missing an install id.");
+  }
+  if (!snapshot.denylist || typeof snapshot.denylist !== "object" || Array.isArray(snapshot.denylist)) {
+    throw new BackupError("backup_malformed", "Backup snapshot denylist is malformed.");
+  }
+  if (!Array.isArray(snapshot.denylist.entries)) {
+    throw new BackupError("backup_malformed", "Backup snapshot denylist entries are malformed.");
+  }
+  if (!snapshot.tables || typeof snapshot.tables !== "object" || Array.isArray(snapshot.tables)) {
+    throw new BackupError("backup_malformed", "Backup snapshot tables are malformed.");
+  }
+  for (const [table, rows] of Object.entries(snapshot.tables)) {
+    if (!/^[a-z_][a-z0-9_]*$/i.test(table)) {
+      throw new BackupError("backup_malformed", "Backup snapshot has an unsafe table name.");
+    }
+    if (!Array.isArray(rows)) {
+      throw new BackupError("backup_malformed", "Backup snapshot table is malformed.");
+    }
+    for (const row of rows) {
+      if (!row || typeof row !== "object" || Array.isArray(row)) {
+        throw new BackupError("backup_malformed", "Backup snapshot has a malformed row.");
+      }
+      for (const column of Object.keys(row)) {
+        if (!/^[a-z_][a-z0-9_]*$/i.test(column)) {
+          throw new BackupError("backup_malformed", "Backup snapshot has an unsafe column name.");
+        }
+      }
+    }
+  }
+  return snapshot;
+}
+
+export const BACKUP_MIRROR_TIMEOUT_MS = 1500;
+
+/** Admin auth tables stay on the live install. Snapshots, restore, and schema checks skip them. */
+export const BACKUP_SKIP_TABLES = new Set([
+  "admin_password",
+  "admin_sessions",
+  "admin_setup_codes",
+  "admin_setup_grants",
+]);
+
+const SKIP_TABLES = BACKUP_SKIP_TABLES;
 
 function deriveKey(hookKey: string): Buffer {
   return Buffer.from(hkdfSync("sha256", hookKey, Buffer.alloc(0), "open-mcp-backup-v1", 32));
 }
 
-function backupAad(header: Pick<BackupHeader, "format" | "version" | "key_id" | "install_id" | "created_at" | "reason">): Buffer {
-  return Buffer.from(JSON.stringify({
+function backupAad(header: Pick<BackupHeader, "format" | "version" | "key_id" | "install_id" | "created_at" | "reason" | "scope" | "space_id">): Buffer {
+  const payload: Record<string, unknown> = {
     format: header.format,
     version: header.version,
     key_id: header.key_id,
     install_id: header.install_id,
     created_at: header.created_at,
     reason: header.reason,
-  }), "utf8");
+  };
+  if (header.scope) {
+    payload.scope = header.scope;
+    payload.space_id = header.space_id ?? "";
+  }
+  return Buffer.from(JSON.stringify(payload), "utf8");
 }
 
-export function encryptBackup(snapshot: BackupSnapshot, hookKey: string, reason: string): BackupHeader {
+export function encryptBackup(
+  snapshot: BackupSnapshot,
+  hookKey: string,
+  reason: string,
+  scope: "board" | "space" = "board",
+  spaceId = "",
+): BackupHeader {
   const key = usableHookKey(hookKey);
   const nonce = randomBytes(12);
   const headerBase = {
@@ -61,6 +144,8 @@ export function encryptBackup(snapshot: BackupSnapshot, hookKey: string, reason:
     install_id: snapshot.installId,
     created_at: new Date().toISOString(),
     reason,
+    scope,
+    space_id: spaceId,
   };
   const cipher = createCipheriv("aes-256-gcm", deriveKey(key), nonce);
   cipher.setAAD(backupAad(headerBase));
@@ -86,19 +171,21 @@ export function decryptBackup(header: BackupHeader, hookKey: string): BackupSnap
         decipher.update(Buffer.from(header.ciphertext, "base64")),
         decipher.final(),
       ]).toString("utf8");
-      const snapshot = JSON.parse(plain) as BackupSnapshot;
+      const snapshot = assertBackupSnapshot(JSON.parse(plain));
       if (snapshot.installId !== header.install_id) {
-        throw new Error("Backup header install_id does not match the decrypted snapshot");
+        throw new BackupError("backup_malformed", "Backup header install_id does not match the decrypted snapshot");
       }
       if (snapshot.denylist?.installId && snapshot.denylist.installId !== snapshot.installId) {
-        throw new Error("Backup denylist install id does not match the decrypted snapshot");
+        throw new BackupError("backup_malformed", "Backup denylist install id does not match the decrypted snapshot");
       }
       return snapshot;
     } catch (err) {
+      if (err instanceof BackupError) throw err;
       lastError = err;
     }
   }
-  throw new Error(lastError instanceof Error ? `Backup decrypt failed: ${lastError.message}` : "Backup decrypt failed");
+  void lastError;
+  throw new BackupError("backup_decrypt_failed", "Backup decrypt failed");
 }
 
 async function listTables(db: DbClient): Promise<string[]> {
@@ -112,6 +199,9 @@ async function listTables(db: DbClient): Promise<string[]> {
 
 export async function snapshotDatabase(db: DbClient, stateDir: string): Promise<BackupSnapshot> {
   return db.withTransaction(async (tx) => {
+    if (tx.driver === "postgres") {
+      await tx.query("set transaction isolation level repeatable read");
+    }
     const denylist = readDenylist(stateDir);
     if (!denylist) throw new Error("Revoked-key denylist is missing or unreadable");
     const tables: Record<string, Record<string, unknown>[]> = {};
@@ -126,6 +216,117 @@ export async function snapshotDatabase(db: DbClient, stateDir: string): Promise<
 function quoteIdent(name: string): string {
   if (!/^[a-z_][a-z0-9_]*$/i.test(name)) throw new Error(`Unsafe table name: ${name}`);
   return `"${name}"`;
+}
+
+export interface WriteBackupResult {
+  path: string;
+  filename: string;
+  mirrorCopied: boolean;
+  mirrorError: string;
+}
+
+export function isBackupReason(reason: string): reason is BackupReasonName {
+  return (BACKUP_REASONS as readonly string[]).includes(reason);
+}
+
+export function isIsoTimestamp(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(value)) return false;
+  return Number.isFinite(Date.parse(value));
+}
+
+export function backupFilename(createdAt: string, reason: string): string {
+  if (!isIsoTimestamp(createdAt)) throw new Error("Backup created_at must be a valid ISO timestamp.");
+  if (!isBackupReason(reason)) throw new Error("Backup reason is not recognized.");
+  const stamp = createdAt.replace(/[:.]/g, "-");
+  if (!/^[0-9TZ-]+$/.test(stamp)) throw new Error("Backup filename is unsafe.");
+  return `${stamp}-${reason}.json`;
+}
+
+export function resolveBackupPath(backupDir: string, filename: string): string {
+  if (!filename || filename !== filename.trim()) throw new Error("Backup filename is unsafe.");
+  if (filename.includes("/") || filename.includes("\\") || filename.includes(":") || filename.includes("..")) {
+    throw new Error("Backup filename is unsafe.");
+  }
+  if (!/^[A-Za-z0-9._-]+\.json$/.test(filename)) throw new Error("Backup filename is unsafe.");
+  const root = resolve(backupDir);
+  const resolved = resolve(root, filename);
+  if (dirname(resolved) !== root) throw new Error("Backup path is outside the backup directory.");
+  return resolved;
+}
+
+export function resolveBackupTempPath(backupDir: string, filename: string): string {
+  if (!filename || filename !== filename.trim()) throw new Error("Backup filename is unsafe.");
+  if (filename.includes("/") || filename.includes("\\") || filename.includes(":") || filename.includes("..")) {
+    throw new Error("Backup filename is unsafe.");
+  }
+  if (!/^[A-Za-z0-9._-]+\.tmp$/.test(filename)) throw new Error("Backup filename is unsafe.");
+  const root = resolve(backupDir);
+  const resolved = resolve(root, filename);
+  if (dirname(resolved) !== root) throw new Error("Backup path is outside the backup directory.");
+  return resolved;
+}
+
+export async function withBackupTimeout<T>(work: Promise<T>, timeoutMs = BACKUP_MIRROR_TIMEOUT_MS): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<T>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("timeout")), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export function canonicalBackupContent(header: BackupHeader, hookKey: string): string {
+  const snapshot = decryptBackup(header, hookKey);
+  return JSON.stringify({
+    installId: snapshot.installId,
+    createdAt: header.created_at,
+    reason: header.reason,
+    scope: header.scope ?? "board",
+    spaceId: header.space_id ?? "",
+    denylist: snapshot.denylist,
+    tables: snapshot.tables,
+  });
+}
+
+export async function writeBackupDetailed(options: {
+  db: DbClient;
+  stateDir: string;
+  backupDir: string;
+  hookKey: string;
+  reason: string;
+  mirrorDir?: string;
+  scope?: "board" | "space";
+  spaceId?: string;
+}): Promise<WriteBackupResult> {
+  const snapshot = await snapshotDatabase(options.db, options.stateDir);
+  const header = encryptBackup(
+    snapshot,
+    options.hookKey,
+    options.reason,
+    options.scope ?? "board",
+    options.spaceId ?? "",
+  );
+  mkdirSync(options.backupDir, { recursive: true });
+  const filename = backupFilename(header.created_at, options.reason);
+  const file = resolveBackupPath(options.backupDir, filename);
+  durableWriteJson(file, header);
+  let mirrorCopied = false;
+  let mirrorError = "";
+  if (options.mirrorDir?.trim()) {
+    try {
+      await writeMirrorBackup(options.mirrorDir, filename, header);
+      mirrorCopied = true;
+    } catch (err) {
+      // Local backup stays. Mirror failure is reported by the caller.
+      mirrorError = err instanceof Error ? err.message : String(err);
+    }
+  }
+  return { path: file, filename, mirrorCopied, mirrorError };
 }
 
 function bareTableName(value: string): string {
@@ -186,6 +387,114 @@ function snapshotIsPreSpaces(snapshot: BackupSnapshot): boolean {
   return !note || !("space_id" in note);
 }
 
+function snapshotMigrationIds(snapshot: BackupSnapshot): Set<string> | null {
+  const rows = snapshot.tables.open_mcp_migrations;
+  if (!rows) return null;
+  return new Set(rows.map((row) => String(row.id ?? "")).filter(Boolean));
+}
+
+function snapshotMissingMigration(snapshot: BackupSnapshot, id: string): boolean {
+  const backupIds = snapshotMigrationIds(snapshot);
+  if (backupIds) return !backupIds.has(id);
+  if (id === "core_0006_key_scopes") {
+    const key = snapshot.tables.mcp_keys?.[0];
+    return !key || !("access" in key);
+  }
+  if (id === "notes_0011_labels") return !snapshot.tables.labels;
+  if (id === "core_0004_admin_auth") return !snapshot.tables.admin_password && !snapshot.tables.board_settings;
+  return false;
+}
+
+async function tableExists(tx: DbClient, table: string): Promise<boolean> {
+  const res = await tx.query<{ table_name: string }>(
+    `select table_name from information_schema.tables
+      where table_schema = 'public' and table_name = $1`,
+    [table],
+  );
+  return res.rows.length > 0;
+}
+
+/** Recreate board_settings if a pre-notes_0006 restore dropped it, then write the live install markers. */
+export async function restorePreservedAdminMarkers(
+  tx: DbClient,
+  markers: { installKind: string; openAdminWasDisabled: boolean },
+): Promise<void> {
+  if (!markers.installKind && !markers.openAdminWasDisabled) return;
+  if (!(await tableExists(tx, "board_settings"))) {
+    await tx.query(`
+      create table if not exists board_settings (
+        key text primary key,
+        value text not null default '',
+        updated_at timestamptz not null default now()
+      )
+    `);
+  }
+  if (markers.installKind) {
+    await tx.query(
+      `insert into board_settings (key, value, updated_at) values ('install_kind', $1, now())
+       on conflict (key) do update set value = excluded.value, updated_at = now()`,
+      [markers.installKind],
+    );
+  }
+  if (markers.openAdminWasDisabled) {
+    await tx.query(
+      `insert into board_settings (key, value, updated_at) values ('open_admin_disabled', 'true', now())
+       on conflict (key) do update set value = excluded.value, updated_at = now()`,
+    );
+  }
+}
+
+async function dropKeyScopeSchemaForRollback(tx: DbClient, dropAuditLog: boolean): Promise<void> {
+  if (await tableExists(tx, "labels")) await tx.query("delete from labels");
+  if (dropAuditLog && await tableExists(tx, "admin_audit_log")) await tx.query("delete from admin_audit_log");
+  await tx.query("drop table if exists labels");
+  if (dropAuditLog) await tx.query("drop table if exists admin_audit_log");
+  await tx.query("alter table if exists mcp_keys drop column if exists access");
+  await tx.query("alter table if exists mcp_keys drop column if exists project_ids");
+  await tx.query("alter table if exists mcp_keys drop column if exists label_names");
+  await tx.query("alter table if exists mcp_keys drop column if exists restriction_mode");
+  await tx.query("delete from open_mcp_migrations where id in ('core_0006_key_scopes', 'notes_0011_labels')");
+}
+
+async function rollbackMigrationsMissingFromBackup(
+  tx: DbClient,
+  snapshot: BackupSnapshot,
+  migrations: DbMigration[],
+): Promise<void> {
+  const backupIds = snapshotMigrationIds(snapshot);
+  if (backupIds) {
+    const applied = await tx.query<{ id: string }>("select id from open_mcp_migrations");
+    const appliedIds = new Set(applied.rows.map((row) => row.id));
+    const reversing = [...migrations]
+      .reverse()
+      .filter((migration) => migration.down && appliedIds.has(migration.id) && !backupIds.has(migration.id));
+    for (const migration of reversing) {
+      await tx.exec(migration.down!);
+      await tx.query("delete from open_mcp_migrations where id = $1", [migration.id]);
+    }
+  }
+  if (snapshotMissingMigration(snapshot, "notes_0011_labels")) {
+    if (await tableExists(tx, "labels")) await tx.query("delete from labels");
+    await tx.query("drop table if exists labels");
+    await tx.query("delete from open_mcp_migrations where id = $1", ["notes_0011_labels"]);
+  }
+    if (snapshotMissingMigration(snapshot, "core_0006_key_scopes")) {
+    await dropKeyScopeSchemaForRollback(tx, snapshotMissingMigration(snapshot, "core_0004_admin_auth"));
+  }
+  if (snapshotMissingMigration(snapshot, "core_0004_admin_auth")) {
+    await tx.query("drop table if exists admin_sessions");
+    await tx.query("drop table if exists admin_setup_grants");
+    await tx.query("drop table if exists admin_setup_codes");
+    await tx.query("drop table if exists admin_password");
+    if (!snapshot.tables.board_settings) await tx.query("drop table if exists board_settings");
+    await tx.query("delete from open_mcp_migrations where id in ('core_0004_admin_auth', 'core_0005_admin_sessions')");
+  }
+  if (!snapshot.tables.backup_catalog) {
+    await tx.query("drop table if exists backup_catalog");
+    await tx.query("delete from open_mcp_migrations where id = $1", ["core_0007_backup_catalog"]);
+  }
+}
+
 async function dropSpaceSchemaForRollback(tx: DbClient): Promise<void> {
   const spaces = await tx.query<{ table_name: string }>(
     `select table_name from information_schema.tables
@@ -227,6 +536,16 @@ async function dropSpaceSchemaForRollback(tx: DbClient): Promise<void> {
     await tx.query(`alter table if exists ${quoteIdent(table)} drop column if exists space_id`);
   }
   await tx.query("alter table if exists board_notes drop column if exists project_id");
+  await tx.query("alter table if exists board_notes drop column if exists version");
+  await tx.query("alter table if exists directory_members drop column if exists version");
+  await tx.query("alter table if exists assignment_groups drop column if exists version");
+  await tx.query("alter table if exists projects drop column if exists version");
+  await tx.query("alter table if exists note_hooks drop column if exists version");
+  await tx.query("alter table if exists labels drop column if exists version");
+  await tx.query("alter table if exists board_notes drop column if exists due_on");
+  await tx.query("alter table if exists board_notes drop column if exists due_date_only");
+  await tx.query("alter table if exists board_notes drop column if exists sla_on");
+  await tx.query("alter table if exists board_notes drop column if exists sla_date_only");
   await tx.query("drop table if exists spaces");
   await tx.query("drop index if exists projects_space_slug_uidx");
   await tx.query("drop index if exists assignment_groups_space_slug_uidx");
@@ -274,29 +593,90 @@ export async function writeBackup(options: {
   hookKey: string;
   reason: string;
   mirrorDir?: string;
+  scope?: "board" | "space";
+  spaceId?: string;
 }): Promise<string> {
-  const snapshot = await snapshotDatabase(options.db, options.stateDir);
-  const header = encryptBackup(snapshot, options.hookKey, options.reason);
-  mkdirSync(options.backupDir, { recursive: true });
-  const file = join(options.backupDir, `${header.created_at.replace(/[:.]/g, "-")}-${options.reason}.json`);
-  durableWriteJson(file, header);
-  if (options.mirrorDir?.trim()) {
-    try {
-      mkdirSync(options.mirrorDir, { recursive: true });
-      durableWriteJson(join(options.mirrorDir, `${header.created_at.replace(/[:.]/g, "-")}-${options.reason}.json`), header);
-    } catch {
-      // Local backup stays. Mirror failure is reported by the caller if needed.
-    }
+  return (await writeBackupDetailed(options)).path;
+}
+
+export function parseBackupHeader(value: unknown): BackupHeader {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new BackupError("backup_malformed", "Backup body must be an object.");
   }
-  return file;
+  const parsed = value as BackupHeader;
+  if (parsed.format !== "open-mcp-backup" || parsed.version !== 1) {
+    throw new BackupError("backup_unsupported_version", "Unsupported backup version.");
+  }
+  if (!isIsoTimestamp(String(parsed.created_at ?? ""))) {
+    throw new BackupError("backup_malformed", "Backup created_at must be a valid ISO timestamp.");
+  }
+  if (!isBackupReason(String(parsed.reason ?? ""))) {
+    throw new BackupError("backup_malformed", "Backup reason is not recognized.");
+  }
+  if (parsed.scope && parsed.scope !== "board" && parsed.scope !== "space") {
+    throw new BackupError("backup_malformed", "Backup scope is not recognized.");
+  }
+  return parsed;
+}
+
+export function parseBackupBytes(bytes: Buffer): BackupHeader {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(bytes.toString("utf8"));
+  } catch {
+    throw new BackupError("backup_malformed", "Uploaded file is not valid JSON.");
+  }
+  return parseBackupHeader(parsed);
 }
 
 export function readBackupFile(path: string): BackupHeader {
-  const parsed = JSON.parse(readFileSync(path, "utf8")) as BackupHeader;
-  if (parsed.format !== "open-mcp-backup" || parsed.version !== 1) {
-    throw new Error("Not an open-mcp backup");
+  return parseBackupHeader(JSON.parse(readFileSync(path, "utf8")));
+}
+
+export async function readBackupFileAsync(path: string, timeoutMs = BACKUP_MIRROR_TIMEOUT_MS): Promise<BackupHeader> {
+  const bytes = await withBackupTimeout(readFile(path), timeoutMs);
+  return parseBackupBytes(bytes);
+}
+
+export async function writeMirrorBackup(
+  mirrorDir: string,
+  filename: string,
+  header: BackupHeader,
+  timeoutMs = BACKUP_MIRROR_TIMEOUT_MS,
+): Promise<void> {
+  const dest = resolveBackupPath(mirrorDir, filename);
+  await withBackupTimeout((async () => {
+    await mkdir(mirrorDir, { recursive: true });
+    await writeFile(dest, `${JSON.stringify(header, null, 2)}\n`, { mode: 0o600 });
+  })(), timeoutMs);
+}
+
+export async function listBackupFilesAsync(
+  backupDir: string,
+  timeoutMs = BACKUP_MIRROR_TIMEOUT_MS,
+): Promise<string[]> {
+  try {
+    const info = await withBackupTimeout(stat(backupDir), timeoutMs);
+    if (!info.isDirectory()) return [];
+  } catch (err) {
+    if (err instanceof Error && err.message === "timeout") throw err;
+    return [];
   }
-  return parsed;
+  const names = await withBackupTimeout(readdir(backupDir), timeoutMs);
+  const files: string[] = [];
+  for (const name of names) {
+    if (!name.endsWith(".json") || name === "backup-index.json") continue;
+    const path = join(backupDir, name);
+    const fileInfo = await withBackupTimeout(stat(path), timeoutMs);
+    if (fileInfo.isFile()) files.push(path);
+  }
+  return files;
+}
+
+export interface PreviewKey {
+  id: string;
+  label: string;
+  prefix: string;
 }
 
 export interface RestorePreview {
@@ -304,6 +684,87 @@ export interface RestorePreview {
   warning: string;
   inactiveKeys: boolean;
   revoked: DenylistEntry[];
+  stayRevoked: PreviewKey[];
+  becomeActive: PreviewKey[];
+  heldDeliveries: number;
+  counts: Record<string, number>;
+  schemaCompatible: boolean;
+  restoreBlocked: string;
+}
+
+export function publicRestorePreview(preview: RestorePreview): Omit<RestorePreview, "revoked"> {
+  const { revoked: _revoked, ...safe } = preview;
+  return safe;
+}
+
+const LIVE_RESTORE_BLOCKED =
+  "This backup does not match the current Board schema. Restore it with the CLI rollback path in the server log, not from the live UI.";
+const LIVE_RESTORE_UNKNOWN =
+  "This backup includes a migration or table that this Board does not know. Live restore is refused.";
+
+export function schemaRestoreError(blocked: string): BackupError {
+  if (blocked === LIVE_RESTORE_UNKNOWN) {
+    return new BackupError("restore_schema_unknown", LIVE_RESTORE_UNKNOWN);
+  }
+  return new BackupError("restore_schema_blocked", LIVE_RESTORE_BLOCKED);
+}
+
+async function currentMigrationIds(db: DbClient): Promise<string[]> {
+  try {
+    const res = await db.query<{ id: string }>("select id from open_mcp_migrations order by id");
+    return res.rows.map((row) => row.id);
+  } catch {
+    return [];
+  }
+}
+
+async function schemaCompatibility(db: DbClient, snapshot: BackupSnapshot): Promise<{ schemaCompatible: boolean; restoreBlocked: string }> {
+  const currentMigrations = await currentMigrationIds(db);
+  const backupMigrations = (snapshot.tables.open_mcp_migrations ?? []).map((row) => String(row.id ?? "")).filter(Boolean);
+  const currentTables = await listTables(db);
+  const backupTables = new Set(Object.keys(snapshot.tables));
+  const missingMigration = currentMigrations.some((id) => !backupMigrations.includes(id));
+  const missingTable = currentTables.some((table) => table !== "backup_catalog" && !SKIP_TABLES.has(table) && !backupTables.has(table));
+  const unknownMigration = backupMigrations.some((id) => !currentMigrations.includes(id));
+  const unknownTable = [...backupTables].some((table) => table !== "backup_catalog" && !SKIP_TABLES.has(table) && !currentTables.includes(table));
+  if (unknownMigration || unknownTable) {
+    return { schemaCompatible: false, restoreBlocked: LIVE_RESTORE_UNKNOWN };
+  }
+  if (missingMigration || missingTable) {
+    return { schemaCompatible: false, restoreBlocked: LIVE_RESTORE_BLOCKED };
+  }
+  return { schemaCompatible: true, restoreBlocked: "" };
+}
+
+function previewKeys(snapshot: BackupSnapshot, revoked: DenylistEntry[], inactiveKeys: boolean): {
+  stayRevoked: PreviewKey[];
+  becomeActive: PreviewKey[];
+} {
+  const stayRevoked: PreviewKey[] = [];
+  const becomeActive: PreviewKey[] = [];
+  for (const row of snapshot.tables.mcp_keys ?? []) {
+    const key: PreviewKey = {
+      id: String(row.id ?? ""),
+      label: String(row.label ?? ""),
+      prefix: String(row.token_prefix ?? ""),
+    };
+    const listed = revoked.some((entry) => entry.id === key.id || entry.tokenHash === String(row.token_hash ?? ""));
+    if (inactiveKeys || listed || row.status === "revoked") stayRevoked.push(key);
+    else becomeActive.push(key);
+  }
+  return { stayRevoked, becomeActive };
+}
+
+function snapshotCounts(snapshot: BackupSnapshot): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const [table, rows] of Object.entries(snapshot.tables)) {
+    counts[table] = rows.length;
+  }
+  return counts;
+}
+
+function heldDeliveryCount(snapshot: BackupSnapshot): number {
+  return (snapshot.tables.webhook_deliveries ?? []).filter((row) => row.status === "pending" || row.status === "retrying").length;
 }
 
 export async function previewRestore(options: {
@@ -318,16 +779,42 @@ export async function previewRestore(options: {
   const local = readDenylist(options.stateDir);
   const sameInstall = Boolean(local && snapshot.installId && local.installId === snapshot.installId);
   const dbRevoked = await currentRevocations(options.db);
+  const schema = await schemaCompatibility(options.db, snapshot);
   if (sameInstall && local) {
     const revoked = unionDenylist([...local.entries, ...snapshot.denylist.entries, ...dbRevoked]);
     const mirrorDir = options.mirrorDir?.trim() || process.env.OPEN_MCP_BACKUP_MIRROR_DIR?.trim();
-    const warning = mirrorDir && !readMirror(mirrorDir, options.hookKey)
+    let mirrorReadable = true;
+    if (mirrorDir) {
+      try {
+        mirrorReadable = Boolean(await readMirrorAsync(mirrorDir, options.hookKey));
+      } catch {
+        mirrorReadable = false;
+      }
+    }
+    const warning = mirrorDir && !mirrorReadable
       ? "Revocation mirror unavailable. Restore used the local list."
       : "";
-    return { path: "same-install", warning, inactiveKeys: false, revoked };
+    const keys = previewKeys(snapshot, revoked, false);
+    return {
+      path: "same-install",
+      warning,
+      inactiveKeys: false,
+      revoked,
+      ...keys,
+      heldDeliveries: heldDeliveryCount(snapshot),
+      counts: snapshotCounts(snapshot),
+      ...schema,
+    };
   }
   const mirrorDir = options.mirrorDir?.trim() || process.env.OPEN_MCP_BACKUP_MIRROR_DIR?.trim();
-  const mirror = mirrorDir ? readMirror(mirrorDir, options.hookKey) : null;
+  let mirror: DenylistFile | null = null;
+  if (mirrorDir) {
+    try {
+      mirror = await readMirrorAsync(mirrorDir, options.hookKey);
+    } catch {
+      mirror = null;
+    }
+  }
   const backupEntries = snapshot.denylist?.entries ?? revokedRows(snapshot);
   const revoked = unionDenylist([
     ...(local?.entries ?? []),
@@ -336,11 +823,17 @@ export async function previewRestore(options: {
     ...backupEntries,
   ]);
   const trusted = Boolean(mirrorDir && mirror);
+  const inactiveKeys = !trusted;
+  const keys = previewKeys(snapshot, revoked, inactiveKeys);
   return {
     path: "disaster",
     warning: trusted ? "" : "No trusted revocation list. Restored keys stay inactive unless confirmed.",
-    inactiveKeys: !trusted,
+    inactiveKeys,
     revoked,
+    ...keys,
+    heldDeliveries: heldDeliveryCount(snapshot),
+    counts: snapshotCounts(snapshot),
+    ...schema,
   };
 }
 
@@ -417,10 +910,15 @@ export async function restoreBackup(options: {
   keepKeysInactive?: boolean;
   revokeAllRestoredKeys?: boolean;
   rollbackPreV2?: boolean;
+  live?: boolean;
+  migrations?: DbMigration[];
 }): Promise<RestorePreview> {
   const preview = await previewRestore(options);
+  if (options.live && !preview.schemaCompatible) {
+    throw schemaRestoreError(preview.restoreBlocked);
+  }
   if (preview.inactiveKeys && !options.keepKeysInactive && !options.revokeAllRestoredKeys) {
-    throw new Error("Disaster restore needs --keep-keys-inactive or --revoke-all-restored-keys");
+    throw new BackupError("restore_keys_confirm_required", "Disaster restore needs keepKeysInactive or revokeAllRestoredKeys");
   }
   const localBefore = readDenylist(options.stateDir);
   if (!localBefore) {
@@ -436,20 +934,35 @@ export async function restoreBackup(options: {
       reason: "pre_restore",
       mirrorDir: options.mirrorDir,
     });
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    throw new Error(`Pre-restore backup failed: ${message}`);
+  } catch {
+    throw new Error("Pre-restore backup failed");
   }
   const header = readBackupFile(options.backupPath);
   const snapshot = decryptBackup(header, options.hookKey);
   const local = readDenylist(options.stateDir);
   const installId = local?.installId || snapshot.installId;
 
+  const migrations = options.migrations ?? CORE_MIGRATIONS;
   await options.db.withTransaction(async (tx) => {
+    const settingsTable = await tx.query<{ table_name: string }>(
+      `select table_name from information_schema.tables
+        where table_schema = 'public' and table_name = 'board_settings'`,
+    );
+    const preserved = settingsTable.rows.length
+      ? await tx.query<{ key: string; value: string }>(
+        `select key, value from board_settings where key in ('install_kind', 'open_admin_disabled')`,
+      )
+      : { rows: [] as { key: string; value: string }[] };
+    const currentInstallKind = preserved.rows.find((row) => row.key === "install_kind")?.value?.trim() ?? "";
+    const currentOpenAdminDisabled = preserved.rows.find((row) => row.key === "open_admin_disabled")?.value?.trim() ?? "";
+    const openAdminWasDisabled = ["1", "true", "yes"].includes(currentOpenAdminDisabled.toLowerCase());
+    await rollbackMigrationsMissingFromBackup(tx, snapshot, migrations);
     if (snapshotIsPreSpaces(snapshot)) {
       await dropSpaceSchemaForRollback(tx);
     }
-    const tables = Object.keys(snapshot.tables).filter((table) => table !== "record_watchers" || !snapshotIsPreSpaces(snapshot));
+    const tables = Object.keys(snapshot.tables).filter((table) =>
+      !SKIP_TABLES.has(table) && (table !== "record_watchers" || !snapshotIsPreSpaces(snapshot)),
+    );
     const { deleteOrder, insertOrder } = await foreignKeyTableOrder(tx, tables);
     for (const table of deleteOrder) {
       await tx.query(`delete from ${quoteIdent(table)}`);
@@ -480,6 +993,10 @@ export async function restoreBackup(options: {
       );
       if (projects.rows.length) await restorePr1UniqueConstraints(tx);
     }
+    await restorePreservedAdminMarkers(tx, {
+      installKind: currentInstallKind,
+      openAdminWasDisabled,
+    });
     await resetOwnedSequences(tx);
     const keys = await tx.query<{ id: string; token_hash: string; status: string }>(
       "select id, token_hash, status from mcp_keys",
@@ -576,10 +1093,15 @@ export async function prepareDatabase(options: {
 
 export function listBackupFiles(backupDir: string): string[] {
   if (!existsSync(backupDir)) return [];
-  return readdirSync(backupDir)
-    .filter((name) => name.endsWith(".json"))
-    .map((name) => join(backupDir, name))
-    .filter((path) => statSync(path).isFile());
+  try {
+    if (!statSync(backupDir).isDirectory()) return [];
+    return readdirSync(backupDir)
+      .filter((name) => name.endsWith(".json") && name !== "backup-index.json")
+      .map((name) => join(backupDir, name))
+      .filter((path) => statSync(path).isFile());
+  } catch {
+    return [];
+  }
 }
 
 export function serverLockPath(stateDir: string): string {

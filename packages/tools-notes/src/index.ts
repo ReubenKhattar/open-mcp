@@ -10,3 +10,6 @@ export * from "./schedule.js";
 export * from "./signing.js";
 export * from "./labels.js";
 export * from "./webhook-url.js";
+export * from "./webhook-space.js";
+export * from "./versions.js";
+export * from "./key-scope.js";
