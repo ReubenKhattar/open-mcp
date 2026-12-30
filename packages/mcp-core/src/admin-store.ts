@@ -341,6 +341,10 @@ export class AdminStore {
     await this.setSetting(ALLOWED_HOSTS_KEY, JSON.stringify(next));
   }
 
+  async clearAllowedHosts(): Promise<void> {
+    await this.setSetting(ALLOWED_HOSTS_KEY, JSON.stringify([]));
+  }
+
   async recordAudit(input: AdminAuditInput): Promise<void> {
     try {
       await this.db.query(

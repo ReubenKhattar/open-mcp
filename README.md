@@ -104,6 +104,7 @@ Keep the new module's public name distinct from `open-mcp` and from Board.
 | `OPEN_MCP_SERVER_NAME` | `open-mcp` | Server name shown in MCP `initialize` and Web UI |
 | `OPEN_MCP_APP_NAME` | `Board` | Primary display name shown in the Web UI wordmark (`open-mcp · <name>`) |
 | `OPEN_MCP_BASE_URL` | *(inferred)* | Reachable base URL for OAuth metadata and connect snippets (alias: `OPEN_MCP_PUBLIC_URL`) |
+| `OPEN_MCP_RESET_ALLOWED_HOSTS` | *(unset)* | Set to `1` for one start to clear persisted allowed hosts after a scheme lockout. Prefer `pnpm run admin:hosts -- --reset` with the server stopped. |
 | `OPEN_MCP_OWNER_NAME` | `Owner` | Directory owner display name seeded on first boot |
 | `OPEN_MCP_OWNER_HANDLE` | *(derived)* | Optional Directory owner handle |
 | `DATABASE_URL` | *(unset)* | PostgreSQL connection string; omit to use embedded PGlite |
