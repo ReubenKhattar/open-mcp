@@ -14,6 +14,7 @@ If a user handed you this repository URL and asked you to set up and host `open-
 A standalone, self-hostable Model Context Protocol (MCP) platform:
 - Exposes Board MCP tools (currently **60**) over Streamable HTTP JSON-RPC at `/mcp` (protocol `2025-03-26` and `2024-11-05`, optional SSE, CORS).
 - Supports **labeled `omcp_` Bearer API keys** (recommended for agent-to-agent & automated setups) and **OAuth 2.1 + PKCE** discovery.
+- Rotating a key creates a replacement with the same label, Space, and scopes. The rotate response includes `oldKeyStillActive: true`, the old key id and prefix, and the message "old key still active, revoke it when clients are switched". The old secret is never returned. Revoking the old key denylists it immediately.
 - Runs with **zero external database** locally via embedded PGlite, or switches to PostgreSQL automatically when `DATABASE_URL` is set.
 - Stores Board data in Spaces. The default Space is `spc_default`. Admin REST calls may send `X-Open-MCP-Space`. A missing header uses the default Space until the v2 screens land. `MCP_TOKEN` is bound to `OPEN_MCP_MCP_TOKEN_SPACE`. Admin copy is `POST /api/board/:id/copy` with `target_space_id`; the source record stays in the selected Space.
 - Works cross-platform on **Linux, macOS, and Windows**, or anywhere via **Docker**.

@@ -6,13 +6,17 @@ export interface JsonSchema {
 }
 
 export interface McpAuthIdentity {
-  kind: "api_key" | "oauth" | "static_token";
+  kind: "api_key" | "oauth" | "static_token" | "admin";
   id: string;
   label: string;
   /** Directory member bound to this API key, when configured. */
   memberId?: string;
   /** Space this credential is bound to. */
   spaceId?: string;
+  access?: "read" | "write";
+  projectIds?: string[];
+  labelNames?: string[];
+  restrictionMode?: "open" | "deny_all";
 }
 
 export interface McpCallContext {
@@ -24,6 +28,8 @@ export interface McpToolResult {
   text: string;
   isError?: boolean;
   target?: string;
+  rpcCode?: number;
+  rpcData?: Record<string, unknown>;
 }
 
 export interface McpToolDefinition {
@@ -102,6 +108,15 @@ export class McpToolRegistry {
     try {
       return await tool.handler(args, ctx);
     } catch (err) {
+      if (err && typeof err === "object" && "rpcCode" in err && "code" in err && err instanceof Error) {
+        const scoped = err as Error & { rpcCode: number; code: string };
+        return {
+          text: scoped.message,
+          isError: true,
+          rpcCode: scoped.rpcCode,
+          rpcData: { code: scoped.code },
+        };
+      }
       const message = err instanceof Error ? err.message : String(err);
       return { text: message || "Tool execution failed", isError: true };
     }

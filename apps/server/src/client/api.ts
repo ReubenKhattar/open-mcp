@@ -155,6 +155,11 @@ export interface ApiKeyRecord {
   lastUsedAt: string | null;
   revokedAt: string | null;
   memberId: string | null;
+  spaceId?: string;
+  access?: "read" | "write";
+  projectIds?: string[];
+  labelNames?: string[];
+  restrictionMode?: "open" | "deny_all";
 }
 
 export interface RecordActivity {

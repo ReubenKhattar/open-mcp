@@ -81,13 +81,13 @@ describe("global hook label filter REST and MCP", () => {
         method: "POST",
         headers: {
           "content-type": "application/json",
-          authorization: `Bearer ${apiKey}`,
+          authorization: `Bearer ${TEST_ADMIN_PASSWORD}`,
         },
         body: JSON.stringify({
           jsonrpc: "2.0",
           id: 1,
           method: "tools/call",
-          params: { name, arguments: args },
+          params: { name, arguments: { ...args, space: "spc_default" } },
         }),
       });
       return await res.json() as { result?: { content?: { text?: string }[] }; error?: unknown };
