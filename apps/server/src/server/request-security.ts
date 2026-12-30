@@ -229,7 +229,12 @@ export function originAllowed(originHeader: string | undefined, requestHost: str
   const originHost = stripHostPort(parsed.hostname);
   const registered = allowedOriginForHost(originHost, allowed);
   if (!registered) return false;
-  if (originHttps !== registered.https) return false;
+  // Loopback reached over http must keep working even when a saved Public URL recorded https.
+  // An https Origin against an http loopback registration stays rejected.
+  if (originHttps !== registered.https) {
+    const loopbackHttpRecovery = isLoopbackHost(originHost) && registered.https && !originHttps;
+    if (!loopbackHttpRecovery) return false;
+  }
   const originPort = normalizePort(parsed.port, originHttps);
   const requestPort = portFromHostHeader(requestHost);
   const registeredPort = registered.port

@@ -65,7 +65,7 @@ import {
   isVersionConflictError,
 } from "@open-mcp/tools-notes";
 import { AdminAuthLimiter, adminClientIp, socketRemoteAddress } from "./admin-rate-limit.js";
-import { loadConfig, type ServerConfig } from "./config.js";
+import { isLoopbackHost as hostIsLoopback, loadConfig, type ServerConfig } from "./config.js";
 import { ChangeBus } from "./events.js";
 import { BOARD_RESET_CONFIRM, DEFAULT_SPACE_NAME, cancelDeliveriesForReset, resetBoardSpace, resetWholeBoard } from "./board-reset.js";
 import { runConnectTest } from "./connect-test.js";
@@ -424,6 +424,53 @@ export async function createOpenMcpApp(
       error: "This key cannot act as another member.",
       code: "actor_override_forbidden",
     }, 403);
+  }
+
+  function bindBoundKeyActor(c: AdminContext, body: Record<string, unknown>): void {
+    const key = apiKeyFrom(c);
+    if (key?.memberId && !body.actorId && !body.actor_id && !body.actor && !body.actorHandle && !body.actor_handle) {
+      body.actor_id = key.memberId;
+    }
+  }
+
+  function invalidInput(c: AdminContext, field: string) {
+    return c.json({ error: `${field} must be a string.`, code: "invalid_input" }, 400);
+  }
+
+  function readOptionalString(value: unknown): string | undefined | null {
+    if (value === undefined) return undefined;
+    if (value === null) return undefined;
+    if (typeof value !== "string") return null;
+    return value;
+  }
+
+  function requestSchemeConflict(c: AdminContext, host: string, https: boolean): boolean {
+    const requestHost = stripHostPort(currentHost(c));
+    const originHeader = c.req.header("origin") ?? "";
+    let originHost = "";
+    let originHttps: boolean | undefined;
+    try {
+      if (originHeader) {
+        const originUrl = new URL(originHeader);
+        originHost = originUrl.hostname.toLowerCase();
+        originHttps = originUrl.protocol === "https:";
+      }
+    } catch {
+      originHost = "";
+    }
+    const currentListed = allowedOriginForHost(currentHost(c), allowedOrigins);
+    const requestHttps = currentListed?.https ?? originHttps;
+    return (
+      (host === requestHost && requestHttps !== undefined && https !== requestHttps) ||
+      (Boolean(originHost) && host === originHost && originHttps !== undefined && https !== originHttps)
+    );
+  }
+
+  function schemeConflictResponse(c: AdminContext) {
+    return c.json({
+      error: "Refusing to change the http/https scheme of the host serving this request. That change would lock out same-origin writes, including the write that would undo it.",
+      code: "host_scheme_conflict",
+    }, 409);
   }
 
   function notFound(c: Parameters<Parameters<Hono["use"]>[1]>[0]) {
@@ -1200,10 +1247,12 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
     try {
       const space = await resolveSpaceRef(db, c.req.param("id"));
       if (!space) return c.json({ error: "not_found", code: "not_found" }, 404);
-      const body = (await c.req.json().catch(() => ({}))) as { name?: string; slug?: string };
+      const body = (await c.req.json().catch(() => ({}))) as { name?: unknown; slug?: unknown };
+      if (body.name !== undefined && typeof body.name !== "string") return invalidInput(c, "name");
+      if (body.slug !== undefined && typeof body.slug !== "string") return invalidInput(c, "slug");
       const name = String(body.name ?? space.name).trim();
       const slug = String(body.slug ?? space.slug).trim().toLowerCase();
-      if (!name) return c.json({ error: "name is required" }, 400);
+      if (!name) return c.json({ error: "name is required", code: "invalid_input" }, 400);
       await db.query("update spaces set name = $2, slug = $3, version = version + 1, updated_at = now() where id = $1", [space.id, name, slug || space.slug]);
       return c.json({ space: await resolveSpaceRef(db, space.id) });
     } catch (err) {
@@ -1229,7 +1278,8 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       const spaces = await listSpaces(db);
       if (space.id === DEFAULT_SPACE_ID) return c.json({ error: "The default Space cannot be deleted." }, 400);
       if (spaces.length <= 1) return c.json({ error: "The last Space cannot be deleted." }, 400);
-      const body = (await c.req.json().catch(() => ({}))) as { confirm?: string };
+      const body = (await c.req.json().catch(() => ({}))) as { confirm?: unknown };
+      if (body.confirm !== undefined && typeof body.confirm !== "string") return invalidInput(c, "confirm");
       if (String(body.confirm ?? "") !== space.name) {
         return c.json({ error: `Type ${space.name} to confirm.`, code: "confirm_required" }, 400);
       }
@@ -1266,9 +1316,11 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
   app.post("/api/spaces", async (c) => {
     try {
       const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+      if (body.name !== undefined && typeof body.name !== "string") return invalidInput(c, "name");
+      if (body.slug !== undefined && typeof body.slug !== "string") return invalidInput(c, "slug");
       const name = String(body.name ?? "").trim();
       const slug = String(body.slug ?? "").trim().toLowerCase();
-      if (!name) return c.json({ error: "name is required" }, 400);
+      if (!name) return c.json({ error: "name is required", code: "invalid_input" }, 400);
       const id = `spc_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
       const nextSlug = slug || name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || id;
       await db.query(
@@ -1420,7 +1472,9 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
 
   app.post("/api/board/reset", async (c) => {
     try {
-      const body = (await c.req.json().catch(() => ({}))) as { scope?: string; confirm?: string };
+      const body = (await c.req.json().catch(() => ({}))) as { scope?: unknown; confirm?: unknown };
+      if (body.scope !== undefined && typeof body.scope !== "string") return invalidInput(c, "scope");
+      if (body.confirm !== undefined && typeof body.confirm !== "string") return invalidInput(c, "confirm");
       const scope = body.scope === "board" ? "board" : "space";
       const ownerName = process.env.OPEN_MCP_OWNER_NAME?.trim() || "Owner";
       const ownerHandle = process.env.OPEN_MCP_OWNER_HANDLE?.trim() || undefined;
@@ -1496,6 +1550,9 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
   app.post("/api/board", async (c) => {
     try {
       const body = (await c.req.json()) as Record<string, unknown>;
+      const denied = await actorOverrideDenied(c, body);
+      if (denied) return denied;
+      bindBoundKeyActor(c, body);
       const scope = keyScopeOf((c as unknown as { get: (k: string) => unknown }).get("apiKey") as Parameters<typeof keyScopeOf>[0]);
       const projects = await notesStore.listProjects(true);
       const defaults = applyCreateDefaults(
@@ -1661,6 +1718,9 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       const existing = await visibleNote(c, c.req.param("id"));
       if (!existing) return notFound(c);
       const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+      const denied = await actorOverrideDenied(c, body);
+      if (denied) return denied;
+      bindBoundKeyActor(c, body);
       if (!(await noteInSpace(c.req.param("id")))) return notFound(c);
       const expectedVersion = expectedVersionFrom(c, body);
       if (expectedVersion == null) return versionRequired(c);
@@ -1668,6 +1728,7 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
         expectedVersion,
         actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
         actor: body.actor ? String(body.actor) : undefined,
+        actorHandle: body.actorHandle ? String(body.actorHandle) : body.actor_handle ? String(body.actor_handle) : undefined,
       });
       return c.json({ note: await scopedNote(c, note) });
     } catch (err) {
@@ -1680,6 +1741,9 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       const existing = await visibleNote(c, c.req.param("id"));
       if (!existing) return notFound(c);
       const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+      const denied = await actorOverrideDenied(c, body);
+      if (denied) return denied;
+      bindBoundKeyActor(c, body);
       if (!(await noteInSpace(c.req.param("id")))) return notFound(c);
       const expectedVersion = expectedVersionFrom(c, body);
       if (expectedVersion == null) return versionRequired(c);
@@ -1687,6 +1751,7 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
         expectedVersion,
         actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
         actor: body.actor ? String(body.actor) : undefined,
+        actorHandle: body.actorHandle ? String(body.actorHandle) : body.actor_handle ? String(body.actor_handle) : undefined,
       });
       return c.json({ note: await scopedNote(c, note) });
     } catch (err) {
@@ -1921,6 +1986,9 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
   app.post("/api/board/:id/links", async (c) => {
     try {
       const body = (await c.req.json()) as Record<string, unknown>;
+      const denied = await actorOverrideDenied(c, body);
+      if (denied) return denied;
+      bindBoundKeyActor(c, body);
       const toId = String(body.toId ?? body.to_id ?? body.target ?? "");
       if (!(await visibleNote(c, c.req.param("id"))) || !(await visibleNote(c, toId))) return notFound(c);
       const expectedVersion = expectedVersionFrom(c, body);
@@ -1945,6 +2013,9 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
   app.post("/api/board/:id/unlink", async (c) => {
     try {
       const body = (await c.req.json()) as Record<string, unknown>;
+      const denied = await actorOverrideDenied(c, body);
+      if (denied) return denied;
+      bindBoundKeyActor(c, body);
       const toId = String(body.toId ?? body.to_id ?? body.target ?? "");
       if (!(await visibleNote(c, c.req.param("id"))) || !(await visibleNote(c, toId))) return notFound(c);
       const expectedVersion = expectedVersionFrom(c, body);
@@ -2124,6 +2195,9 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
     try {
       const query = (c.req.query("revoke_keys") ?? "").trim().toLowerCase();
       const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+      const denied = await actorOverrideDenied(c, body);
+      if (denied) return denied;
+      bindBoundKeyActor(c, body);
       const existing = await notesStore.findMember(c.req.param("id"));
       if (!existing) return notFound(c);
       const expectedVersion = expectedVersionFrom(c, body);
@@ -2155,6 +2229,9 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
 
   app.post("/api/directory/:id/test-webhook", async (c) => {
     const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const denied = await actorOverrideDenied(c, body);
+    if (denied) return denied;
+    bindBoundKeyActor(c, body);
     const actor = await notesStore.resolveActor({
       actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
       actor: body.actor ? String(body.actor) : undefined,
@@ -2166,6 +2243,9 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
 
   app.post("/api/directory/:id/ping", async (c) => {
     const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const denied = await actorOverrideDenied(c, body);
+    if (denied) return denied;
+    bindBoundKeyActor(c, body);
     const actor = await notesStore.resolveActor({
       actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
       actor: body.actor ? String(body.actor) : undefined,
@@ -2316,6 +2396,9 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
 
   app.post("/api/groups/:id/test-webhook", async (c) => {
     const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const denied = await actorOverrideDenied(c, body);
+    if (denied) return denied;
+    bindBoundKeyActor(c, body);
     const actor = await notesStore.resolveActor({
       actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
       actor: body.actor ? String(body.actor) : undefined,
@@ -2804,17 +2887,24 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
 
   app.patch("/api/first-run", async (c) => {
     try {
-      const body = (await c.req.json()) as { status?: string; step?: string; memberId?: string | null; keyId?: string | null; resume?: boolean };
+      const body = (await c.req.json()) as { status?: unknown; step?: unknown; memberId?: unknown; keyId?: unknown; resume?: unknown };
+      if (body.resume !== undefined && typeof body.resume !== "boolean") return invalidInput(c, "resume");
+      if (body.status !== undefined && typeof body.status !== "string") return invalidInput(c, "status");
+      if (body.step !== undefined && typeof body.step !== "string") return invalidInput(c, "step");
+      if (body.memberId !== undefined && body.memberId !== null && typeof body.memberId !== "string") return invalidInput(c, "memberId");
+      if (body.keyId !== undefined && body.keyId !== null && typeof body.keyId !== "string") return invalidInput(c, "keyId");
+      let statusValue = typeof body.status === "string" ? body.status : undefined;
+      let stepValue = typeof body.step === "string" ? body.step : undefined;
       if (body.resume === true) {
-        body.status = "in_progress";
-        body.step = "resume";
+        statusValue = "in_progress";
+        stepValue = "resume";
       }
-      const status = body.status === "in_progress" || body.status === "done" || body.status === "skipped" ? body.status : undefined;
+      const status = statusValue === "in_progress" || statusValue === "done" || statusValue === "skipped" ? statusValue : undefined;
       return c.json(await updateFirstRunState(db, {
         ...(status ? { status } : {}),
-        ...(body.step !== undefined ? { step: String(body.step) } : {}),
-        ...(body.memberId !== undefined ? { memberId: body.memberId } : {}),
-        ...(body.keyId !== undefined ? { keyId: body.keyId } : {}),
+        ...(stepValue !== undefined ? { step: stepValue } : {}),
+        ...(body.memberId !== undefined ? { memberId: typeof body.memberId === "string" ? body.memberId : null } : {}),
+        ...(body.keyId !== undefined ? { keyId: typeof body.keyId === "string" ? body.keyId : null } : {}),
       }));
     } catch (err) {
       console.error("First-run update failed", err);
@@ -2845,34 +2935,19 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
 
   app.post("/api/allowed-hosts", async (c) => {
     try {
-      const body = (await c.req.json()) as { host?: string; url?: string; confirm?: boolean };
+      const body = (await c.req.json()) as { host?: unknown; url?: unknown; confirm?: unknown };
       if (body.confirm !== true) return c.json({ error: "Confirm the host before registering it.", code: "confirm_required" }, 400);
-      const parsed = parseAllowedHostInput(body.url || body.host);
+      if (body.host !== undefined && typeof body.host !== "string") return invalidInput(c, "host");
+      if (body.url !== undefined && typeof body.url !== "string") return invalidInput(c, "url");
+      const parsed = parseAllowedHostInput((typeof body.url === "string" && body.url) || (typeof body.host === "string" ? body.host : ""));
       if ("error" in parsed) return c.json({ error: parsed.error, code: "invalid_host" }, 400);
-      const requestHost = stripHostPort(currentHost(c));
-      const originHeader = c.req.header("origin") ?? "";
-      let originHost = "";
-      let originHttps: boolean | undefined;
-      try {
-        if (originHeader) {
-          const originUrl = new URL(originHeader);
-          originHost = originUrl.hostname.toLowerCase();
-          originHttps = originUrl.protocol === "https:";
-        }
-      } catch {
-        originHost = "";
-      }
-      const currentListed = allowedOriginForHost(currentHost(c), allowedOrigins);
-      const requestHttps = currentListed?.https ?? originHttps;
-      if (
-        (parsed.host === requestHost && requestHttps !== undefined && parsed.https !== requestHttps) ||
-        (originHost && parsed.host === originHost && originHttps !== undefined && parsed.https !== originHttps)
-      ) {
+      if (!parsed.https && !hostIsLoopback(parsed.host) && parsed.host !== "host.docker.internal") {
         return c.json({
-          error: "Refusing to change the http/https scheme of the host serving this request. That change would lock out same-origin writes, including the write that would undo it.",
+          error: "A public host must use https. Registering it as http would lock out that host's browser writes.",
           code: "host_scheme_conflict",
         }, 409);
       }
+      if (requestSchemeConflict(c, parsed.host, parsed.https)) return schemeConflictResponse(c);
       await adminStore.registerAllowedHost(parsed.host, parsed.https);
       await refreshAdminState();
       await adminStore.recordAudit({
@@ -2895,11 +2970,20 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
 
   app.patch("/api/public-url", async (c) => {
     try {
-      const body = (await c.req.json()) as { publicUrl?: string; public_url?: string; confirmPublicUrl?: boolean };
+      const body = (await c.req.json()) as { publicUrl?: unknown; public_url?: unknown; confirmPublicUrl?: unknown };
       if (body.confirmPublicUrl !== true) {
         return c.json({ error: "Confirm the Public URL change. A wrong host can lock out browser sessions.", code: "confirm_required" }, 400);
       }
-      const next = normalizePublicUrl(String(body.publicUrl ?? body.public_url ?? ""));
+      if (body.publicUrl !== undefined && typeof body.publicUrl !== "string") return invalidInput(c, "publicUrl");
+      if (body.public_url !== undefined && typeof body.public_url !== "string") return invalidInput(c, "public_url");
+      const rawUrl = typeof body.publicUrl === "string" ? body.publicUrl : typeof body.public_url === "string" ? body.public_url : "";
+      const next = normalizePublicUrl(rawUrl);
+      if (next) {
+        const parsed = new URL(next);
+        const host = parsed.hostname.toLowerCase();
+        const https = parsed.protocol === "https:";
+        if (requestSchemeConflict(c, host, https)) return schemeConflictResponse(c);
+      }
       await adminStore.setSetting("public_url", next);
       if (next) await registerAllowedHostFromUrl(adminStore, next);
       await refreshAdminState();
@@ -3035,6 +3119,7 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
   app.patch("/api/settings", async (c) => {
     try {
       const body = (await c.req.json()) as Record<string, unknown>;
+      if (body.timezone !== undefined && typeof body.timezone !== "string") return invalidInput(c, "timezone");
       const settings = await notesStore.updateSettings({
         ...(body.allowLanHttp !== undefined || body.allow_lan_http !== undefined
           ? { allowLanHttp: Boolean(body.allowLanHttp ?? body.allow_lan_http) }
@@ -3051,7 +3136,7 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
         ...(body.webhookMaxAgeMs !== undefined || body.webhook_max_age_ms !== undefined
           ? { webhookMaxAgeMs: Number(body.webhookMaxAgeMs ?? body.webhook_max_age_ms) }
           : {}),
-        ...(body.timezone !== undefined ? { timezone: String(body.timezone) } : {}),
+        ...(body.timezone !== undefined ? { timezone: body.timezone as string } : {}),
         ...(body.timezoneConfirmed !== undefined || body.timezone_confirmed !== undefined
           ? { timezoneConfirmed: Boolean(body.timezoneConfirmed ?? body.timezone_confirmed) }
           : {}),

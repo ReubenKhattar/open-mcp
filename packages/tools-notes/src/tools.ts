@@ -889,7 +889,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     {
       name: "create_note",
       description:
-        "Create a note. Project defaults to Inbox when omitted. Set assigned_to (Directory member) and optional caller/watch_list. Assignment group ('for') is optional, including for handoffs.",
+        "Create a note. Project defaults to Inbox when omitted. Set assigned_to (Directory member) and optional caller/watch_list. Assignment group ('for') is optional, including for handoffs. A bound key may not pass actor, actor_id, or actor_handle for another member.",
       inputSchema: schema(
         {
           title: str,
@@ -1129,7 +1129,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     // 21. delete_note
     {
       name: "delete_note",
-      description: "Move a note to trash (soft delete). Requires expected_version.",
+      description: "Move a note to trash (soft delete). Requires expected_version. A bound key may not pass actor, actor_id, or actor_handle for another member.",
       inputSchema: schema({ id: str, actor: str, actor_id: str, expected_version: { type: "integer" } }, ["id"]),
       async handler(args, ctx): Promise<McpToolResult> {
         const id = need(args, "id", 120);
@@ -2044,7 +2044,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     {
       name: "link_records",
       description:
-        "Link two Board records. kind is blocked_by (from is blocked by to) or related_to. Self-links and blocked_by cycles are rejected. Requires expected_version for the from record. A successful link bumps both records and commits with the version check.",
+        "Link two Board records. kind is blocked_by (from is blocked by to) or related_to. Self-links and blocked_by cycles are rejected. Requires expected_version for the from record. A successful link bumps both records and commits with the version check. A bound key may not pass actor, actor_id, or actor_handle for another member.",
       inputSchema: schema(
         {
           from_id: str,

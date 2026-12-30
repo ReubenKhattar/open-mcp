@@ -343,6 +343,9 @@ export class AdminStore {
 
   async clearAllowedHosts(): Promise<void> {
     await this.setSetting(ALLOWED_HOSTS_KEY, JSON.stringify([]));
+    // A saved Public URL re-registers its host on the next read, including a scheme
+    // that locks out the origin the operator is actually using. Recovery clears both.
+    await this.setSetting("public_url", "");
   }
 
   async recordAudit(input: AdminAuditInput): Promise<void> {

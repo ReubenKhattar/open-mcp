@@ -5,8 +5,8 @@ const reset = process.argv.includes("--reset");
 
 if (!reset) {
   console.error("Usage: pnpm run admin:hosts -- --reset");
-  console.error("Clears persisted allowed hosts so a scheme lockout can be recovered.");
-  console.error("Stop the server first. OPEN_MCP_ALLOWED_HOSTS and the Public URL still apply after restart.");
+  console.error("Clears persisted allowed hosts and the saved Public URL so a scheme lockout can be recovered.");
+  console.error("Stop the server first. OPEN_MCP_ALLOWED_HOSTS and OPEN_MCP_BASE_URL still apply after restart.");
   process.exit(1);
 }
 
@@ -21,7 +21,7 @@ try {
       entityType: "allowed_host",
       summary: "Cleared persisted allowed hosts.",
     });
-    console.log("Cleared persisted allowed hosts.");
+    console.log("Cleared persisted allowed hosts and the saved Public URL.");
     console.log("Restart the server. Loopback hosts stay allowed. Re-register the Public URL or tailnet host after recovery.");
   } finally {
     await db.close();

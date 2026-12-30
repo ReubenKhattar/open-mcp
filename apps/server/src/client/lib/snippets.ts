@@ -18,6 +18,7 @@ export function clientSnippet(tab: ClientTab, serverName: string, endpoint: stri
       [serverName]: {
         url,
         headers: { Authorization: `Bearer ${token}` },
+        // X-API-Key: ${token} is also accepted on /mcp and REST with the same scope rules.
       },
     },
   }, null, 2);

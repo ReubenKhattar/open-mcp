@@ -304,7 +304,7 @@ function PublicUrlSection({
           {warning || "No public or tailnet host is registered. Host checks stay off until you register one."}
         </div>
       )}
-      <p className="muted">Current reachable URL: {config.publicUrl || "unset"}. Changing Public URL can leave an installed phone app on the old origin until it is reinstalled. A wrong host can lock out browser sessions.</p>
+      <p className="muted">Current reachable URL: {config.publicUrl || "unset"}. Changing Public URL can leave an installed phone app on the old origin until it is reinstalled. A wrong host can lock out browser sessions. Do not save an https Public URL while this browser is on http, and do not register a public host as http.</p>
       {error && <div className="error-banner">{error}</div>}
       <div className="field">
         <label htmlFor="public-url">{strings.publicUrl}</label>
@@ -326,6 +326,7 @@ function PublicUrlSection({
         {strings.save}
       </button>
       <h3>Allowed hosts</h3>
+      <p className="muted">A public or tailnet host must use https. Registering it as http locks out that host's browser writes.</p>
       {hosts.length === 0 ? <p className="muted">No extra hosts are registered yet.</p> : (
         <ul className="plain-list">
           {hosts.map((item) => <li key={item.host}>{item.host}{item.https ? " · https" : ""}</li>)}

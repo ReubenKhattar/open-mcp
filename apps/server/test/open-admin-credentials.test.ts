@@ -37,7 +37,6 @@ describe("open admin rejects credential-like material", () => {
       { name: "bare Authorization key", url: "/api/directory", headers: { authorization: token } },
       { name: "Token scheme", url: "/api/directory", headers: { authorization: `Token ${token}` } },
       { name: "Basic scheme", url: "/api/directory", headers: { authorization: `Basic ${token}` } },
-      { name: "X-API-Key", url: "/api/directory", headers: { "x-api-key": token } },
       { name: "non-session cookie", url: "/api/directory", headers: { cookie: `api_key=${token}` } },
     ];
   }
@@ -101,6 +100,37 @@ describe("open admin rejects credential-like material", () => {
       body: JSON.stringify({ note: "bearer-should-not-admin" }),
     });
     expect(patched.status).not.toBe(200);
+  });
+
+  it("accepts X-API-Key on REST with the same scope rules as Bearer", async () => {
+    const board = await open.app.request("http://127.0.0.1:3000/api/board", {
+      headers: {
+        "x-api-key": token,
+        "X-Open-MCP-Space": "spc_default",
+      },
+    });
+    expect(board.status).toBe(200);
+
+    const listed = await open.app.request("http://127.0.0.1:3000/api/keys", {
+      headers: {
+        "x-api-key": token,
+        "X-Open-MCP-Space": "spc_default",
+      },
+    });
+    expect(listed.status).toBe(403);
+    expect(await listed.json()).toMatchObject({ code: "admin_required" });
+
+    const patched = await open.app.request(`http://127.0.0.1:3000/api/keys/${keyId}`, {
+      method: "PATCH",
+      headers: {
+        "content-type": "application/json",
+        origin: TEST_ORIGIN,
+        "x-api-key": token,
+        "X-Open-MCP-Space": "spc_default",
+      },
+      body: JSON.stringify({ note: "api-key-should-not-admin" }),
+    });
+    expect(patched.status).toBe(403);
   });
 
   it("still opens admin when the request carries no credential-like material", async () => {

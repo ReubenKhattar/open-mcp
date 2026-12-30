@@ -121,7 +121,7 @@ def verify_open_mcp_webhook(secret, timestamp, signature, raw_body):
 
 ## Direct HTTP MCP Example (without an MCP SDK)
 
-Operators can mint that key in first run or Connect. Board shows the secret once, then the client snippet and a connection test. If you are calling `/mcp` directly over HTTP, send JSON-RPC 2.0 with `Authorization: Bearer <omcp_key>`:
+Operators can mint that key in first run or Connect. Board shows the secret once, then the client snippet and a connection test. If you are calling `/mcp` or a Board REST route directly over HTTP, send JSON-RPC 2.0 or the REST request with `Authorization: Bearer <omcp_key>`. `X-API-Key: <omcp_key>` is accepted on both `/mcp` and REST, with the same key scope and role rules as Bearer:
 
 ```bash
 curl -sf -X POST http://localhost:3000/mcp \

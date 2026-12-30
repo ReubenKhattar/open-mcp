@@ -9,6 +9,11 @@ function wellFormedBearer(authorization: string): string | null {
   return match?.[1] ?? null;
 }
 
+function wellFormedApiKeyHeader(value: string): boolean {
+  const token = value.trim();
+  return token.startsWith("omcp_") && !/\s/.test(token);
+}
+
 export function presentedWellFormedOmcpBearer(authorization: string | undefined): boolean {
   const token = wellFormedBearer(authorization ?? "");
   return Boolean(token?.startsWith("omcp_"));
@@ -31,7 +36,9 @@ export function blocksOpenAdminFallback(request: Request): boolean {
   request.headers.forEach((value, name) => {
     const lower = name.toLowerCase();
     if (lower === "authorization" || lower === "cookie" || lower === "x-admin-token") return;
-    if (/(^|-)api[-_]?key$/.test(lower) || lower === "x-api-key" || lower === "api-key") {
+    if (lower === "x-api-key" && wellFormedApiKeyHeader(value)) {
+      // Same credential as Authorization: Bearer. REST verifies it with the key store.
+    } else if (/(^|-)api[-_]?key$/.test(lower) || lower === "x-api-key" || lower === "api-key") {
       if (looksLikeOmcpCredential(value)) blockedHeader = true;
     } else if (looksLikeOmcpCredential(value) && lower.startsWith("x-")) {
       if (lower.includes("key") || lower.includes("token")) blockedHeader = true;
