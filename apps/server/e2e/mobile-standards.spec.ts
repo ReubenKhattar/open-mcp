@@ -242,13 +242,14 @@ test.describe("Board v2 mobile standards", () => {
 
   test("phone bulk select shows checkboxes and a sticky bulk bar", async ({ page, baseURL }, testInfo) => {
     test.skip(!isPhoneProject(testInfo), "phone bulk select");
+    const title = `Bulk phone record ${testInfo.project.name}`;
     await json(baseURL!, "/api/board", {
       method: "POST",
-      body: JSON.stringify({ title: "Bulk phone record", kind: "task" }),
+      body: JSON.stringify({ title, kind: "task" }),
     });
     await page.goto(`${baseURL}/#/work`);
     await page.getByRole("button", { name: "Select" }).tap();
-    await page.getByLabel("Select Bulk phone record").check();
+    await page.getByLabel(`Select ${title}`).check();
     const bar = page.getByRole("region", { name: "Bulk actions" });
     await expect(bar).toBeVisible();
     await expect(bar.getByText(/1 selected/)).toBeVisible();
