@@ -122,9 +122,9 @@ Keep the new module's public name distinct from `open-mcp` and from Board.
 | `OPEN_MCP_ALLOW_LAN_HTTP` | `false` | Allow plain HTTP webhook targets on RFC1918, link-local, `.local`, and `host.docker.internal`. Loopback HTTP is always allowed. Public hosts still require HTTPS. |
 | `OPEN_MCP_REVOKE_GRANDFATHERED_LAN_HTTP` | `false` | Stop delivering to already-stored LAN HTTP targets after LAN HTTP is turned off. Default keeps those grandfathered targets working. |
 | `ADMIN_PASSWORD` / `ADMIN_TOKEN` | *(unset)* | `ADMIN_PASSWORD` is the login fallback when no UI password hash is stored. `ADMIN_TOKEN` is a machine credential for admin routes and is not accepted on the login form. Setup never writes `ADMIN_PASSWORD`. |
-| `OPEN_MCP_ALLOWED_HOSTS` | *(unset)* | Extra allowed `Host` values. Loopback, `host.docker.internal`, and the Public URL host are allowed automatically. |
+| `OPEN_MCP_ALLOWED_HOSTS` | *(unset)* | Extra allowed `Host` values. Loopback, `host.docker.internal`, and the Public URL host are allowed automatically. A bare non-loopback host is treated as HTTPS for the `Secure` cookie. |
 | `OPEN_MCP_INSECURE_OPEN_ADMIN` | *(unset)* | Dangerous last resort. Opens admin with no password only while open admin has never been disabled and no password exists. Saving a password turns it off permanently. |
-| `OPEN_MCP_TRUST_PROXY` | *(unset)* | Set to `1` only behind a trusted reverse proxy. Admin rate limits then use the rightmost `X-Forwarded-For` hop. Leave off for Tailscale Serve and most local proxies, which connect from loopback. |
+| `OPEN_MCP_TRUST_PROXY` | *(unset)* | Set to `1` only behind a trusted reverse proxy. Admin rate limits then use the rightmost `X-Forwarded-For` hop. Leave off for Tailscale Serve and most local proxies, which connect from loopback. Serve requests to the registered tailnet host still key on `X-Forwarded-For` or `Tailscale-User-Login`. |
 | `OPEN_MCP_ADMIN_LOGIN_MAX_FAILURES` | `10` | Failed admin password/token attempts allowed per client IP in the window |
 | `OPEN_MCP_ADMIN_LOGIN_GLOBAL_MAX_FAILURES` | `30` | Failed admin password/token attempts allowed across all IPs in the window. Then login, OAuth authorize, and invalid admin credentials return 429 with `Retry-After`. A valid session cookie or `ADMIN_TOKEN` still works during that lockout. |
 | `OPEN_MCP_ADMIN_LOGIN_WINDOW_MS` | `60000` | Window for the per-IP and global admin failure caps |
@@ -133,17 +133,18 @@ Keep the new module's public name distinct from `open-mcp` and from Board.
 
 ## Security
 
-Admin login, setup-code attempts, OAuth authorize, and invalid admin tokens are rate-limited. During a lockout, `POST /api/auth/login` returns 429 even if the password is correct, so the endpoint is not a password oracle. An already-logged-in session cookie or a valid `ADMIN_TOKEN` keeps working. Browser mutations require a matching `Origin`. A `Host` outside the allowlist returns 400. Sessions are stored on the server and expire after 14 days. Set or change the UI password from the Board; the hash is Argon2id. If the Board is locked, a local request may set the password, and a phone uses `pnpm run admin:setup-code`. `pnpm run admin:recover` clears the UI hash and signs out every session. Recovery does not turn open admin back on. Agents continue to use `omcp_` API keys on `/mcp`.
+Admin login, setup-code attempts, OAuth authorize, and invalid admin tokens are rate-limited. Login and setup-code failures use separate buckets. During a lockout, `POST /api/auth/login` returns 429 even if the password is correct, so the endpoint is not a password oracle. An already-logged-in session cookie or a valid `ADMIN_TOKEN` keeps working. If a request presents both a session cookie and an invalid `Authorization` or `X-Admin-Token` header, Board returns 401 and does not fall through to the cookie. Browser mutations require a matching `Origin`. A `Host` outside the allowlist returns 400 once a Public URL or tailnet host is registered. On upgrade, if no Public URL or non-loopback allowed host is set, Host checks stay off and the server logs a warning until that host is registered. A bare non-loopback host in `OPEN_MCP_ALLOWED_HOSTS` is treated as HTTPS, so the session cookie sets `Secure` behind Tailscale Serve. When the socket is loopback and `Host` is the registered tailnet host, rate limits key on Serve's `X-Forwarded-For` or `Tailscale-User-Login`. Sessions are stored on the server and expire after 14 days. Set or change the UI password from the Board; the hash is Argon2id. If the Board is locked, a local request may set the password, and a phone uses `pnpm run admin:setup-code`. Stop the server, then run `pnpm run admin:recover` to clear the UI hash and sign out every session. Recovery does not turn open admin back on. Backups exclude the admin password hash, sessions, and setup-code rows; restore keeps the current admin rows. Agents continue to use `omcp_` API keys on `/mcp`.
 
 ## Upgrading
 
-Existing installs with no `ADMIN_PASSWORD` or `ADMIN_TOKEN` lock the Board UI and every admin API after this upgrade. `/mcp` API-key auth is unchanged.
+Existing installs with no UI password, `ADMIN_PASSWORD`, or `ADMIN_TOKEN` lock the Board UI and every admin API after this upgrade. `/mcp` API-key auth is unchanged. Setup never writes `ADMIN_PASSWORD`.
 
-1. **Linux / macOS:** from the repo root, run `pnpm run setup`. If `.env` has no admin secret, setup appends a generated `ADMIN_PASSWORD` and prints it once. Restart with `pnpm start`.
-2. **Windows PowerShell:** run `pnpm run setup`, then restart the server. Or set `$env:ADMIN_PASSWORD` and add `ADMIN_PASSWORD=...` to `.env`.
-3. **Docker:** put `ADMIN_PASSWORD` in `.env` (setup can generate it on the host), then `docker compose up -d --build`. Compose already requires `ADMIN_PASSWORD`.
-4. Sign in to the Web UI with that password. Agents keep using their `omcp_` key.
-5. `OPEN_MCP_INSECURE_OPEN_ADMIN=1` restores the old open admin behavior and is unsafe. Use it only as a last resort, then set a password and unset the flag.
+1. **Linux / macOS:** from the repo root, run `pnpm run setup -- --base-url https://<tailnet-host>` so the phone host is registered. Restart with `pnpm start`. Set a UI password from a local request, or run `pnpm run admin:setup-code` for a phone.
+2. **Windows PowerShell:** stop the server if it is running, then `pnpm run setup -- --base-url https://<tailnet-host>`, then restart. Recovery is `pnpm run admin:recover` after the server is stopped.
+3. **Docker:** set `OPEN_MCP_BASE_URL` to the reachable URL, then `docker compose up -d --build`.
+4. If this upgrade has no Public URL or tailnet host yet, Board logs a warning and does not enforce the Host allowlist until that host is registered. Settings shows the same warning.
+5. Sign in to the Web UI. Agents keep using their `omcp_` key.
+6. `OPEN_MCP_INSECURE_OPEN_ADMIN=1` restores the old open admin behavior and is unsafe. Use it only as a last resort, then set a password and unset the flag.
 
 The locked page in the Web UI shows the same steps.
 
@@ -156,6 +157,13 @@ pnpm install
 pnpm run setup -- --non-interactive --owner "Roob" --label alfred
 Start-Process pnpm -ArgumentList "start" -WindowStyle Hidden
 Invoke-RestMethod -Uri "http://localhost:3000/api/health"
+```
+
+Forgot the UI password on Windows: stop the Board process first (`Stop-Process` on the `node`/`pnpm` PID, or close the window that ran `pnpm start`). PGlite locks the data directory while the server is running. Then:
+
+```powershell
+pnpm run admin:recover
+pnpm start
 ```
 
 ## Docker (Universal Fallback — Windows Docker Desktop, macOS, Linux, NAS)

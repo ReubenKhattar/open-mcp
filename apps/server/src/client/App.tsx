@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ACTING_AS_KEY, apiFetch, type AppConfig, type BoardNote, type BoardPayload, type DirectoryMember } from "./api";
+import { ACTING_AS_KEY, apiFetch, setUnauthorizedHandler, type AppConfig, type BoardNote, type BoardPayload, type DirectoryMember } from "./api";
 import { BoardWorkspace, EMPTY_FILTERS, type BoardFilters } from "./components/BoardWorkspace";
 import { DirectoryTab } from "./components/DirectoryTab";
 import { GroupsProjectsTab } from "./components/GroupsProjectsTab";
@@ -154,12 +154,27 @@ export function App() {
 
   useEffect(() => {
     void loadConfig();
+    const dropToLogin = () => {
+      setNotes([]);
+      setSelectedId(null);
+      setSessions([]);
+      void loadConfig();
+    };
+    setUnauthorizedHandler(dropToLogin);
     const onHash = () => {
       const next = viewFromHash();
       if (next) selectView(next);
     };
+    const onFocus = () => {
+      void loadConfig();
+    };
     window.addEventListener("hashchange", onHash);
-    return () => window.removeEventListener("hashchange", onHash);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      setUnauthorizedHandler(null);
+      window.removeEventListener("hashchange", onHash);
+      window.removeEventListener("focus", onFocus);
+    };
   }, []);
 
   useEffect(() => {
@@ -167,6 +182,11 @@ export function App() {
     void (async () => {
       const loaded = await loadWorkspace();
       if (!loaded || landedRef.current) return;
+      if (viewFromHash()) {
+        landedRef.current = true;
+        setLanded(true);
+        return;
+      }
       const setupDone = (loaded.board.members?.length ?? 0) > 0 || loaded.keys.keys.some((k) => k.status === "active");
       selectView(setupDone ? "board" : "setup");
       landedRef.current = true;
@@ -307,6 +327,15 @@ export function App() {
   async function handleLogoutAll() {
     await apiFetch("/api/sessions", { method: "DELETE" });
     await loadConfig();
+  }
+
+  async function handleLogoutDevice(id: string, current?: boolean) {
+    await apiFetch(`/api/sessions/${id}`, { method: "DELETE" });
+    if (current) {
+      await loadConfig();
+      return;
+    }
+    await loadSessions();
   }
 
   async function patchNote(id: string, patch: Record<string, unknown>) {
@@ -458,6 +487,11 @@ export function App() {
           searchInputRef={searchInputRef}
         />
         <main className="workspace-body">
+          {config.hostAllowlistPending && (
+            <div className="error-banner" role="alert">
+              {config.hostAllowlistWarning || "Register the tailnet or Public URL host. Until then this upgrade accepts any Host."}
+            </div>
+          )}
           {config.insecureOpenAdmin && (
             <div className="error-banner insecure-admin-banner" role="alert">
               Admin is open without a password.
@@ -493,7 +527,13 @@ export function App() {
               {sessions.length > 0 && (
                 <ul>
                   {sessions.map((session) => (
-                    <li key={session.id}>{session.current ? "This device" : session.userAgent || session.id} · {session.lastSeenAt}</li>
+                    <li key={session.id}>
+                      {session.current ? "This device" : session.userAgent || session.id} · {session.lastSeenAt}
+                      {" "}
+                      <button type="button" className="secondary" onClick={() => void handleLogoutDevice(session.id, session.current)}>
+                        Sign out
+                      </button>
+                    </li>
                   ))}
                 </ul>
               )}
