@@ -218,7 +218,7 @@ export function App() {
     setMembers([]);
     setSelectedIds([]);
     setLive(false);
-    await clearClientSession({ spaceId, dropDrafts: false });
+    await clearClientSession({ spaceId, dropDrafts: true });
     await loadConfig();
   }
 
@@ -480,8 +480,18 @@ export function App() {
         {config.insecureOpenAdmin && <InsecureBanner phone={phone} onSetPassword={() => setPasswordSheet(true)} />}
         <FirstRunScreen
           passwordRequired={!config.authRequired || Boolean(config.insecureOpenAdmin)}
-          onSkip={() => navigate({ ...DEFAULT_ROUTE, area: "work" })}
-          onDone={() => navigate({ ...DEFAULT_ROUTE, area: "work" })}
+          onSkip={() => {
+            void apiFetch("/api/first-run", { method: "PATCH", body: JSON.stringify({ status: "skipped", step: "done" }) }).catch(() => undefined);
+            setFirstRunIncomplete(false);
+            firstRunIncompleteRef.current = false;
+            navigate({ ...DEFAULT_ROUTE, area: "work" });
+          }}
+          onDone={() => {
+            void apiFetch("/api/first-run", { method: "PATCH", body: JSON.stringify({ status: "done", step: "done" }) }).catch(() => undefined);
+            setFirstRunIncomplete(false);
+            firstRunIncompleteRef.current = false;
+            navigate({ ...DEFAULT_ROUTE, area: "work" });
+          }}
         />
       </div>
     );

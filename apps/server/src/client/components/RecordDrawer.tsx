@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Archive, RotateCcw, Save, Trash2, X } from "lucide-react";
 import { ApiError, apiFetch, type AssignmentGroup, type BoardNote, type DirectoryMember, type NoteKind, type NotePriority, type ProjectRecord, type RecordActivity } from "../api";
 import { displayStatus, formatStamp, fromDatetimeLocal, isOverdue, memberName, shortId, toDatetimeLocal, toggleChecklistLine } from "../lib/display";
@@ -49,8 +49,17 @@ export function RecordDrawer({
   const [linkKind, setLinkKind] = useState<"blocked_by" | "related_to">("blocked_by");
   const [conflict, setConflict] = useState<BoardNote | null>(null);
   const [confirmPurge, setConfirmPurge] = useState("");
+  const baselineUpdatedAt = useRef(note.updatedAt);
+  const editingRef = useRef(false);
+  const openRecordId = useRef(note.id);
 
   useEffect(() => {
+    editingRef.current = editing;
+  }, [editing]);
+
+  useEffect(() => {
+    if (openRecordId.current === note.id && editingRef.current) return;
+    openRecordId.current = note.id;
     setTitle(note.title);
     setBody(note.body);
     setTagsText(note.tags.join(", "));
@@ -61,6 +70,10 @@ export function RecordDrawer({
     setConflict(null);
     setConfirmPurge("");
   }, [note.id, note.updatedAt, note.title, note.body, note.tags]);
+
+  useEffect(() => {
+    baselineUpdatedAt.current = note.updatedAt;
+  }, [note.id]);
 
   useEffect(() => {
     let cancelled = false;
@@ -91,7 +104,7 @@ export function RecordDrawer({
       if (err instanceof ApiError && err.status === 409) {
         const current = (err.body as { current?: BoardNote } | null)?.current;
         if (current) setConflict(current);
-        setError(strings.conflictTitle);
+        setError("");
         return;
       }
       throw err;
@@ -102,12 +115,20 @@ export function RecordDrawer({
     setSaving(true);
     setError("");
     try {
+      const latest = await apiFetch<{ note: BoardNote }>(`/api/board/${note.id}`);
+      if (latest.note.updatedAt !== baselineUpdatedAt.current) {
+        setConflict(latest.note);
+        setError("");
+        return;
+      }
       await patch({
         title,
         body,
         tags: tagsText.split(",").map((t) => t.trim()).filter(Boolean),
       });
       setEditing(false);
+      const saved = await apiFetch<{ note: BoardNote }>(`/api/board/${note.id}`);
+      baselineUpdatedAt.current = saved.note.updatedAt;
     } catch (err) {
       setError(err instanceof Error ? err.message : "Save failed");
     } finally {
@@ -162,6 +183,7 @@ export function RecordDrawer({
               onReload={() => {
                 setTitle(conflict.title);
                 setBody(conflict.body);
+                baselineUpdatedAt.current = conflict.updatedAt;
                 setConflict(null);
                 setError("");
               }}
@@ -366,7 +388,7 @@ export function RecordDrawer({
           <div className="row space-between" style={{ marginBottom: 8 }}>
             <strong>Description</strong>
             {!editing ? (
-              <button type="button" className="secondary sm" onClick={() => setEditing(true)}>Edit</button>
+              <button type="button" className="secondary sm" onClick={() => { baselineUpdatedAt.current = note.updatedAt; setEditing(true); }}>Edit</button>
             ) : (
               <div className="row">
                 <button type="button" className="sm" onClick={() => void saveEdits()} disabled={saving}>

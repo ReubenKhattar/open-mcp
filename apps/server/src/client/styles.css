@@ -1467,6 +1467,17 @@ pre.code-block code,
 .work-screen input,
 .work-screen select,
 .work-screen textarea,
+.first-run-frame {
+  flex-direction: column;
+  overflow: auto;
+  padding: 1rem;
+  padding-bottom: calc(1rem + env(safe-area-inset-bottom));
+}
+
+.first-run-screen {
+  width: min(560px, 100%);
+}
+
 .first-run-screen input,
 .settings-screen input,
 .settings-screen select {

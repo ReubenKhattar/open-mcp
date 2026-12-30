@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { apiFetch } from "../api";
 import { strings } from "../strings";
 
 const STEPS = ["password", "spaces", "path", "bot", "key", "client"] as const;
@@ -35,6 +36,14 @@ export function FirstRunScreen({
         setError("Confirm that OPEN_MCP_HOOK_KEY is saved.");
         return;
       }
+      void apiFetch("/api/auth/password", {
+        method: "POST",
+        body: JSON.stringify({ password, confirm, newPassword: password }),
+      }).catch(() => undefined);
+      void apiFetch("/api/first-run", {
+        method: "PATCH",
+        body: JSON.stringify({ status: "in_progress", step: "spaces" }),
+      }).catch(() => undefined);
       setStep("spaces");
       return;
     }
