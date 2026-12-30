@@ -243,6 +243,10 @@ describe("Alfred review: hidden titles, links, SSE, and scope admin", () => {
   });
 
   it("returns 404 when parent_id, related_to, or blocked_by points at a hidden id", async () => {
+    await adminJson(instance, `/api/board/${visibleId}/unlink`, {
+      method: "POST",
+      body: JSON.stringify({ toId: hiddenId, kind: "blocked_by" }),
+    });
     const mcpCreateParent = await mcpCall(instance, projectToken, "create_note", {
       title: "child of hidden parent",
       project: "Visible Work",
@@ -349,18 +353,25 @@ describe("Alfred review: hidden titles, links, SSE, and scope admin", () => {
     expect(workKey.res.status).toBe(201);
     const workToken = String(workKey.body.token);
 
+    let defaultEventId = "";
+    let workEventId = "";
     const workStream = await collectSse(instance, workToken, async () => {
-      await adminJson(instance, "/api/board", {
+      const createdDefault = await adminJson(instance, "/api/board", {
         method: "POST",
         body: JSON.stringify({ title: "default event unique-default-sse", tags: ["pub"] }),
       });
-      await adminJson(instance, "/api/board", {
+      defaultEventId = String((createdDefault.body.note as { id?: string } | undefined)?.id ?? "");
+      const createdWork = await adminJson(instance, "/api/board", {
         method: "POST",
         space: WORK_SPACE_ID,
         body: JSON.stringify({ title: "work event unique-work-sse", tags: ["pub"] }),
       });
+      workEventId = String((createdWork.body.note as { id?: string } | undefined)?.id ?? "");
     });
-    expect(workStream).toContain("unique-work-sse");
+    expect(workEventId).toBeTruthy();
+    expect(workStream).toContain(workEventId);
+    expect(workStream).toContain(WORK_SPACE_ID);
+    expect(workStream).not.toContain(defaultEventId);
     expect(workStream).not.toContain("unique-default-sse");
 
     const restrictedStream = await collectSse(instance, projectToken, async () => {

@@ -208,7 +208,7 @@ export function createMcpHttpHandler(options: McpHandlerOptions) {
             : {};
 
         const listed = mcpScopeFor(toolName);
-        const required = listed ?? (options.registry.hasTool(toolName) ? null : "admin");
+        const required = listed ?? "admin";
         if (required) {
           try {
             authorizeScope({

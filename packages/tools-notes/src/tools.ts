@@ -125,28 +125,92 @@ function matchesByName(notes: BoardNote[], query: string): BoardNote[] {
     .map((item) => item.note);
 }
 
+async function scopedCandidates(
+  store: NotesStore,
+  ctx: McpCallContext | undefined,
+  includeTrashed: boolean,
+): Promise<{ notes: BoardNote[]; scope: ReturnType<typeof scopeFromIdentity>; projects: Awaited<ReturnType<NotesStore["listProjects"]>> }> {
+  const scope = ctx ? scopeFromIdentity(ctx.identity) : null;
+  const projects = await store.listProjects(true);
+  let notes = await store.listAllNotes(includeTrashed);
+  if (scope) notes = notes.filter((note) => noteVisible(note, scope, projects));
+  return { notes, scope, projects };
+}
+
 async function resolveNoteByNameOrId(
   store: NotesStore,
   nameOrId: string,
   project?: string,
+  ctx?: McpCallContext,
 ): Promise<BoardNote> {
-  const byId = await store.getNoteById(nameOrId);
-  if (byId && !byId.trashedAt) return byId;
+  const { notes: visible, scope, projects } = await scopedCandidates(store, ctx, false);
+  const byId = visible.find((note) => note.id === nameOrId && !note.trashedAt);
+  if (byId) return assertNoteVisible(byId, scope, projects);
 
-  let notes = await store.listAllNotes(false);
+  let notes = visible;
   if (project) {
     const pSlug = slugify(project);
     notes = notes.filter((n) => slugify(n.project) === pSlug);
   }
   const exact = notes.find((note) => note.id === nameOrId || note.title.toLowerCase() === nameOrId.trim().toLowerCase());
-  if (exact) return exact;
+  if (exact) return assertNoteVisible(exact, scope, projects);
   const idShaped = /^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(nameOrId) || /^(note|member|group|project|hook|key|del)-/i.test(nameOrId);
   if (idShaped) {
     throw new Error(`Note not found: ${nameOrId}`);
   }
   const matches = matchesByName(notes, nameOrId);
   if (matches.length === 0) throw new Error(`Note not found: ${nameOrId}`);
-  return matches[0];
+  return assertNoteVisible(matches[0], scope, projects);
+}
+
+async function hiddenTitleMatch(
+  store: NotesStore,
+  name: string,
+  ctx: McpCallContext,
+): Promise<boolean> {
+  const { notes: visible } = await scopedCandidates(store, ctx, true);
+  const visibleIds = new Set(visible.map((note) => note.id));
+  const hidden = (await store.listAllNotes(true)).filter((note) => !visibleIds.has(note.id) && !note.trashedAt);
+  const exact = hidden.some((note) => note.id === name || note.title.toLowerCase() === name.trim().toLowerCase());
+  if (exact) return true;
+  return matchesByName(hidden, name).length > 0;
+}
+
+async function findScopedNoteByName(
+  store: NotesStore,
+  name: string,
+  ctx: McpCallContext,
+  project?: string,
+): Promise<BoardNote | null> {
+  const { notes, scope, projects } = await scopedCandidates(store, ctx, false);
+  const pool = project ? notes.filter((note) => slugify(note.project) === slugify(project)) : notes;
+  const exact = pool.find((note) => note.id === name || note.title.toLowerCase() === name.trim().toLowerCase());
+  if (exact) return assertNoteVisible(exact, scope, projects);
+  const match = matchesByName(pool, name)[0];
+  return match ? assertNoteVisible(match, scope, projects) : null;
+}
+
+async function assertReferencedNotesVisible(
+  store: NotesStore,
+  ctx: McpCallContext,
+  ids: Array<string | undefined>,
+): Promise<void> {
+  const scope = scopeFromIdentity(ctx.identity);
+  if (!scope) return;
+  const projects = await store.listProjects(true);
+  for (const raw of ids) {
+    const id = String(raw ?? "").trim();
+    if (!id) continue;
+    const note = await store.getNoteById(id);
+    assertNoteVisible(note, scope, projects);
+  }
+}
+
+async function scopeGuardFor(store: NotesStore, ctx: McpCallContext) {
+  const scope = scopeFromIdentity(ctx.identity);
+  if (!scope) return undefined;
+  const projects = await store.listProjects(true);
+  return (next: { project: string; tags: string[]; audience: string }) => assertMoveAllowed(scope, next, projects);
 }
 
 function openChecklistLines(notes: BoardNote[]): string[] {
@@ -295,6 +359,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
           project,
           folder: "Handoff",
           source: callerLabel(ctx),
+          scopeGuard: await scopeGuardFor(store, ctx),
           tags: ["handoff"],
           kind: "handoff",
           audience: ownership.audience,
@@ -329,7 +394,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
       async handler(args, ctx): Promise<McpToolResult> {
         const name = optional(args, "name", 200) || need(args, "id", 120);
         const project = optional(args, "project", 80);
-        const found = await resolveNoteByNameOrId(store, name, project);
+        const found = await resolveNoteByNameOrId(store, name, project, ctx);
         const actor = actorFrom(args, ctx);
         const claimer = actor.actor || callerLabel(ctx);
         const updated = await store.updateNote(found.id, {
@@ -354,7 +419,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
         const name = optional(args, "name", 200) || need(args, "id", 120);
         const project = optional(args, "project", 80);
         const completionNote = optional(args, "note", 10_000);
-        const found = await resolveNoteByNameOrId(store, name, project);
+        const found = await resolveNoteByNameOrId(store, name, project, ctx);
         const actor = actorFrom(args, ctx);
         const actorName = actor.actor || callerLabel(ctx);
 
@@ -446,6 +511,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
           project,
           folder,
           source,
+          scopeGuard: await scopeGuardFor(store, ctx),
           audience: ownership.audience,
           assignedTo: ownership.assignedTo,
           assignedToId: ownership.assignedToId,
@@ -467,7 +533,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     // 7. add_to_named_note
     {
       name: "add_to_named_note",
-      description: "Append text to an existing note matched by title, or create it if no match exists.",
+      description: "Append text to an existing note matched by title, or create it if no visible match exists. Title matching is limited to records inside the caller's key scope.",
       inputSchema: schema({ name: str, text: str, project: str, folder: str }, ["name", "text"]),
       async handler(args, ctx): Promise<McpToolResult> {
         const name = need(args, "name", 200);
@@ -475,22 +541,26 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
         const project = optional(args, "project", 80);
         const folder = optional(args, "folder", 80) || "Notes";
 
-        const notes = await store.listAllNotes(false);
-        const matches = matchesByName(notes, name);
-        if (matches.length > 0) {
-          const updated = await store.appendToNote(matches[0].id, text, actorFrom(args, ctx));
+        const match = await findScopedNoteByName(store, name, ctx, project || undefined);
+        if (match) {
+          const updated = await store.appendToNote(match.id, text, actorFrom(args, ctx));
           return {
             text: `Appended to "${updated.title}" (id: ${updated.id}).`,
             target: updated.id,
           };
         }
+        if (await hiddenTitleMatch(store, name, ctx)) {
+          throw new ScopeError(NOT_FOUND, 404, -32004);
+        }
 
         const created = await store.createNote({
           title: name,
           body: text,
-          project,
+          project: optional(args, "project", 80) || project,
           folder,
+          tags: Array.isArray(args.tags) ? args.tags.map(String) : undefined,
           source: callerLabel(ctx),
+          scopeGuard: await scopeGuardFor(store, ctx),
           ...actorFrom(args, ctx),
         });
         return {
@@ -575,11 +645,11 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     // 10. read_note
     {
       name: "read_note",
-      description: "Read a note by title (or id).",
+      description: "Read a note by title or id. Title matching uses only records inside the caller's key scope. A hidden match is reported as not found.",
       inputSchema: schema({ name: str }, ["name"]),
       async handler(args, ctx): Promise<McpToolResult> {
         const name = need(args, "name", 200);
-        const note = await resolveNoteByNameOrId(store, name);
+        const note = await resolveNoteByNameOrId(store, name, undefined, ctx);
         const scope = scopeFromIdentity(ctx.identity);
         const projects = await store.listProjects(true);
         assertNoteVisible(note, scope, projects);
@@ -689,8 +759,10 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
         const id = need(args, "id", 120);
         const note = await store.getNoteById(id);
         const projects = await store.listProjects(true);
-        assertNoteVisible(note, scopeFromIdentity(ctx.identity), projects);
-        return { text: formatFullNote(note!), target: note!.id };
+        const visible = assertNoteVisible(note, scopeFromIdentity(ctx.identity), projects);
+        const all = await store.listAllNotes(true);
+        const visibleIds = visibleNoteIds(all, scopeFromIdentity(ctx.identity), projects);
+        return { text: formatFullNote(redactNoteGraph(visible, visibleIds, all)), target: visible.id };
       },
     },
 
@@ -757,6 +829,11 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
         const dueAt = optional(args, "due_at", 40);
         const slaAt = optional(args, "sla_at", 40);
 
+        await assertReferencedNotesVisible(store, ctx, [
+          parentId,
+          ...(Array.isArray(args.blocked_by) ? args.blocked_by.map(String) : []),
+          ...(Array.isArray(args.related_to) ? args.related_to.map(String) : []),
+        ]);
         const note = await store.createNote({
           title,
           body,
@@ -764,6 +841,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
           folder,
           tags,
           audience: ownership.audience,
+          scopeGuard: await scopeGuardFor(store, ctx),
           assignedTo: ownership.assignedTo,
           assignedToId: ownership.assignedToId,
           caller: ownership.caller,
@@ -821,6 +899,11 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
         const ownership = ownershipFrom(args);
         const scope = scopeFromIdentity(ctx.identity);
         const projects = await store.listProjects(true);
+        await assertReferencedNotesVisible(store, ctx, [
+          typeof args.parent_id === "string" ? args.parent_id : undefined,
+          ...(Array.isArray(args.blocked_by) ? args.blocked_by.map(String) : []),
+          ...(Array.isArray(args.related_to) ? args.related_to.map(String) : []),
+        ]);
         const updated = await store.updateNote(id, {
           scopeGuard: scope
             ? (next) => assertMoveAllowed(scope, next, projects)
@@ -919,9 +1002,13 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
       async handler(args, ctx): Promise<McpToolResult> {
         const day = optional(args, "day", 20);
         const { note, created } = await store.openDailyNote(day || undefined, callerLabel(ctx));
+        const scope = scopeFromIdentity(ctx.identity);
+        const projects = await store.listProjects(true);
+        const visible = assertNoteVisible(note, scope, projects);
+        const all = await store.listAllNotes(true);
         return {
-          text: `${created ? "Created" : "Opened"} daily note for ${note.dailyOn}:\n\n${formatFullNote(note)}`,
-          target: note.id,
+          text: `${created ? "Created" : "Opened"} daily note for ${visible.dailyOn}:\n\n${formatFullNote(redactNoteGraph(visible, visibleNoteIds(all, scope, projects), all))}`,
+          target: visible.id,
         };
       },
     },
@@ -1492,7 +1579,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
         ["id"],
       ),
       async handler(args, ctx): Promise<McpToolResult> {
-        const found = await resolveNoteByNameOrId(store, need(args, "id", 200));
+        const found = await resolveNoteByNameOrId(store, need(args, "id", 200), undefined, ctx);
         const text = optional(args, "comment", 10_000) || optional(args, "body", 10_000);
         if (!text) throw new Error("comment is required");
         const updated = await store.appendToNote(found.id, text, actorFrom(args, ctx));
@@ -1504,8 +1591,8 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
       name: "list_activity",
       description: "List the structured activity timeline for a record, including comments, work notes, and field-change events.",
       inputSchema: schema({ id: { ...str, description: "Record id or title." } }, ["id"]),
-      async handler(args): Promise<McpToolResult> {
-        const found = await resolveNoteByNameOrId(store, need(args, "id", 200));
+      async handler(args, ctx): Promise<McpToolResult> {
+        const found = await resolveNoteByNameOrId(store, need(args, "id", 200), undefined, ctx);
         const activity = await store.listActivity(found.id);
         return {
           text: activity
@@ -1599,7 +1686,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
         ["id", "member"],
       ),
       async handler(args, ctx): Promise<McpToolResult> {
-        const found = await resolveNoteByNameOrId(store, need(args, "id", 200));
+        const found = await resolveNoteByNameOrId(store, need(args, "id", 200), undefined, ctx);
         const updated = await store.addWatcher(found.id, need(args, "member", 120), actorFrom(args, ctx));
         return {
           text: `Watch List for "${updated.title}": ${updated.watchers.map((m) => `@${m.handle}`).join(", ") || "(empty)"}`,
@@ -1621,7 +1708,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
         ["id", "member"],
       ),
       async handler(args, ctx): Promise<McpToolResult> {
-        const found = await resolveNoteByNameOrId(store, need(args, "id", 200));
+        const found = await resolveNoteByNameOrId(store, need(args, "id", 200), undefined, ctx);
         const updated = await store.removeWatcher(found.id, need(args, "member", 120), actorFrom(args, ctx));
         return {
           text: `Watch List for "${updated.title}": ${updated.watchers.map((m) => `@${m.handle}`).join(", ") || "(empty)"}`,
@@ -1816,6 +1903,21 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     },
 
     {
+      name: "rotate_api_key",
+      description:
+        "Create a replacement API key with the same label, note, member binding, Space, and scopes. The old key stays active until it is revoked. The new secret is shown once.",
+      inputSchema: schema({ id: str }, ["id"]),
+      async handler(args, ctx): Promise<McpToolResult> {
+        if (!keys) throw new Error("Key store is required to rotate an API key");
+        const rotated = await keys.rotateKey(need(args, "id", 120), ctx.identity.label || "admin");
+        if (!rotated) throw new ScopeError(NOT_FOUND, 404, -32004);
+        return {
+          text: `Rotated key ${rotated.key.label}. The old key stays active until revoked. New token: ${rotated.token}`,
+          target: rotated.key.id,
+        };
+      },
+    },
+    {
       name: "delete_api_key",
       description:
         "Delete a revoked API key. An active key must be revoked first. The revoked-keys denylist keeps the key id and token hash.",
@@ -1923,7 +2025,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     tool.handler = async (args, ctx) => {
       const scope = scopeFromIdentity(ctx.identity);
       const projects = await store.listProjects(true);
-      if (tool.name === "create_note" || tool.name === "capture" || tool.name === "leave_handoff" || tool.name === "open_daily_note") {
+      if (tool.name === "create_note" || tool.name === "capture" || tool.name === "leave_handoff" || tool.name === "open_daily_note" || tool.name === "add_to_named_note") {
         const defaults = applyCreateDefaults(
           scope,
           {
@@ -1936,11 +2038,31 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
         if (defaults.tags) args.tags = defaults.tags;
       }
       if (recordTools.has(tool.name)) {
-        for (const rawId of [args.id, args.from_id, args.to_id, args.record_id, args.name].map((value) => String(value ?? "").trim()).filter(Boolean)) {
-          const note = (await store.getNoteById(rawId))
-            ?? (await store.listAllNotes(true)).find((item) => item.title === rawId || item.id === rawId)
-            ?? null;
+        const refs = [
+          args.id,
+          args.from_id,
+          args.to_id,
+          args.record_id,
+          args.parent_id,
+          ...(Array.isArray(args.related_to) ? args.related_to : []),
+          ...(Array.isArray(args.blocked_by) ? args.blocked_by : []),
+        ].map((value) => String(value ?? "").trim()).filter(Boolean);
+        for (const rawId of refs) {
+          const note = await store.getNoteById(rawId);
           if (note) assertNoteVisible(note, scope, projects);
+        }
+        const titleRef = String(args.name ?? args.id ?? "").trim();
+        if (titleRef && tool.name !== "add_to_named_note") {
+          try {
+            const resolved = await resolveNoteByNameOrId(store, titleRef, undefined, ctx);
+            assertNoteVisible(resolved, scope, projects);
+          } catch (err) {
+            if (await store.getNoteById(titleRef)) throw err;
+            const { notes } = await scopedCandidates(store, ctx, true);
+            const hiddenHit = matchesByName(await store.listAllNotes(true), titleRef).some((note) => !notes.some((item) => item.id === note.id));
+            if (hiddenHit) throw new ScopeError(NOT_FOUND, 404, -32004);
+            if (!(err instanceof Error) || !/not found/i.test(err.message)) throw err;
+          }
         }
       }
       if (scope && (tool.name === "update_note" || tool.name === "set_project" || tool.name === "set_tags")) {

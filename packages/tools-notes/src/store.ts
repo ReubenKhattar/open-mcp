@@ -3889,8 +3889,11 @@ export class NotesStore {
       }
       const notes = await this.listAllNotes(true);
       for (const note of notes) {
-        if (!note.tags.includes(current)) continue;
-        await this.updateNote(note.id, { tags: note.tags.filter((tag) => tag !== current) });
+        if (!note.tags.includes(current) && note.audience !== current) continue;
+        await this.updateNote(note.id, {
+          tags: note.tags.filter((tag) => tag !== current),
+          audience: note.audience === current ? "" : note.audience,
+        });
       }
     });
   }

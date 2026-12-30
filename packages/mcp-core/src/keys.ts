@@ -169,7 +169,7 @@ export class ApiKeyStore {
     const spaceId = (input.spaceId ?? currentSpaceId()).trim() || DEFAULT_SPACE_ID;
     const access = normalizeAccess(input.access);
     const projectIds = parseJsonStringArray(input.projectIds);
-    const labelNames = parseJsonStringArray(input.labelNames);
+    const labelNames = parseJsonStringArray(input.labelNames).map((name) => name.toLowerCase());
     const restrictionMode = input.restrictionMode === "deny_all" ? "deny_all" : normalizeRestrictionMode(projectIds, labelNames);
 
     const id = randomUUID();
@@ -270,7 +270,7 @@ export class ApiKeyStore {
       input.memberId !== undefined ? ((input.memberId ?? "").trim().slice(0, 120) || null) : (row.member_id ?? null);
     const nextAccess = input.access !== undefined ? normalizeAccess(input.access) : (row.access === "read" ? "read" : "write");
     const nextProjectIds = input.projectIds !== undefined ? parseJsonStringArray(input.projectIds) : parseJsonStringArray(row.project_ids);
-    const nextLabelNames = input.labelNames !== undefined ? parseJsonStringArray(input.labelNames) : parseJsonStringArray(row.label_names);
+    const nextLabelNames = (input.labelNames !== undefined ? parseJsonStringArray(input.labelNames) : parseJsonStringArray(row.label_names)).map((name) => name.toLowerCase());
     const nextMode =
       input.restrictionMode !== undefined
         ? input.restrictionMode
