@@ -18,6 +18,15 @@ import {
   type DenylistFile,
 } from "./denylist.js";
 
+export class BackupError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = "BackupError";
+    this.code = code;
+  }
+}
+
 export const BACKUP_REASONS = [
   "scheduled",
   "manual",
@@ -51,35 +60,35 @@ export interface BackupSnapshot {
 
 export function assertBackupSnapshot(value: unknown): BackupSnapshot {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error("Backup snapshot is malformed.");
+    throw new BackupError("backup_malformed", "Backup snapshot is malformed.");
   }
   const snapshot = value as BackupSnapshot;
   if (typeof snapshot.installId !== "string" || !snapshot.installId.trim()) {
-    throw new Error("Backup snapshot is missing an install id.");
+    throw new BackupError("backup_malformed", "Backup snapshot is missing an install id.");
   }
   if (!snapshot.denylist || typeof snapshot.denylist !== "object" || Array.isArray(snapshot.denylist)) {
-    throw new Error("Backup snapshot denylist is malformed.");
+    throw new BackupError("backup_malformed", "Backup snapshot denylist is malformed.");
   }
   if (!Array.isArray(snapshot.denylist.entries)) {
-    throw new Error("Backup snapshot denylist entries are malformed.");
+    throw new BackupError("backup_malformed", "Backup snapshot denylist entries are malformed.");
   }
   if (!snapshot.tables || typeof snapshot.tables !== "object" || Array.isArray(snapshot.tables)) {
-    throw new Error("Backup snapshot tables are malformed.");
+    throw new BackupError("backup_malformed", "Backup snapshot tables are malformed.");
   }
   for (const [table, rows] of Object.entries(snapshot.tables)) {
     if (!/^[a-z_][a-z0-9_]*$/i.test(table)) {
-      throw new Error("Backup snapshot has an unsafe table name.");
+      throw new BackupError("backup_malformed", "Backup snapshot has an unsafe table name.");
     }
     if (!Array.isArray(rows)) {
-      throw new Error(`Backup table ${table} is malformed.`);
+      throw new BackupError("backup_malformed", "Backup snapshot table is malformed.");
     }
     for (const row of rows) {
       if (!row || typeof row !== "object" || Array.isArray(row)) {
-        throw new Error(`Backup table ${table} has a malformed row.`);
+        throw new BackupError("backup_malformed", "Backup snapshot has a malformed row.");
       }
       for (const column of Object.keys(row)) {
         if (!/^[a-z_][a-z0-9_]*$/i.test(column)) {
-          throw new Error(`Backup table ${table} has an unsafe column name.`);
+          throw new BackupError("backup_malformed", "Backup snapshot has an unsafe column name.");
         }
       }
     }
@@ -164,17 +173,19 @@ export function decryptBackup(header: BackupHeader, hookKey: string): BackupSnap
       ]).toString("utf8");
       const snapshot = assertBackupSnapshot(JSON.parse(plain));
       if (snapshot.installId !== header.install_id) {
-        throw new Error("Backup header install_id does not match the decrypted snapshot");
+        throw new BackupError("backup_malformed", "Backup header install_id does not match the decrypted snapshot");
       }
       if (snapshot.denylist?.installId && snapshot.denylist.installId !== snapshot.installId) {
-        throw new Error("Backup denylist install id does not match the decrypted snapshot");
+        throw new BackupError("backup_malformed", "Backup denylist install id does not match the decrypted snapshot");
       }
       return snapshot;
     } catch (err) {
+      if (err instanceof BackupError) throw err;
       lastError = err;
     }
   }
-  throw new Error(lastError instanceof Error ? `Backup decrypt failed: ${lastError.message}` : "Backup decrypt failed");
+  void lastError;
+  throw new BackupError("backup_decrypt_failed", "Backup decrypt failed");
 }
 
 async function listTables(db: DbClient): Promise<string[]> {
@@ -590,20 +601,20 @@ export async function writeBackup(options: {
 
 export function parseBackupHeader(value: unknown): BackupHeader {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error("Backup body must be an object.");
+    throw new BackupError("backup_malformed", "Backup body must be an object.");
   }
   const parsed = value as BackupHeader;
   if (parsed.format !== "open-mcp-backup" || parsed.version !== 1) {
-    throw new Error("Not an open-mcp backup");
+    throw new BackupError("backup_unsupported_version", "Unsupported backup version.");
   }
   if (!isIsoTimestamp(String(parsed.created_at ?? ""))) {
-    throw new Error("Backup created_at must be a valid ISO timestamp.");
+    throw new BackupError("backup_malformed", "Backup created_at must be a valid ISO timestamp.");
   }
   if (!isBackupReason(String(parsed.reason ?? ""))) {
-    throw new Error("Backup reason is not recognized.");
+    throw new BackupError("backup_malformed", "Backup reason is not recognized.");
   }
   if (parsed.scope && parsed.scope !== "board" && parsed.scope !== "space") {
-    throw new Error("Backup scope is not recognized.");
+    throw new BackupError("backup_malformed", "Backup scope is not recognized.");
   }
   return parsed;
 }
@@ -613,7 +624,7 @@ export function parseBackupBytes(bytes: Buffer): BackupHeader {
   try {
     parsed = JSON.parse(bytes.toString("utf8"));
   } catch {
-    throw new Error("Uploaded file is not valid JSON.");
+    throw new BackupError("backup_malformed", "Uploaded file is not valid JSON.");
   }
   return parseBackupHeader(parsed);
 }
@@ -690,6 +701,13 @@ const LIVE_RESTORE_BLOCKED =
   "This backup does not match the current Board schema. Restore it with the CLI rollback path in the server log, not from the live UI.";
 const LIVE_RESTORE_UNKNOWN =
   "This backup includes a migration or table that this Board does not know. Live restore is refused.";
+
+export function schemaRestoreError(blocked: string): BackupError {
+  if (blocked === LIVE_RESTORE_UNKNOWN) {
+    return new BackupError("restore_schema_unknown", LIVE_RESTORE_UNKNOWN);
+  }
+  return new BackupError("restore_schema_blocked", LIVE_RESTORE_BLOCKED);
+}
 
 async function currentMigrationIds(db: DbClient): Promise<string[]> {
   try {
@@ -897,10 +915,10 @@ export async function restoreBackup(options: {
 }): Promise<RestorePreview> {
   const preview = await previewRestore(options);
   if (options.live && !preview.schemaCompatible) {
-    throw new Error(preview.restoreBlocked);
+    throw schemaRestoreError(preview.restoreBlocked);
   }
   if (preview.inactiveKeys && !options.keepKeysInactive && !options.revokeAllRestoredKeys) {
-    throw new Error("Disaster restore needs --keep-keys-inactive or --revoke-all-restored-keys");
+    throw new BackupError("restore_keys_confirm_required", "Disaster restore needs keepKeysInactive or revokeAllRestoredKeys");
   }
   const localBefore = readDenylist(options.stateDir);
   if (!localBefore) {
@@ -916,9 +934,8 @@ export async function restoreBackup(options: {
       reason: "pre_restore",
       mirrorDir: options.mirrorDir,
     });
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    throw new Error(`Pre-restore backup failed: ${message}`);
+  } catch {
+    throw new Error("Pre-restore backup failed");
   }
   const header = readBackupFile(options.backupPath);
   const snapshot = decryptBackup(header, options.hookKey);

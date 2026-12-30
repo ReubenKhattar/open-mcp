@@ -612,6 +612,15 @@ export function rowVersion(value: unknown): number {
   return Number.isInteger(parsed) && parsed >= 1 ? parsed : 1;
 }
 
+export class ImportValidationError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = "ImportValidationError";
+    this.code = code;
+  }
+}
+
 export class NotesStore {
   readonly defaultProject: string;
   private readonly hookSecret?: string;
@@ -4573,16 +4582,16 @@ export class NotesStore {
         const version =
           Number.isInteger(incomingVersion) && incomingVersion >= 1 && incomingVersion <= MAX_VERSION ? incomingVersion : 1;
 
-        if (callerId && !(await this.getMemberById(callerId))) throw new Error(`Directory member not found: ${callerId}`);
-        if (assignedToId && !(await this.getMemberById(assignedToId))) throw new Error(`Directory member not found: ${assignedToId}`);
+        if (callerId && !(await this.getMemberById(callerId))) throw new ImportValidationError("import_member_not_found", "Directory member not found");
+        if (assignedToId && !(await this.getMemberById(assignedToId))) throw new ImportValidationError("import_member_not_found", "Directory member not found");
         for (const watcher of parseWatchList(watchList)) {
-          if (!(await this.getMemberById(watcher))) throw new Error(`Directory member not found: ${watcher}`);
+          if (!(await this.getMemberById(watcher))) throw new ImportValidationError("import_member_not_found", "Directory member not found");
         }
         const foreign = await this.db.query<{ id: string }>(
           "select id from board_notes where id = $1 and space_id <> $2 limit 1",
           [id, this.spaceId()],
         );
-        if (foreign.rows[0]) throw new Error("record id already exists");
+        if (foreign.rows[0]) throw new ImportValidationError("import_id_exists", "record id already exists");
         prepared.push({
           raw,
           id,
@@ -4679,11 +4688,13 @@ export class NotesStore {
   }
 
   private importFailure(err: unknown): never {
+    if (err instanceof ImportValidationError) throw err;
     const message = err instanceof Error ? err.message : String(err);
     if (/duplicate key|unique constraint|23505|already exists/i.test(message)) {
-      throw new Error("record id already exists");
+      throw new ImportValidationError("import_id_exists", "record id already exists");
     }
-    throw err instanceof Error ? err : new Error("Import failed");
+    console.error("[open-mcp] Import failed:", err);
+    throw new ImportValidationError("import_failed", "import_failed");
   }
 
   async listSubtasks(parentId: string): Promise<BoardNote[]> {

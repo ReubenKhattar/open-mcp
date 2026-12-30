@@ -94,6 +94,16 @@ describe("restore.completed webhooks", () => {
         }),
       });
       expect(filtered.status).toBe(201);
+      const excludeOnly = await instance.app.request("http://127.0.0.1:3000/api/hooks", {
+        method: "POST",
+        headers: adminHeaders(),
+        body: JSON.stringify({
+          name: "Exclude restore",
+          url: `http://127.0.0.1:${port}/exclude-restore`,
+          webhookLabels: ["-watchdog"],
+        }),
+      });
+      expect(excludeOnly.status).toBe(201);
       const created = await instance.app.request("http://127.0.0.1:3000/api/backups", {
         method: "POST",
         headers: adminHeaders(),
@@ -112,6 +122,7 @@ describe("restore.completed webhooks", () => {
       expect(completed.filter((hit) => hit.path === "/default-restore")).toHaveLength(1);
       expect(completed.filter((hit) => hit.path === "/work-restore")).toHaveLength(1);
       expect(completed.filter((hit) => hit.path === "/filtered-restore")).toHaveLength(0);
+      expect(completed.filter((hit) => hit.path === "/exclude-restore")).toHaveLength(1);
       expect(completed.find((hit) => hit.path === "/default-restore")?.body.space_id).toBe("spc_default");
       expect(completed.find((hit) => hit.path === "/work-restore")?.body.space_id).toBe(WORK_SPACE_ID);
       expect(completed.find((hit) => hit.path === "/default-restore")?.body.slug).toBe("default");
@@ -159,7 +170,7 @@ describe("restore.completed webhooks", () => {
       const path = await backupFile(instance, dataDir, backup.backup.id);
       const snapshot = decryptBackup(readBackupFile(path), HOOK);
       const notes = snapshot.tables.board_notes ?? [];
-      if (notes[0]) notes[0] = { ...notes[0], payroll_secret_column: "sqlite syntax error near payroll" };
+      if (notes[0]) notes[0] = { ...notes[0], version: "DBTEXT already" };
       snapshot.tables.board_notes = notes;
       writeFileSync(path, JSON.stringify(encryptBackup(snapshot, HOOK, "manual")));
       hits.length = 0;
@@ -169,9 +180,7 @@ describe("restore.completed webhooks", () => {
         body: JSON.stringify({ confirm: true }),
       });
       expect(restored.status).toBe(400);
-      const text = await restored.text();
-      expect(text).toContain("restore_failed");
-      expect(text).not.toMatch(/sqlite|syntax error|payroll|payroll_secret_column|column |relation |pglite/i);
+      expect(await restored.json()).toEqual({ error: "restore_failed", code: "restore_failed" });
       await instance.notesStore.flushNotifications();
       expect(hits.filter((hit) => hit.body.event === "restore.completed")).toHaveLength(0);
       const board = await instance.app.request("http://127.0.0.1:3000/api/board", { headers: adminHeaders() });

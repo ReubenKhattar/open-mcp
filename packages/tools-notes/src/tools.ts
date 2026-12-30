@@ -13,7 +13,7 @@ import {
 import { parseWatchList, parseWebhookEvents } from "./directory.js";
 import { parseLabelFilters } from "./labels.js";
 import { alreadyShipped, namesPerson, normalizeTags, slugify, titleScore } from "./match.js";
-import type { NotesStore } from "./store.js";
+import { ImportValidationError, type NotesStore } from "./store.js";
 import type { BoardNote, MutationActorInput } from "./types.js";
 import { parseVersionValue, VersionConflictError, VersionRequiredError } from "./versions.js";
 import {
@@ -1130,11 +1130,34 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
         "Import notes from a board export array. Matches by id. Same id and higher incoming version updates the row. Same id and lower incoming version keeps the existing row. Same id, same version, and different content is a conflict and keeps the existing row. Import suppresses per-record webhooks and emits one import.completed event after commit.",
       inputSchema: schema({ notes: { type: "array", items: { type: "object" } } }, ["notes"]),
       async handler(args): Promise<McpToolResult> {
-        const list = Array.isArray(args.notes) ? (args.notes as Record<string, unknown>[]) : [];
-        const result = await store.importBoard(list);
-        return {
-          text: `Import complete: ${result.imported} imported, ${result.updated} updated, ${result.skipped} skipped, ${result.conflicts.length} conflicts.`,
-        };
+        try {
+          const list = Array.isArray(args.notes) ? (args.notes as Record<string, unknown>[]) : [];
+          const result = await store.importBoard(list);
+          return {
+            text: `Import complete: ${result.imported} imported, ${result.updated} updated, ${result.skipped} skipped, ${result.conflicts.length} conflicts.`,
+          };
+        } catch (err) {
+          if (err instanceof ImportValidationError && err.code === "import_member_not_found") {
+            return {
+              text: "Not found.",
+              isError: true,
+              rpcError: { code: -32004, message: "Not found.", data: { code: "not_found" } },
+            };
+          }
+          if (err instanceof ImportValidationError && err.code !== "import_failed") {
+            return {
+              text: err.message,
+              isError: true,
+              rpcError: { code: -32602, message: err.message, data: { code: err.code } },
+            };
+          }
+          console.error("[open-mcp] Import failed:", err);
+          return {
+            text: "import_failed",
+            isError: true,
+            rpcError: { code: -32000, message: "import_failed", data: { code: "import_failed" } },
+          };
+        }
       },
     },
 

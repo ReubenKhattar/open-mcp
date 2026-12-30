@@ -21,6 +21,7 @@ import {
   BackupManager,
   BACKUP_UPLOAD_MAX_BYTES,
   createBackupToolModule,
+  BackupError,
   RestoreConflictError,
   flushMirrorQueue,
   prepareDatabase,
@@ -49,6 +50,7 @@ import {
 import {
   createNotesToolModule,
   NOTES_MIGRATIONS,
+  ImportValidationError,
   NotesStore,
   parseVersionValue,
   applyCreateDefaults,
@@ -1378,15 +1380,17 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       const result = await notesStore.importBoard(Array.isArray(body.notes) ? body.notes : []);
       return c.json(await redactConflictForRequest(c, result));
     } catch (err) {
-      const message = err instanceof Error ? err.message : "Import failed";
-      if (/duplicate key|unique constraint|23505|already exists/i.test(message)) {
-        return c.json({ error: "record id already exists" }, 409);
+      if (err instanceof ImportValidationError && err.code === "import_id_exists") {
+        return c.json({ error: err.code, code: err.code, message: err.message }, 409);
       }
-      if (/not found|foreign key|violates|constraint|sql/i.test(message)) {
-        if (/not found|foreign key|violates/i.test(message)) return notFound(c);
-        return c.json({ error: "Import failed" }, 400);
+      if (err instanceof ImportValidationError && err.code === "import_member_not_found") {
+        return notFound(c);
       }
-      return c.json({ error: message }, 400);
+      if (err instanceof ImportValidationError && err.code !== "import_failed") {
+        return c.json({ error: err.code, code: err.code, message: err.message }, 400);
+      }
+      console.error("[open-mcp] Import failed:", err);
+      return c.json({ error: "import_failed", code: "import_failed" }, 400);
     }
   });
 
@@ -2418,11 +2422,10 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       return c.json(result);
     } catch (err) {
       if (err instanceof RestoreConflictError) {
-        return c.json({ error: err.message, code: "restore_conflict" }, 409);
+        return c.json({ error: err.code, code: err.code, message: err.message }, 409);
       }
-      const message = err instanceof Error ? err.message : "";
-      if (/confirm=true|Disaster restore|schema|Backup |preview|not found|already/i.test(message) && !/sqlite|postgres|syntax error|relation |column |violat|pglite/i.test(message)) {
-        return c.json({ error: message }, 400);
+      if (err instanceof BackupError) {
+        return c.json({ error: err.code, code: err.code, message: err.message }, 400);
       }
       console.error("[open-mcp] Backup restore failed:", err);
       return c.json({ error: "restore_failed", code: "restore_failed" }, 400);

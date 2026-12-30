@@ -76,7 +76,7 @@ Groups remain available for shared queues:
 - `open_daily_note` — open or create a `YYYY-MM-DD` daily log note.
 - `delete_note` / `restore_note` — soft-delete to trash and restore if needed.
 - `export_board` / `import_board` — full JSON board backup and idempotent restore. Import suppresses per-record webhooks and emits one `import.completed` event.
-- `list_backups` / `create_backup` / `restore_backup` / `delete_backup` — admin-only encrypted backups. These tools require `ADMIN_TOKEN`. An `omcp_` key cannot list or restore backups. Live restore requires `confirm: true`. Restore suppresses per-record webhooks and emits one `restore.completed` event per restored Space after commit. A failed restore emits nothing. Operators can also run `pnpm run backup` for an on-demand encrypted snapshot.
+- `list_backups` / `create_backup` / `restore_backup` / `delete_backup` — admin-only encrypted backups. These tools require `ADMIN_TOKEN`. An `omcp_` key cannot list or restore backups. Live restore requires `confirm: true`. Restore suppresses per-record webhooks and emits one `restore.completed` event per restored Space after commit. `restore.completed` is a Space-level event delivered to unfiltered hooks and exclude-only hooks such as `-watchdog`, not to include-filtered hooks. A failed restore emits nothing. Operators can also run `pnpm run backup` for an on-demand encrypted snapshot.
 - `create_project` / `update_project` / `archive_project` — project registry.
 
 ## Connecting a local agent runtime
@@ -89,7 +89,7 @@ Groups remain available for shared queues:
 6. HTTPS to private or loopback addresses is allowed. Board resolves HTTP and HTTPS hostnames once, checks every resolved address, and pins the connection to those addresses. Literal HTTPS IPs in `0.0.0.0/8` or `::` are still rejected.
 7. Plain HTTP sends resolve DNS once and pin the validated addresses.
 8. Turning LAN HTTP off leaves already-stored private HTTP targets working and marks them `lan_http_grandfathered`. Call `revoke_grandfathered_lan_http` to stop those deliveries; they become dead with reason `grandfathered_lan_http_revoked`.
-9. Optional global firehose hooks can filter labels. `create_global_webhook` with `webhook_labels: ["-watchdog"]` skips watchdog chatter and still receives every other record. Includes such as `for:alfred` fire only when the record has that label. Excludes win. Filters use the labels on the record at event time, so removing an excluded label makes the next event eligible. Retries and replays send the already-queued delivery and do not re-apply the filter. Member and group `webhook_labels` accept the same `-label` exclude syntax to suppress a label subscription.
+9. Optional global firehose hooks can filter labels. `create_global_webhook` with `webhook_labels: ["-watchdog"]` skips watchdog chatter and still receives every other record. Includes such as `for:alfred` fire only when the record has that label. Excludes win. Filters use the labels on the record at event time, so removing an excluded label makes the next event eligible. Retries and replays send the already-queued delivery and do not re-apply the filter. Member and group `webhook_labels` accept the same `-label` exclude syntax to suppress a label subscription. Space-level `import.completed` and `restore.completed` events go to unfiltered hooks and exclude-only hooks, not to include-filtered hooks.
 
 Node:
 

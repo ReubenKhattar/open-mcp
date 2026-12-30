@@ -346,7 +346,10 @@ describe("backup scheduler and retention", () => {
     expect(restore).toBeTruthy();
     const ctx = { identity: { kind: "admin" as const, id: "admin", label: "admin" } };
     for (const confirm of ["false", "true", 1, undefined]) {
-      await expect(restore!.handler({ id: created.id, confirm }, ctx)).rejects.toThrow("confirm=true");
+      const result = await restore!.handler({ id: created.id, confirm }, ctx);
+      expect(result.isError).toBe(true);
+      expect(result.rpcError?.data).toEqual({ code: "restore_confirm_required" });
+      expect(result.text).toContain("confirm=true");
     }
     await expect(manager.restore(created.id, { confirm: "false" as unknown as boolean })).rejects.toThrow("confirm=true");
   });
