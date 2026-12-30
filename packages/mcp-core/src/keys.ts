@@ -39,6 +39,13 @@ export interface CreatedApiKey {
   token: string;
 }
 
+function isMissingSpaceIdColumn(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const code = "code" in err ? String((err as { code?: unknown }).code ?? "") : "";
+  const message = err instanceof Error ? err.message : String(err);
+  return code === "42703" && /\bspace_id\b/i.test(message);
+}
+
 export class KeyDeleteError extends Error {
   readonly reason: "active" | "not_found";
   constructor(reason: "active" | "not_found", message: string) {
@@ -434,8 +441,7 @@ export class ApiKeyStore {
         [...values, input.spaceId?.trim() || currentSpaceId()],
       );
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      if (!/space_id/i.test(message)) throw err;
+      if (!isMissingSpaceIdColumn(err)) throw err;
       await this.db.query(
         `insert into mcp_key_events (id, key_id, key_label, kind, tool, ok, error, target, actor)
          values ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
@@ -460,8 +466,7 @@ export class ApiKeyStore {
         );
         return res.rows.map(toEventRecord);
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        if (!/space_id/i.test(message)) throw err;
+        if (!isMissingSpaceIdColumn(err)) throw err;
       }
       const res = await this.db.query<EventRow>(
         `select id, key_id, key_label, at, kind, tool, ok, error, target, actor
@@ -485,8 +490,7 @@ export class ApiKeyStore {
       );
       return res.rows.map(toEventRecord);
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      if (!/space_id/i.test(message)) throw err;
+      if (!isMissingSpaceIdColumn(err)) throw err;
     }
     const res = await this.db.query<EventRow>(
       `select id, key_id, key_label, at, kind, tool, ok, error, target, actor
