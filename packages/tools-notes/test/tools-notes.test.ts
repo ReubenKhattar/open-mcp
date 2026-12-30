@@ -195,7 +195,7 @@ describe("@open-mcp/tools-notes", () => {
 
     const tempGroup = await registry.callTool("create_group", { name: "Temp Queue" }, ctxBotA);
     expect(tempGroup.isError).toBeFalsy();
-    const dg = await registry.callTool("delete_group", { id: "Temp Queue" }, ctxBotA);
+    const dg = await registry.callTool("delete_group", { id: "Temp Queue", expected_version: (await store.listGroups()).find((group) => group.name === "Temp Queue")?.version }, ctxBotA);
     expect(dg.text).toContain("Deleted");
   });
 

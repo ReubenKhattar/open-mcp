@@ -1088,11 +1088,12 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     // 29. delete_group
     {
       name: "delete_group",
-      description: "Delete an assignment group by id, name, or slug.",
-      inputSchema: schema({ id: { ...str, description: "Group id, name, or slug." } }, ["id"]),
+      description: "Delete an assignment group by id, name, or slug. Requires expected_version.",
+      inputSchema: schema({ id: { ...str, description: "Group id, name, or slug." }, expected_version: { type: "integer" } }, ["id"]),
       async handler(args): Promise<McpToolResult> {
         const id = need(args, "id", 120);
-        const deleted = await store.deleteGroup(id);
+        const expectedVersion = await requireEntityVersion(await store.getGroup(id), args, `Assignment group not found: ${id}`);
+        const deleted = await store.deleteGroup(id, expectedVersion);
         if (!deleted) throw new Error(`Assignment group not found: ${id}`);
         return {
           text: `Deleted assignment group "${deleted.name}" (id: ${deleted.id}).`,
@@ -1312,7 +1313,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     {
       name: "delete_directory_member",
       description:
-        "Destructive: permanently remove a Directory user or bot by id, handle, or name. Deletes webhook URL, Bearer secret, HMAC signing secret, and label subscriptions. Bound API keys are revoked by default (revoke_keys=false unbinds them so the actor falls back to the key label). Pending or retrying deliveries become dead with reason member_deleted. Assigned records are unassigned, Watch List entries are removed, caller references stay and display as a deleted member, and Assignment Group roster rows are removed. Records themselves are kept.",
+        "Destructive: permanently remove a Directory user or bot by id, handle, or name. Requires expected_version. Deletes webhook URL, Bearer secret, HMAC signing secret, and label subscriptions. Bound API keys are revoked by default (revoke_keys=false unbinds them so the actor falls back to the key label). Pending or retrying deliveries become dead with reason member_deleted. Assigned records are unassigned, Watch List entries are removed, caller references stay and display as a deleted member, and Assignment Group roster rows are removed. Records themselves are kept.",
       inputSchema: schema(
         {
           id: { ...str, description: "Member id, handle, or name." },
@@ -1320,16 +1321,18 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           revoke_keys: { type: "boolean", description: "Revoke bound API keys. Default true. False unbinds keys instead." },
           actor: str,
           actor_id: str,
+          expected_version: { type: "integer" },
         },
       ),
       async handler(args, ctx): Promise<McpToolResult> {
         const key = optional(args, "id", 120) || optional(args, "handle", 80);
         if (!key) throw new Error("id or handle is required");
+        const expectedVersion = await requireEntityVersion(await store.findMember(key), args, `Directory member not found: ${cut(key, 120)}`);
         const revokeRaw = args.revoke_keys ?? args.revokeKeys;
         const revokeKeys = revokeRaw === undefined
           ? true
           : !(revokeRaw === false || revokeRaw === "false" || revokeRaw === 0 || revokeRaw === "0");
-        const deleted = await store.deleteMember(key, { revokeKeys, actor: actorFrom(args, ctx) });
+        const deleted = await store.deleteMember(key, { revokeKeys, expectedVersion, actor: actorFrom(args, ctx) });
         if (!deleted) throw new Error(`Directory member not found: ${cut(key, 120)}`);
         return {
           text: `Deleted Directory member ${deleted.member.name} (@${deleted.member.handle}). revoke_keys=${deleted.revokeKeys}; assigned_records=${deleted.preview.assignedRecords}; bound_keys=${deleted.preview.boundKeys}; pending_deliveries=${deleted.preview.pendingDeliveries}.`,
@@ -1528,32 +1531,38 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
 
     {
       name: "add_group_member",
-      description: "Add a Directory member to an assignment group roster.",
+      description: "Add a Directory member to an assignment group roster. Requires expected_version for the group.",
       inputSchema: schema(
         {
           id: { ...str, description: "Group id, name, or slug." },
           member: { ...str, description: "Directory member id, handle, or name." },
+          expected_version: { type: "integer" },
         },
         ["id", "member"],
       ),
       async handler(args): Promise<McpToolResult> {
-        const members = await store.addGroupMember(need(args, "id", 120), need(args, "member", 120));
+        const id = need(args, "id", 120);
+        const expectedVersion = await requireEntityVersion(await store.getGroup(id), args, `Assignment group not found: ${id}`);
+        const members = await store.addGroupMember(id, need(args, "member", 120), expectedVersion);
         return { text: `Group roster now has ${members.length} member(s):\n${members.map((m) => `- ${m.name} (@${m.handle})`).join("\n")}` };
       },
     },
 
     {
       name: "remove_group_member",
-      description: "Remove a Directory member from an assignment group roster.",
+      description: "Remove a Directory member from an assignment group roster. Requires expected_version for the group.",
       inputSchema: schema(
         {
           id: { ...str, description: "Group id, name, or slug." },
           member: { ...str, description: "Directory member id, handle, or name." },
+          expected_version: { type: "integer" },
         },
         ["id", "member"],
       ),
       async handler(args): Promise<McpToolResult> {
-        const members = await store.removeGroupMember(need(args, "id", 120), need(args, "member", 120));
+        const id = need(args, "id", 120);
+        const expectedVersion = await requireEntityVersion(await store.getGroup(id), args, `Assignment group not found: ${id}`);
+        const members = await store.removeGroupMember(id, need(args, "member", 120), expectedVersion);
         return { text: `Group roster now has ${members.length} member(s).` };
       },
     },
@@ -1721,10 +1730,13 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
 
     {
       name: "delete_global_webhook",
-      description: "Delete a global firehose webhook by id.",
-      inputSchema: schema({ id: str }, ["id"]),
+      description: "Delete a global firehose webhook by id. Requires expected_version.",
+      inputSchema: schema({ id: str, expected_version: { type: "integer" } }, ["id"]),
       async handler(args): Promise<McpToolResult> {
-        const ok = await store.deleteHook(need(args, "id", 120));
+        const id = need(args, "id", 120);
+        const hooks = await store.listHooks();
+        const expectedVersion = await requireEntityVersion(hooks.find((hook) => hook.id === id) ?? null, args, "Webhook not found");
+        const ok = await store.deleteHook(id, expectedVersion);
         if (!ok) throw new Error("Webhook not found");
         return { text: `Deleted global webhook ${cut(args.id, 120)}.` };
       },

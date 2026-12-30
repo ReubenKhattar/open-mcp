@@ -39,20 +39,38 @@ export class VersionRequiredError extends Error {
   }
 }
 
+export const MAX_VERSION = 2147483647;
+
+export class InvalidIfMatchError extends Error {
+  readonly code = "invalid_if_match" as const;
+
+  constructor() {
+    super("If-Match must be a quoted record version.");
+    this.name = "InvalidIfMatchError";
+  }
+}
+
 export function parseVersionValue(value: unknown): number | null {
-  if (typeof value === "number" && Number.isInteger(value) && value >= 1) return value;
+  if (typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= MAX_VERSION) return value;
   if (typeof value === "string" && /^\d+$/.test(value.trim())) {
     const parsed = Number(value.trim());
-    return parsed >= 1 ? parsed : null;
+    return parsed >= 1 && parsed <= MAX_VERSION ? parsed : null;
   }
   return null;
 }
 
 export function parseIfMatch(header: string | undefined | null): number | null {
   const raw = String(header ?? "").trim();
-  if (!raw || raw === "*") return null;
+  if (!raw) return null;
+  if (raw === "*") throw new InvalidIfMatchError();
   const unquoted = raw.replace(/^W\//i, "").replace(/^"(.*)"$/, "$1").trim();
-  return parseVersionValue(unquoted);
+  const parsed = parseVersionValue(unquoted);
+  if (parsed == null) throw new InvalidIfMatchError();
+  return parsed;
+}
+
+export function isInvalidIfMatchError(err: unknown): err is InvalidIfMatchError {
+  return Boolean(err && typeof err === "object" && (err as { code?: string }).code === "invalid_if_match");
 }
 
 export function etagFor(version: number): string {

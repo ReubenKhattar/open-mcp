@@ -197,10 +197,10 @@ describe("record versions, atomic claim, and import conflicts", () => {
 
     const group = await store.createGroup({ name: "Roster Group" });
     const member = await store.createMember({ name: "Roster Bot", handle: "roster-bot", kind: "bot" });
-    await store.addGroupMember(group.id, member.id);
+    await store.addGroupMember(group.id, member.id, group.version);
     const afterAdd = (await store.listGroups()).find((item) => item.id === group.id);
     expect(afterAdd?.version).toBe(group.version + 1);
-    await store.removeGroupMember(group.id, member.id);
+    await store.removeGroupMember(group.id, member.id, afterAdd!.version);
     const afterRemove = (await store.listGroups()).find((item) => item.id === group.id);
     expect(afterRemove?.version).toBe(afterAdd!.version + 1);
 
@@ -249,6 +249,85 @@ describe("record versions, atomic claim, and import conflicts", () => {
     expect(projects.text).toMatch(/version: \d+/);
     expect(directory.text).toMatch(/version: \d+/);
     expect(hooks.text).toMatch(/version: \d+/);
+  });
+
+  it("replaces blocked_by through update_note without a stale version conflict", async () => {
+    const note = await store.createNote({ title: "Needs blocker", kind: "task", status: "open" });
+    const blocker = await store.createNote({ title: "The blocker", kind: "task", status: "open" });
+    const updated = await registry.callTool(
+      "update_note",
+      { id: note.id, title: "Needs blocker updated", blocked_by: [blocker.id], expected_version: note.version },
+      ctx,
+    );
+    expect(updated.isError).toBeFalsy();
+    const current = await store.getNoteById(note.id);
+    expect(current?.title).toBe("Needs blocker updated");
+    expect(current?.blockedBy.map((item) => item.id)).toEqual([blocker.id]);
+  });
+
+  it("rolls back a stale MCP update that also replaces links", async () => {
+    const note = await store.createNote({ title: "Atomic links", body: "keep", kind: "task", status: "open" });
+    const blocker = await store.createNote({ title: "Atomic blocker", kind: "task", status: "open" });
+    await store.updateNote(note.id, { body: "changed", expectedVersion: note.version });
+    const stale = await registry.callTool(
+      "update_note",
+      { id: note.id, body: "lost", blocked_by: [blocker.id], expected_version: note.version },
+      ctx,
+    );
+    expect(stale.rpcError?.code).toBe(-32009);
+    const current = await store.getNoteById(note.id);
+    expect(current?.body).toBe("changed");
+    expect(current?.blockedBy).toEqual([]);
+  });
+
+  it("claims an open task already assigned to the actor", async () => {
+    const member = await store.createMember({ name: "Claim Self", handle: "claim-self", kind: "bot" });
+    const note = await store.createNote({
+      title: "Assigned open",
+      kind: "task",
+      status: "open",
+      assignedToId: member.id,
+    });
+    const claimed = await store.claimNote(note.id, { actorId: member.id, expectedVersion: note.version });
+    expect(claimed.status).toBe("claimed");
+    expect(claimed.version).toBe(note.version + 1);
+  });
+
+  it("bumps both records when adding blocked_by and conflicts on a stale repeat link", async () => {
+    const from = await store.createNote({ title: "Blocked from", kind: "task", status: "open" });
+    const to = await store.createNote({ title: "Blocked to", kind: "task", status: "open" });
+    await store.linkRecords(from.id, to.id, "blocked_by", { expectedVersion: from.version });
+    expect((await store.getNoteById(from.id))?.version).toBe(2);
+    expect((await store.getNoteById(to.id))?.version).toBe(2);
+    await expect(store.linkRecords(from.id, to.id, "blocked_by", { expectedVersion: 1 })).rejects.toMatchObject({
+      code: "version_conflict",
+    });
+  });
+
+  it("bumps groups when a roster member is deleted", async () => {
+    const group = await store.createGroup({ name: "Delete Roster" });
+    const member = await store.createMember({ name: "Delete Me", handle: "delete-me-roster", kind: "bot" });
+    await store.addGroupMember(group.id, member.id, group.version);
+    const before = (await store.listGroups()).find((item) => item.id === group.id)!;
+    await store.deleteMember(member.id, { expectedVersion: member.version, revokeKeys: false });
+    const after = (await store.listGroups()).find((item) => item.id === group.id)!;
+    expect(after.version).toBe(before.version + 1);
+  });
+
+  it("requires versions for group roster changes and deletes", async () => {
+    const group = await store.createGroup({ name: "Versioned Roster" });
+    const member = await store.createMember({ name: "Roster Version", handle: "roster-version", kind: "bot" });
+    await expect(store.addGroupMember(group.id, member.id)).rejects.toMatchObject({ code: "version_required" });
+    await store.addGroupMember(group.id, member.id, group.version);
+    const afterAdd = (await store.listGroups()).find((item) => item.id === group.id)!;
+    await expect(store.removeGroupMember(group.id, member.id)).rejects.toMatchObject({ code: "version_required" });
+    await store.removeGroupMember(group.id, member.id, afterAdd.version);
+    const afterRemove = (await store.listGroups()).find((item) => item.id === group.id)!;
+    await expect(store.deleteGroup(group.id)).rejects.toMatchObject({ code: "version_required" });
+    await store.deleteGroup(group.id, afterRemove.version);
+    const hook = await store.saveHook({ name: "Delete Hook", url: "https://example.com/delete-hook" });
+    await expect(store.deleteHook(hook.id)).rejects.toMatchObject({ code: "version_required" });
+    expect(await store.deleteHook(hook.id, hook.version)).toBe(true);
   });
 
   it("adds version columns to labels and spaces when those tables exist", async () => {

@@ -15,6 +15,7 @@ export function RecordDrawer({
   actorId,
   onClose,
   onPatch,
+  onReload,
   onTrash,
   onRestore,
   onFilter,
@@ -27,7 +28,8 @@ export function RecordDrawer({
   members: DirectoryMember[];
   actorId: string;
   onClose: () => void;
-  onPatch: (id: string, patch: Record<string, unknown>) => Promise<void>;
+  onPatch: (id: string, patch: Record<string, unknown>, version?: number) => Promise<void>;
+  onReload: () => Promise<void>;
   onTrash: (note: BoardNote) => Promise<void>;
   onRestore: (note: BoardNote) => Promise<void>;
   onFilter: (patch: Partial<{ project: string; group: string; kind: string; status: string; priority: string; tag: string; callerId: string; assignedToId: string }>) => void;
@@ -45,6 +47,8 @@ export function RecordDrawer({
   const [subtasks, setSubtasks] = useState<BoardNote[]>([]);
   const [linkTarget, setLinkTarget] = useState("");
   const [linkKind, setLinkKind] = useState<"blocked_by" | "related_to">("blocked_by");
+  const [baseVersion, setBaseVersion] = useState(note.version);
+  const draftActive = editing || Boolean(comment.trim());
 
   useEffect(() => {
     setTitle(note.title);
@@ -53,8 +57,21 @@ export function RecordDrawer({
     setEditing(false);
     setConfirmTrash(false);
     setComment("");
-    setError((current) => (current === "This record changed while you were editing." ? current : ""));
-  }, [note.id, note.updatedAt, note.title, note.body, note.tags]);
+    setError("");
+    setBaseVersion(note.version);
+  }, [note.id]);
+
+  useEffect(() => {
+    if (draftActive) {
+      if (note.version !== baseVersion) setError("This record changed while you were editing.");
+      return;
+    }
+    setTitle(note.title);
+    setBody(note.body);
+    setTagsText(note.tags.join(", "));
+    setConfirmTrash(false);
+    setBaseVersion(note.version);
+  }, [note.id, note.version, note.updatedAt, note.title, note.body, note.tags, draftActive, baseVersion]);
 
   useEffect(() => {
     let cancelled = false;
@@ -79,7 +96,7 @@ export function RecordDrawer({
 
   async function patch(fields: Record<string, unknown>): Promise<boolean> {
     try {
-      await onPatch(note.id, { ...fields, actor_id: actorId || undefined });
+      await onPatch(note.id, { ...fields, actor_id: actorId || undefined }, baseVersion);
       return true;
     } catch (err) {
       setError(err instanceof Error ? err.message : "Save failed");
@@ -273,7 +290,7 @@ export function RecordDrawer({
                   <button
                     type="button"
                     className="secondary sm"
-                    onClick={() => void apiFetch(`/api/board/${note.id}/unlink`, { method: "POST", headers: versionHeaders(note.version), body: JSON.stringify({ toId: item.id, kind: "blocked_by", actor_id: actorId || undefined }) }).then(() => patch({})).catch((err) => setError(err instanceof Error ? err.message : "Failed to unlink"))}
+                    onClick={() => void apiFetch(`/api/board/${note.id}/unlink`, { method: "POST", headers: versionHeaders(note.version), body: JSON.stringify({ toId: item.id, kind: "blocked_by", actor_id: actorId || undefined }) }).then(() => onReload()).catch((err) => setError(err instanceof Error ? err.message : "Failed to unlink"))}
                   >
                     Remove
                   </button>
@@ -288,7 +305,7 @@ export function RecordDrawer({
                   <button
                     type="button"
                     className="secondary sm"
-                    onClick={() => void apiFetch(`/api/board/${note.id}/unlink`, { method: "POST", headers: versionHeaders(note.version), body: JSON.stringify({ toId: item.id, kind: "related_to", actor_id: actorId || undefined }) }).then(() => patch({})).catch((err) => setError(err instanceof Error ? err.message : "Failed to unlink"))}
+                    onClick={() => void apiFetch(`/api/board/${note.id}/unlink`, { method: "POST", headers: versionHeaders(note.version), body: JSON.stringify({ toId: item.id, kind: "related_to", actor_id: actorId || undefined }) }).then(() => onReload()).catch((err) => setError(err instanceof Error ? err.message : "Failed to unlink"))}
                   >
                     Remove
                   </button>
@@ -317,7 +334,7 @@ export function RecordDrawer({
                     body: JSON.stringify({ toId: linkTarget, kind: linkKind, actor_id: actorId || undefined }),
                   }).then(() => {
                     setLinkTarget("");
-                    return patch({});
+                    return onReload();
                   }).catch((err) => setError(err instanceof Error ? err.message : "Failed to link"));
                 }}
               >
@@ -329,7 +346,7 @@ export function RecordDrawer({
           <div className="row space-between" style={{ marginBottom: 8 }}>
             <strong>Description</strong>
             {!editing ? (
-              <button type="button" className="secondary sm" onClick={() => setEditing(true)}>Edit</button>
+              <button type="button" className="secondary sm" onClick={() => { setBaseVersion(note.version); setEditing(true); }}>Edit</button>
             ) : (
               <div className="row">
                 <button type="button" className="sm" onClick={() => void saveEdits()} disabled={saving}>

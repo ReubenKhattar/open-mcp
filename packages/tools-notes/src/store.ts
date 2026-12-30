@@ -1003,10 +1003,12 @@ export class NotesStore {
 
   async deleteMember(
     idOrHandle: string,
-    options: { revokeKeys?: boolean; actor?: MutationActorInput } = {},
+    options: { revokeKeys?: boolean; actor?: MutationActorInput; expectedVersion?: number } = {},
   ): Promise<MemberDeleteResult | null> {
     const existing = await this.findMember(idOrHandle);
     if (!existing) return null;
+    if (options.expectedVersion == null) throw new VersionRequiredError();
+    if (options.expectedVersion !== existing.version) throw new VersionConflictError(existing, existing.version);
     const revokeKeys = options.revokeKeys !== false;
     const actor = await this.resolveActor(options.actor ?? {});
     const preview = await this.collectDeletePreview(existing);
@@ -1049,7 +1051,17 @@ export class NotesStore {
           serializeWatchList(next),
         ]);
       }
+      const roster = await tx.query<{ group_id: string }>(
+        "select group_id from group_members where member_id = $1",
+        [existing.id],
+      );
       await tx.query("delete from group_members where member_id = $1", [existing.id]);
+      for (const row of roster.rows) {
+        await tx.query(
+          "update assignment_groups set version = version + 1, updated_at = now() where id = $1",
+          [row.group_id],
+        );
+      }
       if (revokeKeys) {
         if (this.revocation) {
           const bound = await tx.query<{ id: string; token_hash: string }>(
@@ -1352,6 +1364,13 @@ export class NotesStore {
     idOrName: string,
     input: { name?: string; description?: string; expectedVersion?: number },
   ): Promise<ProjectRecord> {
+    return this.db.withTransaction(() => this.updateProjectInTx(idOrName, input));
+  }
+
+  private async updateProjectInTx(
+    idOrName: string,
+    input: { name?: string; description?: string; expectedVersion?: number },
+  ): Promise<ProjectRecord> {
     const trimmed = idOrName.trim();
     if (!trimmed) throw new Error("Project id is required");
     const slug = slugify(trimmed);
@@ -1470,9 +1489,13 @@ export class NotesStore {
       .filter((item): item is MemberSummary => Boolean(item));
   }
 
-  async addGroupMember(idOrName: string, memberIdOrHandle: string): Promise<MemberSummary[]> {
+  async addGroupMember(idOrName: string, memberIdOrHandle: string, expectedVersion?: number): Promise<MemberSummary[]> {
     const group = await this.findGroup(idOrName);
     if (!group) throw new Error(`Assignment group not found: ${idOrName}`);
+    if (expectedVersion == null) throw new VersionRequiredError();
+    const current = await this.getGroup(group.id);
+    if (!current) throw new Error(`Assignment group not found: ${idOrName}`);
+    if (expectedVersion !== current.version) throw new VersionConflictError(current, current.version);
     const member = await this.findMember(memberIdOrHandle);
     if (!member) throw new Error(`Directory member not found: ${memberIdOrHandle}`);
     const inserted = await this.db.query(
@@ -1482,26 +1505,38 @@ export class NotesStore {
       [randomUUID(), group.id, member.id],
     );
     if ((inserted.rowCount ?? 0) > 0) {
-      await this.db.query(
-        "update assignment_groups set version = version + 1, updated_at = now() where id = $1",
-        [group.id],
+      const bumped = await this.db.query(
+        "update assignment_groups set version = version + 1, updated_at = now() where id = $1 and version = $2",
+        [group.id, expectedVersion],
       );
+      if ((bumped.rowCount ?? 0) === 0) {
+        const latest = await this.getGroup(group.id);
+        throw new VersionConflictError(latest ?? current, latest?.version ?? current.version);
+      }
     }
     this.emitChange("groups", group.id);
     return this.listGroupMembers(group.id);
   }
 
-  async removeGroupMember(idOrName: string, memberIdOrHandle: string): Promise<MemberSummary[]> {
+  async removeGroupMember(idOrName: string, memberIdOrHandle: string, expectedVersion?: number): Promise<MemberSummary[]> {
     const group = await this.findGroup(idOrName);
     if (!group) throw new Error(`Assignment group not found: ${idOrName}`);
+    if (expectedVersion == null) throw new VersionRequiredError();
+    const current = await this.getGroup(group.id);
+    if (!current) throw new Error(`Assignment group not found: ${idOrName}`);
+    if (expectedVersion !== current.version) throw new VersionConflictError(current, current.version);
     const member = await this.findMember(memberIdOrHandle);
     if (!member) throw new Error(`Directory member not found: ${memberIdOrHandle}`);
     const removed = await this.db.query("delete from group_members where group_id = $1 and member_id = $2", [group.id, member.id]);
     if ((removed.rowCount ?? 0) > 0) {
-      await this.db.query(
-        "update assignment_groups set version = version + 1, updated_at = now() where id = $1",
-        [group.id],
+      const bumped = await this.db.query(
+        "update assignment_groups set version = version + 1, updated_at = now() where id = $1 and version = $2",
+        [group.id, expectedVersion],
       );
+      if ((bumped.rowCount ?? 0) === 0) {
+        const latest = await this.getGroup(group.id);
+        throw new VersionConflictError(latest ?? current, latest?.version ?? current.version);
+      }
     }
     this.emitChange("groups", group.id);
     return this.listGroupMembers(group.id);
@@ -1703,9 +1738,13 @@ export class NotesStore {
     return group;
   }
 
-  async deleteGroup(idOrName: string): Promise<AssignmentGroup | null> {
+  async deleteGroup(idOrName: string, expectedVersion?: number): Promise<AssignmentGroup | null> {
     const existing = await this.findGroup(idOrName);
     if (!existing) return null;
+    const current = await this.getGroup(existing.id);
+    if (!current) return null;
+    if (expectedVersion == null) throw new VersionRequiredError();
+    if (expectedVersion !== current.version) throw new VersionConflictError(current, current.version);
     await this.db.query("delete from assignment_groups where id = $1", [existing.id]);
     await this.db.query("delete from group_members where group_id = $1", [existing.id]);
     await this.db.query("update board_notes set group_id = '', updated_at = now(), version = version + 1 where group_id = $1", [existing.id]);
@@ -1812,9 +1851,19 @@ export class NotesStore {
     return this.flagHook(toHook(res.rows[0]));
   }
 
-  async deleteHook(id: string): Promise<boolean> {
-    const res = await this.db.query("delete from note_hooks where id = $1", [id]);
-    return res.rowCount > 0;
+  async deleteHook(id: string, expectedVersion?: number): Promise<boolean> {
+    const hooks = await this.listHooks();
+    const current = hooks.find((hook) => hook.id === id);
+    if (!current) return false;
+    if (expectedVersion == null) throw new VersionRequiredError();
+    if (expectedVersion !== current.version) throw new VersionConflictError(current, current.version);
+    const res = await this.db.query("delete from note_hooks where id = $1 and version = $2", [id, expectedVersion]);
+    if ((res.rowCount ?? 0) === 0) {
+      const latest = (await this.listHooks()).find((hook) => hook.id === id);
+      if (!latest) return false;
+      throw new VersionConflictError(latest, latest.version);
+    }
+    return true;
   }
 
   async getDecryptedHook(id: string): Promise<{ url: string; bearer: string; signingSecret: string } | null> {
@@ -2242,6 +2291,23 @@ export class NotesStore {
   }
 
   async updateNote(id: string, patch: NotePatchInput): Promise<BoardNote> {
+    const result = await this.db.withTransaction(() => this.updateNoteInTx(id, patch));
+    this.routeNoteUpdate(result);
+    return result.note;
+  }
+
+  private async updateNoteInTx(id: string, patch: NotePatchInput): Promise<{
+    note: BoardNote;
+    existing: BoardNote;
+    actor: ActorRef | null;
+    patch: NotePatchInput;
+    assignedChanged: boolean;
+    reopened: boolean;
+    closed: boolean;
+    blocked: boolean;
+    statusChanged: boolean;
+    bodyChanged: boolean;
+  }> {
     const existing = await this.getNoteById(id);
     if (!existing) throw new Error(`Note not found: ${id}`);
     const actor = await this.resolveActor(patch);
@@ -2384,17 +2450,35 @@ export class NotesStore {
         metadata: { due_at: dueAt, sla_at: slaAt },
       });
     }
+    const linkActor = { ...patch, expectedVersion: undefined };
     if (patch.blockedBy) {
-      await this.replaceLinks(note.id, "blocked_by", patch.blockedBy, patch);
+      await this.replaceLinks(note.id, "blocked_by", patch.blockedBy, linkActor);
     }
     if (patch.relatedTo) {
-      await this.replaceLinks(note.id, "related_to", patch.relatedTo, patch);
+      await this.replaceLinks(note.id, "related_to", patch.relatedTo, linkActor);
     }
     if (closed) {
       await this.notifyDependentsOfResolution(note, actor);
     }
     note = (await this.getNoteById(note.id)) ?? note;
 
+    await this.recordChange(note, "updated");
+    return { note, existing, actor, patch, assignedChanged, reopened, closed, blocked, statusChanged, bodyChanged };
+  }
+
+  private routeNoteUpdate(result: {
+    note: BoardNote;
+    existing: BoardNote;
+    actor: ActorRef | null;
+    patch: NotePatchInput;
+    assignedChanged: boolean;
+    reopened: boolean;
+    closed: boolean;
+    blocked: boolean;
+    statusChanged: boolean;
+    bodyChanged: boolean;
+  }): void {
+    const { note, existing, actor, patch, assignedChanged, reopened, closed, blocked, statusChanged, bodyChanged } = result;
     let event: RoutingEvent = "status_changed";
     if (reopened) event = "reopened";
     else if (assignedChanged && existing.assignedToId) event = "reassigned";
@@ -2436,10 +2520,8 @@ export class NotesStore {
         project: note.project,
       });
     }
-    await this.recordChange(note, "updated");
     this.emitChange("board", note.id);
     this.emitChange("record_updated", note.id);
-    return note;
   }
 
   async appendToNote(id: string, text: string, actor?: MutationActorInput & { expectedVersion?: number }): Promise<BoardNote> {
@@ -2547,9 +2629,9 @@ export class NotesStore {
           ? await this.resolveMemberId(input.assignedTo)
           : actorId;
     const sameActor =
-      existing.status !== "done" &&
+      existing.status === "claimed" &&
       ((existing.claimedBy && (existing.claimedBy === claimer || existing.claimedBy === actor?.handle)) ||
-        (actorId && existing.assignedToId === actorId && (existing.status === "claimed" || Boolean(existing.claimedBy))));
+        (actorId && existing.assignedToId === actorId));
     if (sameActor) return existing;
 
     const res = await this.db.query<NoteRow>(
@@ -3353,6 +3435,15 @@ export class NotesStore {
     skipped: number;
     conflicts: { id: string; current: BoardNote; incoming: Record<string, unknown> }[];
   }> {
+    return this.db.withTransaction(() => this.importBoardInTx(notesInput));
+  }
+
+  private async importBoardInTx(notesInput: Record<string, unknown>[]): Promise<{
+    imported: number;
+    updated: number;
+    skipped: number;
+    conflicts: { id: string; current: BoardNote; incoming: Record<string, unknown> }[];
+  }> {
     let imported = 0;
     let updated = 0;
     let skipped = 0;
@@ -3504,6 +3595,9 @@ export class NotesStore {
       const to = await this.resolveRecord(toIdOrName);
       const linkKind: RecordLinkKind = kind === "related_to" ? "related_to" : "blocked_by";
       if (from.id === to.id) throw new Error("A record cannot link to itself");
+      if (actor?.expectedVersion != null && actor.expectedVersion !== from.version) {
+        throw new VersionConflictError(from, from.version);
+      }
       if (linkKind === "blocked_by") {
         await this.assertNoBlockedByCycle(from.id, to.id);
       }
@@ -3521,8 +3615,6 @@ export class NotesStore {
       }
       if (actor?.bumpVersion !== false) {
         await this.bumpNoteVersion(from.id, actor?.expectedVersion);
-      } else if (actor?.expectedVersion != null && actor.expectedVersion !== from.version) {
-        throw new VersionConflictError(from, from.version);
       }
       const id = randomUUID();
       const res = await this.db.query<LinkRow>(
@@ -3550,8 +3642,8 @@ export class NotesStore {
           summary: `Related to "${from.title || "Untitled"}"`,
           metadata: { to_id: from.id, kind: linkKind },
         });
-        if (actor?.bumpVersion !== false) await this.bumpNoteVersion(to.id);
       }
+      if (actor?.bumpVersion !== false) await this.bumpNoteVersion(to.id);
       this.emitChange("board", from.id);
       this.emitChange("record_updated", from.id);
       this.emitChange("record_updated", to.id);
@@ -3575,10 +3667,10 @@ export class NotesStore {
          limit 1`,
         [from.id, to.id, linkKind],
       );
+      if (actor?.expectedVersion != null && actor.expectedVersion !== from.version) {
+        throw new VersionConflictError(from, from.version);
+      }
       if (!existing.rows[0]) {
-        if (actor?.expectedVersion != null && actor.expectedVersion !== from.version) {
-          throw new VersionConflictError(from, from.version);
-        }
         return { removed: false };
       }
       if (actor?.bumpVersion !== false) {
@@ -3658,6 +3750,9 @@ export class NotesStore {
     await this.db.withTransaction(async () => {
       for (const id of unique) {
         const expectedVersion = patch.expectedVersions?.[id];
+        if (patch.expectedVersions && expectedVersion == null) {
+          throw new VersionRequiredError();
+        }
         try {
           if (patch.archive) {
             const note = await this.trashNote(id, { ...patch, expectedVersion });

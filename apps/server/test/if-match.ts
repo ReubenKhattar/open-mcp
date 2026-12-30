@@ -10,6 +10,7 @@ function headerMap(init?: RequestInit): Record<string, string> {
 }
 
 async function currentVersion(instance: OpenMcpAppInstance, path: string): Promise<number | null> {
+  path = path.split("?")[0] ?? path;
   const board = path.match(/^\/api\/board\/([^/]+)/);
   if (board && board[1] !== "bulk" && board[1] !== "export" && board[1] !== "import" && board[1] !== "sweep-overdue") {
     const note = await instance.notesStore.getNoteById(board[1]);
@@ -20,10 +21,15 @@ async function currentVersion(instance: OpenMcpAppInstance, path: string): Promi
     const found = await instance.notesStore.findMember(member[1]);
     return found?.version ?? null;
   }
-  const group = path.match(/^\/api\/groups\/([^/]+)$/);
+  const group = path.match(/^\/api\/groups\/([^/]+)/);
   if (group) {
     const groups = await instance.notesStore.listGroups();
     return groups.find((item) => item.id === group[1] || item.slug === group[1])?.version ?? null;
+  }
+  const hook = path.match(/^\/api\/hooks\/([^/]+)$/);
+  if (hook) {
+    const hooks = await instance.notesStore.listHooks();
+    return hooks.find((item) => item.id === hook[1])?.version ?? null;
   }
   const project = path.match(/^\/api\/projects\/([^/]+)/);
   if (project) {

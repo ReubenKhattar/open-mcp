@@ -207,6 +207,7 @@ export function DirectoryTab({
     try {
       await apiFetch(`/api/directory/${removing.id}?revoke_keys=${revokeKeys ? "true" : "false"}`, {
         method: "DELETE",
+        headers: versionHeaders(removing.version),
         body: JSON.stringify({ actor_id: actorId || undefined, revoke_keys: revokeKeys }),
       });
       if (editingId === removing.id) resetForm();
@@ -474,7 +475,7 @@ export function DirectoryTab({
                   <span key={label} className={`pill ${label.startsWith("-") ? "danger" : "accent"}`} style={{ marginLeft: 6 }}>{label}</span>
                 ))}
               </span>
-              <button type="button" className="danger sm" onClick={() => void apiFetch(`/api/hooks/${hook.id}`, { method: "DELETE" }).then(loadHooks)}>Delete</button>
+              <button type="button" className="danger sm" onClick={() => void apiFetch(`/api/hooks/${hook.id}`, { method: "DELETE", headers: versionHeaders(hook.version) }).then(loadHooks)}>Delete</button>
             </li>
           ))}
         </ul>

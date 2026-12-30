@@ -243,6 +243,117 @@ describe("REST version conflicts", () => {
     expect((reopened.body.note as { status: string }).status).toBe("claimed");
   });
 
+  it("accepts a PATCH that replaces blockedBy", async () => {
+    const blocker = await json("/api/board", {
+      method: "POST",
+      body: JSON.stringify({ title: "PATCH blocker", kind: "task" }),
+    });
+    const created = await json("/api/board", {
+      method: "POST",
+      body: JSON.stringify({ title: "PATCH blocked", kind: "task" }),
+    });
+    const note = created.body.note as { id: string; version: number };
+    const patched = await json(`/api/board/${note.id}`, {
+      method: "PATCH",
+      headers: { "If-Match": `"${note.version}"` },
+      body: JSON.stringify({ blockedBy: [(blocker.body.note as { id: string }).id] }),
+    });
+    expect(patched.res.status).toBe(200);
+    expect(((patched.body.note as { blockedBy: { id: string }[] }).blockedBy ?? []).map((item) => item.id)).toEqual([
+      (blocker.body.note as { id: string }).id,
+    ]);
+  });
+
+  it("clears the assignee on in_progress and allows done plus reassignment in one bump", async () => {
+    const member = await json("/api/directory", {
+      method: "POST",
+      body: JSON.stringify({ name: "Patch Assignee", handle: "patch-assignee", kind: "user" }),
+    });
+    const memberId = (member.body.member as { id: string }).id;
+    const created = await json("/api/board", {
+      method: "POST",
+      body: JSON.stringify({ title: "Clear assignee", kind: "task", assignedToId: memberId }),
+    });
+    const note = created.body.note as { id: string; version: number };
+    const cleared = await json(`/api/board/${note.id}`, {
+      method: "PATCH",
+      headers: { "If-Match": `"${note.version}"` },
+      body: JSON.stringify({ status: "in_progress", assignedToId: "" }),
+    });
+    expect(cleared.res.status).toBe(200);
+    expect((cleared.body.note as { assignedToId: string; claimedBy: string; version: number }).assignedToId).toBe("");
+    expect((cleared.body.note as { version: number }).version).toBe(note.version + 1);
+
+    const done = await json(`/api/board/${note.id}`, {
+      method: "PATCH",
+      headers: { "If-Match": `"${(cleared.body.note as { version: number }).version}"` },
+      body: JSON.stringify({ status: "done" }),
+    });
+    const reassigned = await json(`/api/board/${note.id}`, {
+      method: "PATCH",
+      headers: { "If-Match": `"${(done.body.note as { version: number }).version}"` },
+      body: JSON.stringify({ status: "in_progress", assignedToId: memberId, title: "Reassigned done" }),
+    });
+    expect(reassigned.res.status).toBe(200);
+    expect((reassigned.body.note as { assignedToId: string; title: string; version: number }).assignedToId).toBe(memberId);
+    expect((reassigned.body.note as { title: string }).title).toBe("Reassigned done");
+    expect((reassigned.body.note as { version: number }).version).toBe((done.body.note as { version: number }).version + 1);
+  });
+
+  it("normalizes bulk ids and rejects a missing version", async () => {
+    const created = await json("/api/board", {
+      method: "POST",
+      body: JSON.stringify({ title: "Bulk trim", kind: "task" }),
+    });
+    const note = created.body.note as { id: string; version: number };
+    await json(`/api/board/${note.id}`, {
+      method: "PATCH",
+      headers: { "If-Match": `"${note.version}"` },
+      body: JSON.stringify({ body: "changed" }),
+    });
+    const stale = await json("/api/board/bulk", {
+      method: "POST",
+      skipVersion: true,
+      body: JSON.stringify({
+        ids: [`${note.id} `],
+        expected_versions: { [note.id]: note.version },
+        status: "blocked",
+      }),
+    });
+    expect(stale.res.status).toBe(200);
+    expect((stale.body.results as { status: string }[])[0]?.status).toBe("conflict");
+    const missing = await json("/api/board/bulk", {
+      method: "POST",
+      skipVersion: true,
+      body: JSON.stringify({ ids: [note.id], expected_versions: {}, status: "done" }),
+    });
+    expect(missing.res.status).toBe(428);
+  });
+
+  it("rejects invalid If-Match and requires versions on deletes", async () => {
+    const created = await json("/api/board", {
+      method: "POST",
+      body: JSON.stringify({ title: "If-Match card", kind: "note" }),
+    });
+    const note = created.body.note as { id: string; version: number };
+    const star = await json(`/api/board/${note.id}`, {
+      method: "PATCH",
+      skipVersion: true,
+      headers: { "If-Match": "*" },
+      body: JSON.stringify({ body: "nope", version: note.version }),
+    });
+    expect(star.res.status).toBe(400);
+    const fetched = await json(`/api/board/${note.id}`);
+    expect(fetched.res.headers.get("etag")).toBe(`"${note.version}"`);
+    const activity = await json(`/api/board/${note.id}/activity`);
+    expect(activity.res.headers.get("etag")).toBe(`"${note.version}"`);
+
+    const group = await json("/api/groups", { method: "POST", body: JSON.stringify({ name: "Delete Version Group" }) });
+    const groupId = (group.body.group as { id: string; version: number }).id;
+    const missingGroup = await json(`/api/groups/${groupId}`, { method: "DELETE", skipVersion: true });
+    expect(missingGroup.res.status).toBe(428);
+  });
+
   it("lets read, search, and create proceed without a version", async () => {
     const created = await json("/api/board", {
       method: "POST",

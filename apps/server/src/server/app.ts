@@ -563,33 +563,8 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       const body = (await c.req.json()) as Record<string, unknown>;
       const expectedVersion = expectedVersionFrom(c, body);
       if (expectedVersion == null) return versionRequired(c);
-      const note = await notesStore.runInTransaction(async () => {
-        let version = expectedVersion;
-        const wantsProgress = body.status === "in_progress" || body.status === "claimed";
-        if (wantsProgress) {
-          const current = await notesStore.getNoteById(id);
-          if (!current) throw new Error(`Note not found: ${id}`);
-          let nextAssignee = current.assignedToId;
-          if (body.assignedToId !== undefined || body.assigned_to_id !== undefined) {
-            nextAssignee = String(body.assignedToId ?? body.assigned_to_id ?? "");
-          } else if (body.assignedTo !== undefined || body.assigned_to !== undefined) {
-            nextAssignee = await notesStore.resolveMemberId(String(body.assignedTo ?? body.assigned_to ?? ""));
-          }
-          if (nextAssignee !== current.assignedToId) {
-            const claimed = await notesStore.claimNote(id, {
-              expectedVersion: version,
-              claimedBy: body.claimedBy ? String(body.claimedBy) : undefined,
-              assignedToId: nextAssignee,
-              actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
-              actor: body.actor ? String(body.actor) : undefined,
-            });
-            version = claimed.version;
-            const extraKeys = Object.keys(body).filter((key) => !["status", "claimedBy", "assignedToId", "assigned_to_id", "assignedTo", "assigned_to", "actorId", "actor_id", "actor", "actorHandle", "actor_handle", "version", "expected_version", "expectedVersion"].includes(key));
-            if (extraKeys.length === 0) return claimed;
-          }
-        }
-        return notesStore.updateNote(id, {
-        expectedVersion: version,
+      const note = await notesStore.updateNote(id, {
+        expectedVersion,
         ...(body.title !== undefined ? { title: String(body.title) } : {}),
         ...(body.body !== undefined ? { body: String(body.body) } : {}),
         ...(body.project !== undefined ? { project: String(body.project) } : {}),
@@ -649,7 +624,6 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
         actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
         actor: body.actor ? String(body.actor) : undefined,
         actorHandle: body.actorHandle ? String(body.actorHandle) : body.actor_handle ? String(body.actor_handle) : undefined,
-        });
       });
       return c.json({ note });
     } catch (err) {
@@ -707,7 +681,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
   app.post("/api/board/bulk", async (c) => {
     try {
       const body = (await c.req.json()) as Record<string, unknown>;
-      const ids = Array.isArray(body.ids) ? body.ids.map(String) : [];
+      const ids = Array.isArray(body.ids) ? body.ids.map((id) => String(id).trim()).filter(Boolean) : [];
       const rawVersions =
         body.expected_versions && typeof body.expected_versions === "object" && !Array.isArray(body.expected_versions)
           ? (body.expected_versions as Record<string, unknown>)
@@ -715,9 +689,11 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
             ? (body.expectedVersions as Record<string, unknown>)
             : null;
       if (!rawVersions) return versionRequired(c);
+      const versionById = new Map<string, unknown>();
+      for (const [key, value] of Object.entries(rawVersions)) versionById.set(key.trim(), value);
       const expectedVersions: Record<string, number> = {};
       for (const id of ids) {
-        const version = Number(rawVersions[id]);
+        const version = Number(versionById.get(id));
         if (!Number.isInteger(version) || version < 1) return versionRequired(c);
         expectedVersions[id] = version;
       }
@@ -746,6 +722,9 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
 
   app.get("/api/board/:id/activity", async (c) => {
     try {
+      const note = await notesStore.getNoteById(c.req.param("id"));
+      if (!note) return c.json({ error: "not_found", code: "not_found" }, 404);
+      setEtag(c, note.version);
       const activity = await notesStore.listActivity(c.req.param("id"));
       return c.json({ activity });
     } catch (err) {
@@ -755,7 +734,9 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
 
   app.get("/api/board/:id/links", async (c) => {
     try {
-      return c.json(await notesStore.listRecordLinks(c.req.param("id")));
+      const listed = await notesStore.listRecordLinks(c.req.param("id"));
+      setEtag(c, listed.record.version);
+      return c.json(listed);
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : "Not found" }, 404);
     }
@@ -763,6 +744,9 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
 
   app.get("/api/board/:id/subtasks", async (c) => {
     try {
+      const note = await notesStore.getNoteById(c.req.param("id"));
+      if (!note) return c.json({ error: "not_found", code: "not_found" }, 404);
+      setEtag(c, note.version);
       return c.json({ notes: await notesStore.listSubtasks(c.req.param("id")) });
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : "Not found" }, 404);
@@ -926,31 +910,41 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
   app.get("/api/directory/:id/delete-preview", async (c) => {
     const preview = await notesStore.previewDeleteMember(c.req.param("id"));
     if (!preview) return c.json({ error: "Directory member not found" }, 404);
+    setEtag(c, preview.member.version);
     return c.json({ preview });
   });
 
   app.delete("/api/directory/:id", async (c) => {
-    const query = (c.req.query("revoke_keys") ?? "").trim().toLowerCase();
-    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
-    const bodyFlag = body.revoke_keys ?? body.revokeKeys;
-    const revokeKeys = query
-      ? !(query === "false" || query === "0" || query === "no")
-      : bodyFlag === undefined
-        ? true
-        : !(bodyFlag === false || bodyFlag === "false" || bodyFlag === 0 || bodyFlag === "0");
-    const deleted = await notesStore.deleteMember(c.req.param("id"), {
-      revokeKeys,
-      actor: {
-        actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
-        actor: body.actor ? String(body.actor) : undefined,
-      },
-    });
-    if (!deleted) return c.json({ error: "Directory member not found" }, 404);
-    return c.json({
-      deleted: deleted.member,
-      revokeKeys: deleted.revokeKeys,
-      preview: deleted.preview,
-    });
+    try {
+      const query = (c.req.query("revoke_keys") ?? "").trim().toLowerCase();
+      const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+      const existing = await notesStore.findMember(c.req.param("id"));
+      if (!existing) return c.json({ error: "Directory member not found" }, 404);
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
+      const bodyFlag = body.revoke_keys ?? body.revokeKeys;
+      const revokeKeys = query
+        ? !(query === "false" || query === "0" || query === "no")
+        : bodyFlag === undefined
+          ? true
+          : !(bodyFlag === false || bodyFlag === "false" || bodyFlag === 0 || bodyFlag === "0");
+      const deleted = await notesStore.deleteMember(c.req.param("id"), {
+        revokeKeys,
+        expectedVersion,
+        actor: {
+          actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
+          actor: body.actor ? String(body.actor) : undefined,
+        },
+      });
+      if (!deleted) return c.json({ error: "Directory member not found" }, 404);
+      return c.json({
+        deleted: deleted.member,
+        revokeKeys: deleted.revokeKeys,
+        preview: deleted.preview,
+      });
+    } catch (err) {
+      return storeError(c, err, "Failed to delete directory member", 404);
+    }
   });
 
   app.post("/api/directory/:id/test-webhook", async (c) => {
@@ -1043,13 +1037,25 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
   });
 
   app.delete("/api/groups/:id", async (c) => {
-    const deleted = await notesStore.deleteGroup(c.req.param("id"));
-    if (!deleted) return c.json({ error: "Group not found" }, 404);
-    return c.json({ deleted });
+    try {
+      const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+      const existing = await notesStore.getGroup(c.req.param("id"));
+      if (!existing) return c.json({ error: "Group not found" }, 404);
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
+      const deleted = await notesStore.deleteGroup(c.req.param("id"), expectedVersion);
+      if (!deleted) return c.json({ error: "Group not found" }, 404);
+      return c.json({ deleted });
+    } catch (err) {
+      return storeError(c, err, "Failed to delete group", 404);
+    }
   });
 
   app.get("/api/groups/:id/members", async (c) => {
     try {
+      const group = await notesStore.getGroup(c.req.param("id"));
+      if (!group) return c.json({ error: "Group not found" }, 404);
+      setEtag(c, group.version);
       const members = await notesStore.listGroupMembers(c.req.param("id"));
       return c.json({ members });
     } catch (err) {
@@ -1059,23 +1065,29 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
 
   app.post("/api/groups/:id/members", async (c) => {
     try {
-      const body = (await c.req.json()) as { member?: string; memberId?: string; member_id?: string };
+      const body = (await c.req.json()) as { member?: string; memberId?: string; member_id?: string } & Record<string, unknown>;
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
       const members = await notesStore.addGroupMember(
         c.req.param("id"),
         String(body.member ?? body.memberId ?? body.member_id ?? ""),
+        expectedVersion,
       );
       return c.json({ members }, 201);
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Failed to add group member" }, 400);
+      return storeError(c, err, "Failed to add group member");
     }
   });
 
   app.delete("/api/groups/:id/members/:memberId", async (c) => {
     try {
-      const members = await notesStore.removeGroupMember(c.req.param("id"), c.req.param("memberId"));
+      const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
+      const members = await notesStore.removeGroupMember(c.req.param("id"), c.req.param("memberId"), expectedVersion);
       return c.json({ members });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Failed to remove group member" }, 400);
+      return storeError(c, err, "Failed to remove group member");
     }
   });
 
@@ -1244,9 +1256,18 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
   });
 
   app.delete("/api/hooks/:id", async (c) => {
-    const ok = await notesStore.deleteHook(c.req.param("id"));
-    if (!ok) return c.json({ error: "Webhook not found" }, 404);
-    return c.json({ ok: true });
+    try {
+      const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+      const existing = (await notesStore.listHooks()).find((hook) => hook.id === c.req.param("id"));
+      if (!existing) return c.json({ error: "Webhook not found" }, 404);
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
+      const ok = await notesStore.deleteHook(c.req.param("id"), expectedVersion);
+      if (!ok) return c.json({ error: "Webhook not found" }, 404);
+      return c.json({ ok: true });
+    } catch (err) {
+      return storeError(c, err, "Failed to delete webhook", 404);
+    }
   });
 
   app.post("/api/hooks/:id/test", async (c) => {

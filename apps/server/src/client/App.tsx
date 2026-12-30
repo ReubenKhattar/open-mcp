@@ -56,6 +56,7 @@ export function App() {
   const [viewMode, setViewMode] = useState<"table" | "kanban">("table");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [selectedVersions, setSelectedVersions] = useState<Record<string, number>>({});
   const [showNew, setShowNew] = useState(false);
   const [refreshToken, setRefreshToken] = useState(0);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -259,12 +260,12 @@ export function App() {
     await loadConfig();
   }
 
-  async function patchNote(id: string, patch: Record<string, unknown>) {
+  async function patchNote(id: string, patch: Record<string, unknown>, version?: number) {
     const current = notes.find((note) => note.id === id);
     try {
       await apiFetch(`/api/board/${id}`, {
         method: "PATCH",
-        headers: versionHeaders(current?.version),
+        headers: versionHeaders(version ?? current?.version),
         body: JSON.stringify({ ...patch, actor_id: actingAsId || undefined }),
       });
       await loadWorkspace();
@@ -434,10 +435,17 @@ export function App() {
               onFilters={setFilters}
               onViewMode={setViewMode}
               onOpen={setSelectedId}
-              onSelectedIds={setSelectedIds}
+              onSelectedIds={(ids) => {
+                setSelectedIds(ids);
+                setSelectedVersions((prev) => {
+                  const next: Record<string, number> = {};
+                  for (const id of ids) next[id] = prev[id] ?? notes.find((note) => note.id === id)?.version ?? 1;
+                  return next;
+                });
+              }}
               onBulk={async (action) => {
                 const expected_versions = Object.fromEntries(
-                  selectedIds.map((id) => [id, notes.find((note) => note.id === id)?.version ?? 1]),
+                  selectedIds.map((id) => [id, selectedVersions[id] ?? notes.find((note) => note.id === id)?.version ?? 1]),
                 );
                 const result = await apiFetch<{
                   notes: BoardNote[];
@@ -447,17 +455,15 @@ export function App() {
                   body: JSON.stringify({ ids: selectedIds, expected_versions, ...action, actor_id: actingAsId || undefined }),
                 });
                 const conflicts = (result.results ?? []).filter((item) => item.status === "conflict");
+                setSelectedIds([]);
+                await loadWorkspace();
                 if (conflicts.length > 0) {
                   setError(
                     conflicts
                       .map((item) => `${item.current?.title || item.id} changed while you were editing.`)
                       .join(" "),
                   );
-                } else {
-                  setError("");
                 }
-                setSelectedIds([]);
-                await loadWorkspace();
               }}
             />
           )}
@@ -502,6 +508,7 @@ export function App() {
           actorId={actingAsId}
           onClose={() => setSelectedId(null)}
           onPatch={patchNote}
+          onReload={() => loadWorkspace().then(() => undefined)}
           onTrash={trashNote}
           onRestore={restoreNote}
           onOpen={setSelectedId}

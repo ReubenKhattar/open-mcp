@@ -92,7 +92,7 @@ describe("directory member delete REST and MCP", () => {
         jsonrpc: "2.0",
         id: 2,
         method: "tools/call",
-        params: { name: "delete_directory_member", arguments: { handle: "mcp-delete-bot", revoke_keys: false } },
+        params: { name: "delete_directory_member", arguments: { handle: "mcp-delete-bot", revoke_keys: false, expected_version: (mcpMember.body.member as { version: number }).version } },
       }),
     });
     expect(deleteCall.status).toBe(200);

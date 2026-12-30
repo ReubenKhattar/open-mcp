@@ -1,6 +1,7 @@
 import type { Context } from "hono";
 import {
   etagFor,
+  isInvalidIfMatchError,
   isVersionConflictError,
   isVersionRequiredError,
   parseIfMatch,
@@ -9,7 +10,13 @@ import {
 } from "@open-mcp/tools-notes";
 
 export function expectedVersionFrom(c: Context, body?: Record<string, unknown>): number | null {
-  return parseIfMatch(c.req.header("if-match")) ?? readExpectedVersion(body);
+  const header = c.req.header("if-match");
+  if (header != null && header.trim() !== "") return parseIfMatch(header);
+  return readExpectedVersion(body);
+}
+
+export function invalidIfMatch(c: Context) {
+  return c.json({ error: "If-Match must be a quoted record version.", code: "invalid_if_match" }, 400);
 }
 
 export function versionRequired(c: Context) {
@@ -23,6 +30,7 @@ export function versionConflict(c: Context, current: unknown) {
 export function storeError(c: Context, err: unknown, fallback: string, status: 400 | 404 = 400) {
   if (isVersionConflictError(err)) return versionConflict(c, err.current);
   if (isVersionRequiredError(err)) return versionRequired(c);
+  if (isInvalidIfMatchError(err)) return invalidIfMatch(c);
   const message = err instanceof Error ? err.message : fallback;
   const notFound = /not found/i.test(message);
   return c.json({ error: notFound ? "not_found" : message, ...(notFound ? { code: "not_found" } : {}) }, notFound ? 404 : status);

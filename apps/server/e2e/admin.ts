@@ -52,11 +52,26 @@ export async function adminJson(baseURL: string, path: string, init?: RequestIni
       const found = body.members?.find((item) => item.handle === payload.handle || item.name === payload.name);
       if (found?.version) headers["If-Match"] = `"${found.version}"`;
     }
-    const member = path.match(/^\/api\/directory\/([^/]+)$/);
+    const clean = path.split("?")[0] ?? path;
+    const member = clean.match(/^\/api\/directory\/([^/]+)$/);
     if (member) {
       const listed = await fetch(`${baseURL}/api/directory`, { headers: { cookie } });
       const body = (await listed.json()) as { members?: { id: string; version?: number }[] };
       const version = body.members?.find((item) => item.id === member[1])?.version;
+      if (version) headers["If-Match"] = `"${version}"`;
+    }
+    const group = clean.match(/^\/api\/groups\/([^/]+)/);
+    if (group) {
+      const listed = await fetch(`${baseURL}/api/groups`, { headers: { cookie } });
+      const body = (await listed.json()) as { groups?: { id: string; version?: number }[] };
+      const version = body.groups?.find((item) => item.id === group[1])?.version;
+      if (version) headers["If-Match"] = `"${version}"`;
+    }
+    const hook = clean.match(/^\/api\/hooks\/([^/]+)$/);
+    if (hook) {
+      const listed = await fetch(`${baseURL}/api/hooks`, { headers: { cookie } });
+      const body = (await listed.json()) as { hooks?: { id: string; version?: number }[] };
+      const version = body.hooks?.find((item) => item.id === hook[1])?.version;
       if (version) headers["If-Match"] = `"${version}"`;
     }
     const project = path.match(/^\/api\/projects\/([^/]+)/);
