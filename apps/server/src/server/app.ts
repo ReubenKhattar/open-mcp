@@ -24,6 +24,7 @@ import {
   listSpaces,
   isBoardWideApiPath,
   runWithSpace,
+  runAcrossSpaces,
   DEFAULT_SPACE_ID,
   sha256Hex,
   timingSafeEqualStr,
@@ -115,7 +116,7 @@ export async function createOpenMcpApp(
     globalWebhookUrl: config.globalWebhookUrl,
     allowLanHttp: config.allowLanHttp,
     revokeGrandfatheredLanHttp: config.revokeGrandfatheredLanHttp,
-    onChange: (event) => bus.emit(event.type, event.recordId),
+    onChange: (event) => bus.emit(event.type, event.recordId, event.spaceId),
   });
   if ((await notesStore.listMembers()).length === 0) {
     await notesStore.ensureOwnerMember({
@@ -488,7 +489,11 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
     c.json({ error: "Add Space stays disabled until the v2 screens land.", code: "add_space_disabled" }, 403),
   );
 
-  app.get("/api/events", (c) => {
+  app.get("/api/events", async (c) => {
+    const requested = c.req.header("x-open-mcp-space")?.trim() || DEFAULT_SPACE_ID;
+    const space = await resolveSpaceRef(db, requested);
+    if (!space) return c.json({ error: "not_found", code: "not_found" }, 404);
+    const spaceId = space.id;
     const encoder = new TextEncoder();
     let unsubscribe = () => undefined as void;
     let heartbeat: ReturnType<typeof setInterval> | undefined;
@@ -498,7 +503,10 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
           controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`));
         };
         send({ type: "hello", at: new Date().toISOString() }, "hello");
-        unsubscribe = bus.subscribe((change) => send(change, change.type));
+        unsubscribe = bus.subscribe((change) => {
+          if (change.spaceId && change.spaceId !== spaceId) return;
+          send(change, change.type);
+        });
         heartbeat = setInterval(() => {
           try {
             controller.enqueue(encoder.encode(`: ping\n\n`));
@@ -787,7 +795,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
 
   app.get("/api/board/:id", async (c) => {
     const note = await notesStore.getNoteById(c.req.param("id"));
-    if (!note) return c.json({ error: "Note not found" }, 404);
+    if (!note) return c.json({ error: "not_found", code: "not_found" }, 404);
     return c.json({ note });
   });
 
@@ -881,7 +889,9 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       notesStore.lastGeneratedSigningSecret = "";
       return c.json({ member, ...(signingSecret ? { signingSecret } : {}) });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Failed to update directory member" }, 400);
+      const message = err instanceof Error ? err.message : "Failed to update member";
+      if (/not found/i.test(message)) return c.json({ error: "not_found", code: "not_found" }, 404);
+      return c.json({ error: message }, 400);
     }
   });
 
@@ -1330,7 +1340,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
   const sweepTimer =
     Number.isFinite(sweepMs) && sweepMs > 0
       ? setInterval(() => {
-          void notesStore.sweepOverdue().catch(() => undefined);
+          void runAcrossSpaces(() => notesStore.sweepOverdue()).catch(() => undefined);
         }, sweepMs)
       : undefined;
   if (sweepTimer && typeof sweepTimer === "object" && "unref" in sweepTimer) {

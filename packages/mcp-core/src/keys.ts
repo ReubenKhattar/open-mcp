@@ -118,12 +118,22 @@ export class ApiKeyStore {
     const tokenHash = sha256Hex(token);
     const tokenPrefix = token.slice(0, 12);
 
-    const res = await this.db.query<KeyRow>(
-      `insert into mcp_keys (id, label, note, token_hash, token_prefix, status, created_by, member_id)
-       values ($1, $2, $3, $4, $5, 'active', $6, $7)
-       returning ${KEY_COLUMNS}`,
-      [id, label, note, tokenHash, tokenPrefix, createdBy, memberId],
-    );
+    let res;
+    try {
+      res = await this.db.query<KeyRow>(
+        `insert into mcp_keys (id, label, note, token_hash, token_prefix, status, created_by, member_id, space_id)
+         values ($1, $2, $3, $4, $5, 'active', $6, $7, $8)
+         returning ${KEY_COLUMNS}`,
+        [id, label, note, tokenHash, tokenPrefix, createdBy, memberId, currentSpaceId()],
+      );
+    } catch {
+      res = await this.db.query<KeyRow>(
+        `insert into mcp_keys (id, label, note, token_hash, token_prefix, status, created_by, member_id)
+         values ($1, $2, $3, $4, $5, 'active', $6, $7)
+         returning ${KEY_COLUMNS}`,
+        [id, label, note, tokenHash, tokenPrefix, createdBy, memberId],
+      );
+    }
     const key = toKeyRecord(res.rows[0]);
     await this.logEvent({
       keyId: key.id,
@@ -136,12 +146,24 @@ export class ApiKeyStore {
   }
 
   async listKeys(): Promise<ApiKeyRecord[]> {
-    const res = await this.db.query<KeyRow>(
-      `select ${KEY_COLUMNS}
-       from mcp_keys
-       order by case when status = 'active' then 0 else 1 end, created_at desc`,
-    );
-    return res.rows.map(toKeyRecord);
+    const space = currentSpaceId();
+    try {
+      const res = await this.db.query<KeyRow>(
+        `select ${KEY_COLUMNS}
+         from mcp_keys
+         where space_id = $1
+         order by case when status = 'active' then 0 else 1 end, created_at desc`,
+        [space],
+      );
+      return res.rows.map(toKeyRecord);
+    } catch {
+      const res = await this.db.query<KeyRow>(
+        `select ${KEY_COLUMNS}
+         from mcp_keys
+         order by case when status = 'active' then 0 else 1 end, created_at desc`,
+      );
+      return res.rows.map(toKeyRecord);
+    }
   }
 
   async revokeKey(id: string, actor = "admin"): Promise<ApiKeyRecord | null> {

@@ -1729,11 +1729,21 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     },
   ];
 
+  for (const tool of tools) {
+    if (!tool.description.includes("caller's Space")) {
+      tool.description = `${tool.description} Results are limited to the caller's Space.`;
+    }
+    tool.inputSchema.properties.space = {
+      type: "string",
+      description: "Optional Space id or slug. A key may pass only its own Space. A different Space returns not found.",
+    };
+  }
+
   return defineToolModule({
     name: "notes",
     version: "0.2.0",
     description:
-      "Collaborative Board with Directory users/bots, caller/assigned_to/watch_list ownership, optional assignment groups and rosters, activity timeline, signed webhook delivery queue, label routing, changed-since polling, parent/subtask links, due dates, and webhook-first routing.",
+      "Collaborative Board with Directory users/bots, caller/assigned_to/watch_list ownership, optional assignment groups and rosters, activity timeline, signed webhook delivery queue, label routing, changed-since polling, parent/subtask links, due dates, and webhook-first routing. Results are limited to the caller's Space.",
     tools,
   });
 }
