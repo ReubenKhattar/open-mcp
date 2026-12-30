@@ -6,19 +6,20 @@ test.describe("default-Space adapter", () => {
     const origin = baseURL!;
     await signInUi(page, origin);
 
+    const title = `Adapter keeps old UI ${Date.now()}`;
     const created = await json(origin, "/api/board", {
       method: "POST",
-      body: JSON.stringify({ title: "Adapter keeps old UI", kind: "task", body: "no space header" }),
+      body: JSON.stringify({ title, kind: "task", body: "no space header" }),
     });
     expect(created.res.status).toBe(201);
 
     await page.reload();
-    await expect(page.getByText("Adapter keeps old UI")).toBeVisible();
+    await expect(page.getByText(title)).toBeVisible();
 
     const listed = await json(origin, "/api/board");
     expect(listed.res.status).toBe(200);
     const notes = listed.body.notes as { title: string }[];
-    expect(notes.some((note) => note.title === "Adapter keeps old UI")).toBe(true);
+    expect(notes.some((note) => note.title === title)).toBe(true);
 
     const spaces = await json(origin, "/api/spaces");
     expect(spaces.res.status).toBe(200);

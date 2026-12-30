@@ -40,6 +40,13 @@ function rpcError(id: JsonRpcId, code: number, message: string, data?: Record<st
   return { jsonrpc: "2.0", id, error: { code, message, ...(data ? { data } : {}) } };
 }
 
+function spaceArgMatches(boundSpace: string, spaceArg: string): boolean {
+  if (spaceArg === boundSpace) return true;
+  if (boundSpace === DEFAULT_SPACE_ID && spaceArg === "default") return true;
+  if (boundSpace.startsWith("spc_") && spaceArg === boundSpace.slice(4)) return true;
+  return false;
+}
+
 export function mcpCorsHeaders(): Record<string, string> {
   return {
     "Access-Control-Allow-Origin": "*",

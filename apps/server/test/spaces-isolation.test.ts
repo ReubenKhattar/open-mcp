@@ -127,10 +127,9 @@ describe("Space isolation on REST, MCP, SSE, search, counts, and sweeps", () => 
     expect(notes.some((note) => note.id === ids.defaultNoteId)).toBe(true);
   });
 
-  it("Space-scoped admin REST without X-Open-MCP-Space returns 400 space_required", async () => {
-    // Conventions keep the default-Space adapter until PR 8, so a missing header
-    // resolves to spc_default instead of space_required. MCP admin calls still
-    // require the space argument.
+  it("Space-scoped admin REST without X-Open-MCP-Space uses the default-Space adapter", async () => {
+    // PR 2 keeps the current UI working: a missing header resolves to spc_default.
+    // PR 8 removes the adapter and then a missing header returns space_required.
     const missing = await rest("/api/directory");
     expect(missing.res.status).toBe(200);
     const memberIds = (missing.body.members as { id: string }[]).map((row) => row.id);
@@ -227,6 +226,7 @@ describe("Space isolation on REST, MCP, SSE, search, counts, and sweeps", () => 
     { name: "DELETE /api/hooks/:id", path: `/api/hooks/${"WORK_HOOK"}`, init: { method: "DELETE" } },
     { name: "POST /api/hooks/:id/test", path: `/api/hooks/${"WORK_HOOK"}/test`, init: { method: "POST", body: "{}" } },
     { name: "POST /api/webhooks/deliveries/:id/retry", path: `/api/webhooks/deliveries/${"WORK_DELIVERY"}/retry`, init: { method: "POST", body: "{}" } },
+    { name: "POST /api/board/bulk", path: "/api/board/bulk", init: { method: "POST", body: JSON.stringify({ ids: ["note-work-iso"], status: "done" }) } },
   ];
 
   it("cross-Space ids return 404 not_found on every REST route", async () => {
@@ -245,6 +245,7 @@ describe("Space isolation on REST, MCP, SSE, search, counts, and sweeps", () => 
         path = path.replace(token, value);
       }
       const result = await rest(path, { space: DEFAULT_SPACE_ID, ...(route.init ?? {}) });
+      expect(result.res.status, route.name).toBe(404);
       expectNotFound(result.res.status, result.body);
     }
   });
@@ -357,25 +358,14 @@ describe("Space isolation on REST, MCP, SSE, search, counts, and sweeps", () => 
     expect(otherSpace.body.error).toEqual({ code: -32004, message: "Not found." });
   });
 
-  it("Space-scoped admin MCP without space returns -32602 space_required", async () => {
-    const adminTokenCall = await instance.app.request("http://127.0.0.1:3000/mcp", {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        authorization: `Bearer ${TEST_ADMIN_PASSWORD}`,
-      },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: 9,
-        method: "tools/call",
-        params: { name: "list_directory", arguments: {} },
-      }),
-    });
-    const body = (await adminTokenCall.json()) as { error?: { code: number; message: string; data?: { code?: string } } };
-    expect(adminTokenCall.status).toBe(200);
-    expect(body.error?.code).toBe(-32602);
-    expect(body.error?.message).toBe("Space required.");
-    expect(body.error?.data?.code).toBe("space_required");
+  it("MCP without a space argument stays on the credential Space", async () => {
+    // PR 2 does not add ADMIN_TOKEN MCP auth. A bound MCP_TOKEN with no space
+    // argument uses its own Space. Admin MCP space_required lands with later auth work.
+    const listed = await mcp(MCP_TOKEN, "list_directory", {});
+    const text = listed.body.result?.content?.[0]?.text ?? "";
+    expect(listed.res.status).toBe(200);
+    expect(text).toContain("work-bot");
+    expect(text).not.toContain("default-bot");
   });
 
   it("SSE for one Space does not emit the other Space's record events", async () => {
@@ -487,5 +477,37 @@ describe("Space isolation on REST, MCP, SSE, search, counts, and sweeps", () => 
     const text = listed.body.result?.content?.[0]?.text ?? "";
     expect(text).toContain("Work isolation");
     expect(text).not.toContain("Default isolation");
+  });
+
+  it("POST /api/board/:id/copy moves a redacted copy into the target Space", async () => {
+    const copy = await rest(`/api/board/${ids.defaultNoteId}/copy`, {
+      space: DEFAULT_SPACE_ID,
+      method: "POST",
+      body: JSON.stringify({ target_space_id: WORK_SPACE_ID }),
+    });
+    expect([200, 201]).toContain(copy.res.status);
+    const copied = copy.body.note as { id: string; title: string; assignedToId?: string; assigned_to_id?: string };
+    expect(copied.id).not.toBe(ids.defaultNoteId);
+    expect(copied.title).toBe("Default isolation");
+    expect(copied.assignedToId || copied.assigned_to_id || "").toBe("");
+
+    const inWork = await rest(`/api/board/${copied.id}`, { space: WORK_SPACE_ID });
+    expect(inWork.res.status).toBe(200);
+    const stillDefault = await rest(`/api/board/${ids.defaultNoteId}`, { space: DEFAULT_SPACE_ID });
+    expect(stillDefault.res.status).toBe(200);
+
+    const foreign = await rest(`/api/board/${ids.workNoteId}/copy`, {
+      space: DEFAULT_SPACE_ID,
+      method: "POST",
+      body: JSON.stringify({ target_space_id: WORK_SPACE_ID }),
+    });
+    expectNotFound(foreign.res.status, foreign.body);
+
+    const missingTarget = await rest(`/api/board/${ids.defaultNoteId}/copy`, {
+      space: DEFAULT_SPACE_ID,
+      method: "POST",
+      body: JSON.stringify({ target_space_id: "spc_missing" }),
+    });
+    expectNotFound(missingTarget.res.status, missingTarget.body);
   });
 });

@@ -307,15 +307,13 @@ export async function restoreBackup(options: {
   const installId = local?.installId || snapshot.installId;
 
   await options.db.withTransaction(async (tx) => {
-    const tables = Object.keys(snapshot.tables).sort((a, b) => {
-      if (a === "spaces") return -1;
-      if (b === "spaces") return 1;
-      return 0;
-    });
-    for (const table of [...tables].reverse()) {
+    const tables = Object.keys(snapshot.tables);
+    const deleteOrder = [...tables].sort((a, b) => Number(a === "spaces") - Number(b === "spaces"));
+    const insertOrder = [...tables].sort((a, b) => Number(b === "spaces") - Number(a === "spaces"));
+    for (const table of deleteOrder) {
       await tx.query(`delete from ${quoteIdent(table)}`);
     }
-    for (const table of tables) {
+    for (const table of insertOrder) {
       for (const row of snapshot.tables[table] ?? []) {
         const columns = Object.keys(row);
         if (!columns.length) continue;

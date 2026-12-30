@@ -132,6 +132,9 @@ async function resolveNoteByNameOrId(
 ): Promise<BoardNote> {
   const byId = await store.getNoteById(nameOrId);
   if (byId && !byId.trashedAt) return byId;
+  if (/^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(nameOrId) || /^(note|member|group|project|hook|key|del)-/i.test(nameOrId)) {
+    throw new Error(`Note not found: ${nameOrId}`);
+  }
 
   let notes = await store.listAllNotes(false);
   if (project) {
@@ -326,7 +329,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
         assigned_to: str,
       }, ["name"]),
       async handler(args, ctx): Promise<McpToolResult> {
-        const name = need(args, "name", 200);
+        const name = optional(args, "name", 200) || need(args, "id", 120);
         const project = optional(args, "project", 80);
         const found = await resolveNoteByNameOrId(store, name, project);
         const actor = actorFrom(args, ctx);
@@ -350,7 +353,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
       description: "Mark a handoff or task as done, optionally appending a short completion note.",
       inputSchema: schema({ name: str, note: str, project: str, actor: str, actor_id: str }, ["name"]),
       async handler(args, ctx): Promise<McpToolResult> {
-        const name = need(args, "name", 200);
+        const name = optional(args, "name", 200) || need(args, "id", 120);
         const project = optional(args, "project", 80);
         const completionNote = optional(args, "note", 10_000);
         const found = await resolveNoteByNameOrId(store, name, project);
@@ -1935,8 +1938,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
         if (defaults.tags) args.tags = defaults.tags;
       }
       if (recordTools.has(tool.name)) {
-        const rawId = String(args.id ?? args.from_id ?? args.record_id ?? args.name ?? "").trim();
-        if (rawId) {
+        for (const rawId of [args.id, args.from_id, args.to_id, args.record_id, args.name].map((value) => String(value ?? "").trim()).filter(Boolean)) {
           const note = (await store.getNoteById(rawId))
             ?? (await store.listAllNotes(true)).find((item) => item.title === rawId || item.id === rawId)
             ?? null;
@@ -1968,7 +1970,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     name: "notes",
     version: "0.2.0",
     description:
-      "Collaborative Board with Directory users/bots, caller/assigned_to/watch_list ownership, optional assignment groups and rosters, activity timeline, signed webhook delivery queue, label routing, changed-since polling, parent/subtask links, due dates, and webhook-first routing.",
+      "Collaborative Board with Directory users/bots, caller/assigned_to/watch_list ownership, optional assignment groups and rosters, activity timeline, signed webhook delivery queue, label routing, changed-since polling, parent/subtask links, due dates, and webhook-first routing. Results are limited to the caller's Space.",
     tools,
   });
 }

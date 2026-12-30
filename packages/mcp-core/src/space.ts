@@ -25,6 +25,7 @@ type SpaceRow = {
   updated_at: string | Date;
 };
 
+const ALL_SPACES = "*";
 const spaceStorage = new AsyncLocalStorage<string>();
 
 function iso(value: string | Date | null | undefined): string {
@@ -44,11 +45,23 @@ function toSpace(row: SpaceRow): SpaceRecord {
 }
 
 export function currentSpaceId(): string {
-  return spaceStorage.getStore() ?? DEFAULT_SPACE_ID;
+  const stored = spaceStorage.getStore();
+  if (!stored || stored === ALL_SPACES) return DEFAULT_SPACE_ID;
+  return stored;
+}
+
+export function spaceFilterId(): string | null {
+  const stored = spaceStorage.getStore();
+  if (stored === ALL_SPACES) return null;
+  return stored ?? DEFAULT_SPACE_ID;
 }
 
 export function runWithSpace<T>(spaceId: string, fn: () => T): T {
   return spaceStorage.run(spaceId.trim() || DEFAULT_SPACE_ID, fn);
+}
+
+export function runAcrossSpaces<T>(fn: () => T): T {
+  return spaceStorage.run(ALL_SPACES, fn);
 }
 
 export function mcpTokenSpaceId(env: NodeJS.ProcessEnv = process.env): string {
