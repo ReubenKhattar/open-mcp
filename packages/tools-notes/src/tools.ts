@@ -1749,7 +1749,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     name: "notes",
     version: "0.2.0",
     description:
-      "Collaborative Board with Directory users/bots, caller/assigned_to/watch_list ownership, optional assignment groups and rosters, activity timeline, signed webhook delivery queue, label routing, changed-since polling, parent/subtask links, due dates, and webhook-first routing. Results are limited to the caller's Space.",
+      "Collaborative Board with Directory users/bots, caller/assigned_to/watch_list ownership, optional assignment groups and rosters, activity timeline, signed webhook delivery queue, label routing, changed-since polling, parent/subtask links, due dates, and webhook-first routing. Results are limited to the caller's Space. Authenticate with an omcp_ API key. Do not use the Board admin password, setup code, or ADMIN_TOKEN.",
     tools,
   });
 }

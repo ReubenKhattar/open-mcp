@@ -55,6 +55,9 @@ export async function ensureFirstRunState(
   let installKind: "fresh" | "upgrade";
   if (storedKind === "fresh" || storedKind === "upgrade") {
     installKind = storedKind;
+  } else if (!options.hadBoardData) {
+    installKind = "fresh";
+    await writeSetting(db, "install_kind", installKind);
   } else {
     // A password-protected server that already has Board rows is an upgrade.
     // An empty insecure install is fresh and must open the wizard.

@@ -21,7 +21,7 @@ export function FirstRunScreen({
   const [error, setError] = useState("");
   const [path, setPath] = useState<"bot" | "key" | "">("");
 
-  function next() {
+  async function next() {
     setError("");
     if (step === "password") {
       if (password.length < 12) {
@@ -36,14 +36,19 @@ export function FirstRunScreen({
         setError("Confirm that OPEN_MCP_HOOK_KEY is saved.");
         return;
       }
-      void apiFetch("/api/auth/password", {
-        method: "POST",
-        body: JSON.stringify({ password, confirm, newPassword: password }),
-      }).catch(() => undefined);
-      void apiFetch("/api/first-run", {
-        method: "PATCH",
-        body: JSON.stringify({ status: "in_progress", step: "spaces" }),
-      }).then(() => setStep("spaces")).catch(() => setStep("spaces"));
+      try {
+        await apiFetch("/api/auth/password", {
+          method: "POST",
+          body: JSON.stringify({ password, confirm, newPassword: password }),
+        });
+        await apiFetch("/api/first-run", {
+          method: "PATCH",
+          body: JSON.stringify({ status: "in_progress", step: "spaces" }),
+        });
+        setStep("spaces");
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Could not save the admin password.");
+      }
       return;
     }
     if (step === "spaces") {
@@ -71,7 +76,7 @@ export function FirstRunScreen({
       <p className="muted">{strings.firstRunSteps[step]}</p>
       {error && <div className="error-banner">{error}</div>}
       {step === "password" && (
-        <form className="card" onSubmit={(e) => { e.preventDefault(); next(); }}>
+        <form className="card" onSubmit={(e) => { e.preventDefault(); void next(); }}>
           <label className="field">
             <span>New admin password</span>
             <input type="password" inputMode="text" enterKeyHint="next" autoCapitalize="off" autoCorrect="off" spellCheck={false} autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} />

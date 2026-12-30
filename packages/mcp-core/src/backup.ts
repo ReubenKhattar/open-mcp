@@ -34,7 +34,12 @@ export interface BackupSnapshot {
   tables: Record<string, Record<string, unknown>[]>;
 }
 
-const SKIP_TABLES = new Set<string>();
+const SKIP_TABLES = new Set([
+  "admin_password",
+  "admin_sessions",
+  "admin_setup_codes",
+  "admin_setup_grants",
+]);
 
 function deriveKey(hookKey: string): Buffer {
   return Buffer.from(hkdfSync("sha256", hookKey, Buffer.alloc(0), "open-mcp-backup-v1", 32));
@@ -449,7 +454,7 @@ export async function restoreBackup(options: {
     if (snapshotIsPreSpaces(snapshot)) {
       await dropSpaceSchemaForRollback(tx);
     }
-    const tables = Object.keys(snapshot.tables).filter((table) => table !== "record_watchers" || !snapshotIsPreSpaces(snapshot));
+    const tables = Object.keys(snapshot.tables).filter((table) => !SKIP_TABLES.has(table) && (table !== "record_watchers" || !snapshotIsPreSpaces(snapshot)));
     const { deleteOrder, insertOrder } = await foreignKeyTableOrder(tx, tables);
     for (const table of deleteOrder) {
       await tx.query(`delete from ${quoteIdent(table)}`);

@@ -68,7 +68,11 @@ export function App() {
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [route, setRoute] = useState<AppRoute>(() => parseRoute(window.location.hash || "#/work"));
   const [password, setPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [setupCode, setSetupCode] = useState("");
   const [authError, setAuthError] = useState("");
+  const [sessions, setSessions] = useState<{ id: string; userAgent: string; lastSeenAt: string; current?: boolean }[]>([]);
   const [healthy, setHealthy] = useState(true);
   const [live, setLive] = useState(false);
   const [theme, setTheme] = useState<ThemePreference>(() => readThemePreference());
@@ -270,9 +274,10 @@ export function App() {
   }, [theme]);
 
   useEffect(() => {
-    setUnauthorizedHandler(() => {
+    const dropToLogin = () => {
       void clearSessionUi();
-    });
+    };
+    setUnauthorizedHandler(dropToLogin);
     void loadConfig();
     const onHash = () => {
       const applied = applyHashRedirect(firstRunIncompleteRef.current);
@@ -280,10 +285,20 @@ export function App() {
       if (applied.movedNote && localStorage.getItem(MOVED_NOTE_KEY) !== "1") setMovedNote(true);
     };
     onHash();
+    const onFocus = () => {
+      void loadConfig();
+    };
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void loadConfig();
+    };
     window.addEventListener("hashchange", onHash);
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisible);
     return () => {
       setUnauthorizedHandler(null);
       window.removeEventListener("hashchange", onHash);
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisible);
     };
   }, []);
 
@@ -312,6 +327,14 @@ export function App() {
   }, [config?.authenticated]);
 
   useEffect(() => {
+    if (!config?.authenticated) return;
+    const timer = window.setInterval(() => {
+      void loadConfig();
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [config?.authenticated]);
+
+  useEffect(() => {
     if (!config || (config.authRequired && !config.authenticated)) return;
     return openEventStream({
       spaceId,
@@ -319,7 +342,10 @@ export function App() {
         setLive(true);
         void loadWorkspace(true, true);
       },
-      onClose: () => setLive(false),
+      onClose: () => {
+        setLive(false);
+        void loadConfig();
+      },
       onEvent: () => {
         void loadWorkspace(true, true);
       },
@@ -373,6 +399,61 @@ export function App() {
   async function handleLogout() {
     await apiFetch("/api/auth/logout", { method: "POST" });
     await clearSessionUi();
+  }
+
+  async function handleSetPassword(e: React.FormEvent) {
+    e.preventDefault();
+    setAuthError("");
+    try {
+      await apiFetch("/api/auth/password", {
+        method: "POST",
+        body: JSON.stringify({ password, confirm: confirmPassword, currentPassword }),
+      });
+      setPassword("");
+      setConfirmPassword("");
+      setCurrentPassword("");
+      await loadConfig();
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : "Failed to save password");
+    }
+  }
+
+  async function handleSetupCode(e: React.FormEvent) {
+    e.preventDefault();
+    setAuthError("");
+    try {
+      await apiFetch("/api/auth/setup-code", {
+        method: "POST",
+        body: JSON.stringify({ code: setupCode }),
+      });
+      setSetupCode("");
+      await loadConfig();
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : "Invalid setup code");
+    }
+  }
+
+  async function loadSessions() {
+    try {
+      const data = await apiFetch<{ sessions: { id: string; userAgent: string; lastSeenAt: string; current?: boolean }[] }>("/api/sessions");
+      setSessions(data.sessions);
+    } catch {
+      setSessions([]);
+    }
+  }
+
+  async function handleLogoutAll() {
+    await apiFetch("/api/sessions", { method: "DELETE" });
+    await loadConfig();
+  }
+
+  async function handleLogoutDevice(id: string, current?: boolean) {
+    await apiFetch(`/api/sessions/${id}`, { method: "DELETE" });
+    if (current) {
+      await loadConfig();
+      return;
+    }
+    await loadSessions();
   }
 
   async function patchNote(id: string, patch: Record<string, unknown>) {
@@ -454,13 +535,34 @@ export function App() {
       <div className="login-shell">
         <div className="card login-card locked-card">
           <h2>{appTitle} — Admin locked</h2>
-          <p>No admin password is configured, so the Board UI and admin API are closed. Loopback is not treated as trusted: Docker, <code>host.docker.internal</code>, and reverse proxies such as Tailscale Serve can still reach this port.</p>
+          <p>No admin password is configured, so the Board UI and admin API are closed. A phone or Tailscale Serve request is not treated as local.</p>
+          {authError && <div className="error-banner">{authError}</div>}
+          {config.canSetPassword ? (
+            <form onSubmit={handleSetPassword}>
+              <div className="field">
+                <label htmlFor="new-password">New admin password</label>
+                <input id="new-password" type="password" value={password} onChange={(e) => setPassword(e.target.value)} required minLength={12} />
+              </div>
+              <div className="field">
+                <label htmlFor="confirm-password">Confirm password</label>
+                <input id="confirm-password" type="password" value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} required minLength={12} />
+              </div>
+              <button type="submit">Set admin password</button>
+            </form>
+          ) : (
+            <form onSubmit={handleSetupCode}>
+              <p>On the PC that holds the data directory, run <code>pnpm run admin:setup-code</code> and enter the single-use code here.</p>
+              <div className="field">
+                <label htmlFor="setup-code">Setup code</label>
+                <input id="setup-code" value={setupCode} onChange={(e) => setSetupCode(e.target.value)} required />
+              </div>
+              <button type="submit">Continue</button>
+            </form>
+          )}
           <ol className="locked-steps">
-            <li>Re-run <code>pnpm run setup</code> to generate <code>ADMIN_PASSWORD</code> in <code>.env</code>, or set <code>ADMIN_PASSWORD</code> yourself.</li>
-            <li>Restart the server.</li>
-            <li>Sign in with that password. Agents keep using an <code>omcp_</code> API key on <code>/mcp</code>, not the admin password.</li>
+            <li>Or set <code>ADMIN_PASSWORD</code> in <code>.env</code> and restart.</li>
+            <li>Agents keep using an <code>omcp_</code> API key on <code>/mcp</code>, not the admin password.</li>
           </ol>
-          <p className="muted">Windows, macOS, and Linux: set <code>ADMIN_PASSWORD</code> in <code>.env</code>. Docker: set <code>ADMIN_PASSWORD</code> in <code>.env</code> and run <code>docker compose up -d --build</code>. <code>OPEN_MCP_INSECURE_OPEN_ADMIN=1</code> reopens admin without a password and is unsafe.</p>
         </div>
       </div>
     );
@@ -475,11 +577,11 @@ export function App() {
       <div className="login-shell">
         <div className="card login-card">
           <h2>{appTitle} — Sign In</h2>
-          <p className="muted">Enter the admin password from <code>.env</code> (<code>ADMIN_PASSWORD</code>) or <code>ADMIN_TOKEN</code>. Agents use an <code>omcp_</code> API key, not this password.</p>
+          <p className="muted">Enter the admin password. Agents use an <code>omcp_</code> API key, not this password.</p>
           {authError && <div className="error-banner">{authError}</div>}
           <form onSubmit={handleLogin}>
             <div className="field">
-              <label htmlFor="admin-password">Admin Password / Token</label>
+              <label htmlFor="admin-password">Admin Password</label>
               <input
                 id="admin-password"
                 type="password"
@@ -572,6 +674,11 @@ export function App() {
             <div className="error-banner" role="status">
               {strings.offlinePage}
               <button type="button" className="secondary sm" onClick={() => void loadWorkspace()}>{strings.retry}</button>
+            </div>
+          )}
+          {config.hostAllowlistPending && (
+            <div className="error-banner" role="alert">
+              {config.hostAllowlistWarning || "Register the tailnet or Public URL host. Until then this upgrade accepts any Host."}
             </div>
           )}
           {config.insecureOpenAdmin && <InsecureBanner phone={phone} onSetPassword={() => navigate({ ...DEFAULT_ROUTE, area: "settings", settingsSection: "security" })} />}

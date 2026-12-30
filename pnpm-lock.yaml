@@ -66,6 +66,9 @@ importers:
       '@electric-sql/pglite':
         specifier: ^0.3.4
         version: 0.3.16
+      hash-wasm:
+        specifier: ^4.13.0
+        version: 4.13.0
       pg:
         specifier: ^8.14.1
         version: 8.23.1
@@ -818,6 +821,9 @@ packages:
   gensync@1.0.0-beta.2:
     resolution: {integrity: sha512-3hN7NaskYvMDLQY55gnW3NQ+mesEAepTqlg+VEbj7zzqEMBVNhzcGYYeqFo/TlYz6eQiFcp1HcsCZO+nGgS8zg==}
     engines: {node: '>=6.9.0'}
+
+  hash-wasm@4.13.0:
+    resolution: {integrity: sha512-GrWl7wsV46fKIXQZB5ebskLZLAmKL6d9RS0fspCxDeQyjoNu1AfTJTMLPOJyfzaQm0ldFiwFN21/w+sE/kgEFQ==}
 
   hono@4.13.28:
     resolution: {integrity: sha512-LasKPaq2ZPkVTAOZj374th7lD1UXJx3Pl6dBmGzMi1KAoLd9JIiRABP8mlA3oKKF5JQmVD3EtBMUjVY6CtCwtw==}
@@ -1717,6 +1723,8 @@ snapshots:
     optional: true
 
   gensync@1.0.0-beta.2: {}
+
+  hash-wasm@4.13.0: {}
 
   hono@4.13.28: {}
 
