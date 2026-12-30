@@ -15,6 +15,15 @@ import {
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, "..");
 
+function isServeBaseUrl(url) {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" && parsed.hostname.toLowerCase().endsWith(".ts.net");
+  } catch {
+    return false;
+  }
+}
+
 function parseArgs(argv) {
   const opts = {
     label: "",
@@ -238,6 +247,9 @@ async function main() {
       content = setVar(content, "OPEN_MCP_BASE_URL", baseUrl);
       content = setVar(content, "PGLITE_DATA_DIR", dataDir);
       content = setVar(content, "OPEN_MCP_HOOK_KEY", hookKey);
+      if (isServeBaseUrl(baseUrl)) {
+        content = setVar(content, "OPEN_MCP_TRUST_PROXY", "1");
+      }
 
       writeFileSync(envPath, content, { encoding: "utf8", mode: 0o600 });
       try { chmodSync(envPath, 0o600); } catch { /* Windows may ignore POSIX modes. */ }
@@ -259,13 +271,22 @@ async function main() {
       try { chmodSync(envPath, 0o600); } catch { /* Windows may ignore POSIX modes. */ }
     }
 
-    const fileEnv = readEnvFile(envPath);
+    let fileEnv = readEnvFile(envPath);
     const fileBaseUrl = fileEnv.OPEN_MCP_BASE_URL || fileEnv.OPEN_MCP_PUBLIC_URL || "";
     const effectiveBaseUrl = (
       opts.baseUrl ||
       (createdEnv ? baseUrl : fileBaseUrl) ||
       baseUrl
     ).replace(/\/+$/, "");
+    if (isServeBaseUrl(effectiveBaseUrl) && fileEnv.OPEN_MCP_TRUST_PROXY !== "1") {
+      const current = readFileSync(envPath, "utf8");
+      const next = /^#?\s*OPEN_MCP_TRUST_PROXY=.*$/m.test(current)
+        ? current.replace(/^#?\s*OPEN_MCP_TRUST_PROXY=.*$/m, "OPEN_MCP_TRUST_PROXY=1")
+        : `${current.trimEnd()}\nOPEN_MCP_TRUST_PROXY=1\n`;
+      writeFileSync(envPath, next, { encoding: "utf8", mode: 0o600 });
+      fileEnv = readEnvFile(envPath);
+      console.log("[open-mcp setup] Set OPEN_MCP_TRUST_PROXY=1 because the base URL is a Tailscale Serve host. Serve connects from loopback and sets X-Forwarded-For and Tailscale-User-Login.");
+    }
     const effectiveServerName = process.env.OPEN_MCP_SERVER_NAME || fileEnv.OPEN_MCP_SERVER_NAME || "open-mcp";
     const effectiveDbUrl = process.env.DATABASE_URL || fileEnv.DATABASE_URL || "";
     const effectiveDataDir = opts.dataDir || process.env.PGLITE_DATA_DIR || fileEnv.PGLITE_DATA_DIR || ".open-mcp-data";
@@ -417,7 +438,7 @@ async function main() {
         console.log("Open admin      : OPEN_MCP_INSECURE_OPEN_ADMIN is set. First run can set the password. Setup does not mint a key unless --label is passed.");
       }
       console.log(`Allowed host    : registered ${effectiveBaseUrl} for Board, plus loopback and host.docker.internal.`);
-      console.log("Trust proxy     : leave OPEN_MCP_TRUST_PROXY off unless a trusted reverse proxy sets X-Forwarded-For. Tailscale Serve and most local proxies connect from loopback.");
+      console.log("Trust proxy     : set OPEN_MCP_TRUST_PROXY=1 for Tailscale Serve. Forwarded client headers are trusted only when that flag is on and the socket peer is loopback.");
       if (key) {
         console.log(`API key label   : ${key.label}`);
         console.log(`API key (once)  : ${token}`);

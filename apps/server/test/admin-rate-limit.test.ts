@@ -1,7 +1,55 @@
+import { serve } from "@hono/node-server";
+import { request as httpRequest } from "node:http";
+import { networkInterfaces } from "node:os";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createDbClient } from "@open-mcp/core";
 import { createOpenMcpApp, type OpenMcpAppInstance } from "../src/server/app.js";
 import { TEST_ADMIN_PASSWORD, browserHeaders } from "./admin-auth.js";
+
+async function listen(
+  instance: OpenMcpAppInstance,
+  hostname = "127.0.0.1",
+): Promise<{ port: number; close: () => Promise<void> }> {
+  return await new Promise((resolve, reject) => {
+    const server = serve({ fetch: instance.app.fetch, port: 0, hostname }, (info) => {
+      resolve({
+        port: info.port,
+        close: () => new Promise((done, fail) => server.close((err) => (err ? fail(err) : done()))),
+      });
+    });
+    server.on("error", reject);
+  });
+}
+
+function nonLoopbackIPv4(): string {
+  for (const entries of Object.values(networkInterfaces())) {
+    for (const entry of entries ?? []) {
+      if (entry.family === "IPv4" && !entry.internal) return entry.address;
+    }
+  }
+  throw new Error("No non-loopback IPv4 address is available for the proxy peer test.");
+}
+
+function loginStatus(port: number, hostname: string, headers: Record<string, string>): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest({
+      hostname,
+      port,
+      path: "/api/auth/login",
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: `http://${headers.host ?? "127.0.0.1:3000"}`,
+        ...headers,
+      },
+    }, (res) => {
+      res.resume();
+      res.on("end", () => resolve(res.statusCode ?? 0));
+    });
+    req.on("error", reject);
+    req.end(JSON.stringify({ password: "wrong-password" }));
+  });
+}
 
 async function failedLogin(instance: OpenMcpAppInstance, headers: Record<string, string> = {}) {
   return instance.app.request("http://127.0.0.1:3000/api/auth/login", {
@@ -62,25 +110,60 @@ describe("admin login rate limits", () => {
     expect(limited.headers.get("retry-after")).toBeTruthy();
   });
 
-  it("uses the rightmost X-Forwarded-For hop when trust proxy is on", async () => {
-    for (let i = 0; i < 3; i += 1) {
-      const res = await failedLogin(trust, { "x-forwarded-for": `spoof-${i}, 203.0.113.10` });
-      expect(res.status).toBe(401);
+  it("uses the rightmost X-Forwarded-For hop when trust proxy is on and the peer is loopback", async () => {
+    const bound = await listen(trust);
+    try {
+      for (let i = 0; i < 3; i += 1) {
+        expect(await loginStatus(bound.port, "127.0.0.1", {
+          host: "127.0.0.1:3000",
+          "x-forwarded-for": `spoof-${i}, 203.0.113.10`,
+        })).toBe(401);
+      }
+      expect(await loginStatus(bound.port, "127.0.0.1", {
+        host: "127.0.0.1:3000",
+        "x-forwarded-for": "other-spoof, 203.0.113.10",
+      })).toBe(429);
+      expect(await loginStatus(bound.port, "127.0.0.1", {
+        host: "127.0.0.1:3000",
+        "x-forwarded-for": "203.0.113.11",
+      })).toBe(401);
+    } finally {
+      await bound.close();
     }
-    const sameClient = await failedLogin(trust, { "x-forwarded-for": "other-spoof, 203.0.113.10" });
-    expect(sameClient.status).toBe(429);
+  });
 
-    const otherClient = await failedLogin(trust, { "x-forwarded-for": "203.0.113.11" });
-    expect(otherClient.status).toBe(401);
-
-    const ok = await trust.app.request("http://127.0.0.1:3000/api/auth/login", {
-      method: "POST",
-      headers: browserHeaders({ "x-forwarded-for": "203.0.113.11" }),
-      body: JSON.stringify({ password: TEST_ADMIN_PASSWORD }),
+  it("ignores forwarded headers from a non-loopback peer even when trust proxy is on", async () => {
+    const peerApp = await createOpenMcpApp({
+      db: await createDbClient({ pgliteDataDir: "memory://" }),
+      pgliteDataDir: "memory://",
+      adminPassword: TEST_ADMIN_PASSWORD,
+      trustProxy: true,
+      adminLoginMaxFailures: 2,
+      adminLoginGlobalMaxFailures: 30,
+      adminLoginWindowMs: 60_000,
     });
-    expect(ok.status).toBe(200);
-    const stillLimited = await failedLogin(trust, { "x-forwarded-for": "203.0.113.10" });
-    expect(stillLimited.status).toBe(429);
+    const bound = await listen(peerApp, "0.0.0.0");
+    const peer = nonLoopbackIPv4();
+    try {
+      expect(await loginStatus(bound.port, peer, {
+        host: "127.0.0.1:3000",
+        "x-forwarded-for": "203.0.113.10",
+        "tailscale-user-login": "phone@example.com",
+      })).toBe(401);
+      expect(await loginStatus(bound.port, peer, {
+        host: "127.0.0.1:3000",
+        "x-forwarded-for": "203.0.113.11",
+        "tailscale-user-login": "other@example.com",
+      })).toBe(401);
+      expect(await loginStatus(bound.port, peer, {
+        host: "127.0.0.1:3000",
+        "x-forwarded-for": "198.51.100.9",
+        "tailscale-user-login": "third@example.com",
+      })).toBe(429);
+    } finally {
+      await bound.close();
+      await peerApp.close();
+    }
   });
 
   it("trips the global failure cap across distinct client IPs", async () => {

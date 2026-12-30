@@ -35,7 +35,7 @@ import {
   NotesStore,
 } from "@open-mcp/tools-notes";
 import { AdminAuthLimiter, adminClientIp, socketRemoteAddress } from "./admin-rate-limit.js";
-import { isLoopbackHost, loadConfig, type ServerConfig } from "./config.js";
+import { loadConfig, type ServerConfig } from "./config.js";
 import { ChangeBus } from "./events.js";
 import {
   allowedOriginForHost,
@@ -43,7 +43,6 @@ import {
   cookieShouldBeSecure,
   hasRegisteredPublicHost,
   isLocalRequest,
-  isLoopbackAddress,
   originAllowed,
   requestHostHeader,
   stripHostPort,
@@ -221,14 +220,7 @@ export async function createOpenMcpApp(
   }
 
   function clientIp(c: AdminContext): string {
-    const socket = socketRemoteAddress(c);
-    const host = stripHostPort(currentHost(c));
-    const listed = allowedOriginForHost(host, allowedOrigins);
-    const serveHost = isLoopbackAddress(socket)
-      && Boolean(listed)
-      && listed!.host !== "host.docker.internal"
-      && !isLoopbackHost(listed!.host);
-    return adminClientIp(c, Boolean(config.trustProxy), serveHost);
+    return adminClientIp(c, Boolean(config.trustProxy));
   }
 
   function presentedAdminCredential(c: Parameters<Parameters<Hono["use"]>[1]>[0]): boolean {
