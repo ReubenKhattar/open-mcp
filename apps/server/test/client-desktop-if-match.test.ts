@@ -3,6 +3,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { versionHeaders } from "../src/client/api.ts";
+import { isVersionConflict, versionedFetch } from "../src/client/lib/versioned-fetch.ts";
+import { ApiError } from "../src/client/api.ts";
 
 const desktopDir = join(dirname(fileURLToPath(import.meta.url)), "../src/client/components/desktop");
 
@@ -22,18 +24,32 @@ describe("versionHeaders", () => {
   });
 });
 
+describe("versionedFetch", () => {
+  it("rejects a missing version before the request is sent", async () => {
+    await expect(versionedFetch("/api/projects/p1/archive", undefined, { method: "POST" })).rejects.toMatchObject({
+      status: 428,
+      code: "version_required",
+    });
+  });
+
+  it("treats HTTP 409 as a version conflict", () => {
+    expect(isVersionConflict(new ApiError("conflict", 409, "version_conflict"))).toBe(true);
+    expect(isVersionConflict(new ApiError("nope", 400, "invalid_input"))).toBe(false);
+  });
+});
+
 describe("desktop client versioned writes", () => {
   it("sends If-Match on Manage project archive and restore", () => {
     const source = readDesktop("ManagePanel.tsx");
-    expect(source).toMatch(/\/archive`, \{ method: "POST", headers: versionHeaders\(project\.version\) \}/);
-    expect(source).toMatch(/\/restore`, \{ method: "POST", headers: versionHeaders\(project\.version\) \}/);
-    expect(source).toMatch(/err\.status === 409/);
+    expect(source).toMatch(/versionedFetch\(`\/api\/projects\/\$\{project\.id\}\/archive`, project\.version/);
+    expect(source).toMatch(/versionedFetch\(`\/api\/projects\/\$\{project\.id\}\/restore`, project\.version/);
+    expect(source).toMatch(/isVersionConflict\(err\)/);
   });
 
   it("sends If-Match on Settings hook delete and refreshes after a conflict", () => {
     const source = readDesktop("DesktopSettings.tsx");
-    expect(source).toMatch(/\/api\/hooks\/\$\{hook\.id\}`, \{ method: "DELETE", headers: versionHeaders\(hook\.version\) \}/);
-    expect(source).toMatch(/err\.status === 409\) void load\(\)/);
+    expect(source).toMatch(/versionedFetch\(`\/api\/hooks\/\$\{hook\.id\}`, hook\.version, \{ method: "DELETE" \}\)/);
+    expect(source).toMatch(/isVersionConflict\(err\)/);
   });
 
   it("sends If-Match on Settings Space rename and delete", () => {

@@ -4,6 +4,7 @@ import { backupDownloadName } from "../../lib/backup-download";
 import { errorMessage, optionalFetch } from "../../lib/optional-api";
 import { enqueuePage, parseAuditRows, useInfiniteScroll } from "../../lib/paging";
 import type { SpaceRecord } from "../../lib/space";
+import { CHANGED_ELSEWHERE_RELOADED, isVersionConflict, versionedFetch } from "../../lib/versioned-fetch";
 import type { ThemePreference } from "../../lib/theme";
 import { strings } from "../../strings";
 
@@ -220,7 +221,11 @@ function SpacesSection({
             void apiFetch(`/api/spaces/${renameId}`, { method: "PATCH", headers: versionHeaders(spaceVersion(spaces.find((space) => space.id === renameId))), body: JSON.stringify({ name: renameName }) })
               .then(() => { setRenameId(""); return onChanged(); })
               .catch((err) => {
-                if (err instanceof ApiError && err.status === 409) void onChanged();
+                if (isVersionConflict(err)) {
+                  void onChanged();
+                  onError(CHANGED_ELSEWHERE_RELOADED);
+                  return;
+                }
                 onError(errorMessage(err, "Could not rename Space"));
               });
           }}
@@ -242,7 +247,11 @@ function SpacesSection({
                 .then(() => apiFetch(`/api/spaces/${deleting.id}`, { method: "DELETE", headers: versionHeaders(spaceVersion(deleting)), body: JSON.stringify({ confirm: deleteTyped }) }))
                 .then(() => { setDeleteId(""); return onChanged(); })
                 .catch((err) => {
-                  if (err instanceof ApiError && err.status === 409) void onChanged();
+                  if (isVersionConflict(err)) {
+                    void onChanged();
+                    onError(CHANGED_ELSEWHERE_RELOADED);
+                    return;
+                  }
                   onError(errorMessage(err, "Could not delete Space"));
                 });
             }}
@@ -630,8 +639,12 @@ function HooksSection() {
                 <button type="button" className="secondary sm" onClick={() => void apiFetch(`/api/hooks/${hook.id}/test`, { method: "POST", body: "{}" })}>Test</button>
                 <button type="button" className="danger sm" onClick={() => {
                   if (!window.confirm(`Delete global hook ${hook.name}? Board stops sending events to ${hook.url} and cancels its queued deliveries. Delivery history for this hook stays.`)) return;
-                  void apiFetch(`/api/hooks/${hook.id}`, { method: "DELETE", headers: versionHeaders(hook.version) }).then(load).catch((err) => {
-                    if (err instanceof ApiError && err.status === 409) void load();
+                  void versionedFetch(`/api/hooks/${hook.id}`, hook.version, { method: "DELETE" }).then(load).catch((err) => {
+                    if (isVersionConflict(err)) {
+                      void load();
+                      setError(CHANGED_ELSEWHERE_RELOADED);
+                      return;
+                    }
                     setError(errorMessage(err, "Delete failed"));
                   });
                 }}>Delete</button>
