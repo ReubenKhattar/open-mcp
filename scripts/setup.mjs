@@ -238,16 +238,13 @@ async function main() {
       content = setVar(content, "OPEN_MCP_BASE_URL", baseUrl);
       content = setVar(content, "PGLITE_DATA_DIR", dataDir);
       content = setVar(content, "OPEN_MCP_HOOK_KEY", hookKey);
-      const adminPassword = randomBytes(24).toString("base64url");
-      content = setVar(content, "ADMIN_PASSWORD", adminPassword);
 
       writeFileSync(envPath, content, { encoding: "utf8", mode: 0o600 });
       try { chmodSync(envPath, 0o600); } catch { /* Windows may ignore POSIX modes. */ }
       createdEnv = true;
-      console.log(`[open-mcp setup] Created ${envPath} with generated 64-char OPEN_MCP_HOOK_KEY and ADMIN_PASSWORD.`);
+      console.log(`[open-mcp setup] Created ${envPath} with generated 64-char OPEN_MCP_HOOK_KEY.`);
       console.log("[open-mcp setup] Store OPEN_MCP_HOOK_KEY separately from backups, for example in a password manager. Backups cannot be decrypted without it.");
-      console.log(`[open-mcp setup] Admin password (shown once): ${adminPassword}`);
-      console.log(`[open-mcp setup] Stored in ${envPath}. Use it to sign in to the Board UI. Agents use the omcp_ API key, not this password.`);
+      console.log("[open-mcp setup] Setup does not write ADMIN_PASSWORD. Set a UI password from a local Board request, or use pnpm run admin:setup-code from a phone.");
     } else {
       console.log(`[open-mcp setup] Using existing env file: ${envPath} (not overwritten).`);
       const existing = readEnvFile(envPath);
@@ -258,16 +255,6 @@ async function main() {
         try { chmodSync(envPath, 0o600); } catch { /* Windows may ignore POSIX modes. */ }
         console.log(`[open-mcp setup] Added OPEN_MCP_HOOK_KEY to ${envPath}.`);
         console.log("[open-mcp setup] Store OPEN_MCP_HOOK_KEY separately from backups, for example in a password manager. Backups cannot be decrypted without it.");
-      }
-      const afterHook = readEnvFile(envPath);
-      if (!afterHook.ADMIN_PASSWORD && !afterHook.ADMIN_TOKEN) {
-        const adminPassword = randomBytes(24).toString("base64url");
-        const current = readFileSync(envPath, "utf8");
-        writeFileSync(envPath, `${current.trimEnd()}\nADMIN_PASSWORD=${adminPassword}\n`, { encoding: "utf8", mode: 0o600 });
-        try { chmodSync(envPath, 0o600); } catch { /* Windows may ignore POSIX modes. */ }
-        console.log(`[open-mcp setup] Added ADMIN_PASSWORD to ${envPath}.`);
-        console.log(`[open-mcp setup] Admin password (shown once): ${adminPassword}`);
-        console.log(`[open-mcp setup] Stored in ${envPath}. Use it to sign in to the Board UI. Agents use the omcp_ API key, not this password.`);
       }
       try { chmodSync(envPath, 0o600); } catch { /* Windows may ignore POSIX modes. */ }
     }
@@ -323,6 +310,11 @@ async function main() {
 
       const adminStore = new coreMod.AdminStore(db);
       await coreMod.registerAllowedHostFromUrl(adminStore, effectiveBaseUrl);
+      const hadData = await coreMod.boardHasExistingData(db);
+      const installKind = await coreMod.ensureInstallMarkers(adminStore, hadData);
+      const openAdmin = ["1", "true", "yes", "on"].includes(
+        String(process.env.OPEN_MCP_INSECURE_OPEN_ADMIN || fileEnv.OPEN_MCP_INSECURE_OPEN_ADMIN || "").trim().toLowerCase(),
+      ) && !(await adminStore.isOpenAdminDisabled());
 
       notesStore = new notesMod.NotesStore(db, { hookSecret: effectiveHookKey });
       const ownerMember = await notesStore.ensureOwnerMember({
@@ -355,15 +347,22 @@ async function main() {
         }
       }
 
-      const keyStore = new coreMod.ApiKeyStore(db);
-      const bindTarget = createdBot?.handle || label.trim();
-      const boundMember = bindTarget ? await notesStore.findMember(bindTarget) : null;
-      const { key, token } = await keyStore.createKey({
-        label: label.trim() || "default-agent",
-        note: "Minted via pnpm run setup",
-        createdBy: "setup-cli",
-        memberId: boundMember?.id ?? null,
-      });
+      const shouldMintKey = !openAdmin || Boolean(opts.label.trim());
+      let key = null;
+      let token = "";
+      if (shouldMintKey) {
+        const keyStore = new coreMod.ApiKeyStore(db);
+        const bindTarget = createdBot?.handle || label.trim();
+        const boundMember = bindTarget ? await notesStore.findMember(bindTarget) : null;
+        const minted = await keyStore.createKey({
+          label: label.trim() || "default-agent",
+          note: "Minted via pnpm run setup",
+          createdBy: "setup-cli",
+          memberId: boundMember?.id ?? null,
+        });
+        key = minted.key;
+        token = minted.token;
+      }
 
       const mcpUrl = `${effectiveBaseUrl}/mcp`;
       const snippet = JSON.stringify(
@@ -372,7 +371,7 @@ async function main() {
             [effectiveServerName]: {
               url: mcpUrl,
               headers: {
-                Authorization: `Bearer ${token}`,
+                Authorization: `Bearer ${token || "omcp_YOUR_API_KEY"}`,
               },
             },
           },
@@ -401,12 +400,20 @@ async function main() {
       console.log(`Server port     : ${fileEnv.PORT || port}`);
       console.log(`Health check    : ${effectiveBaseUrl}/api/health`);
       console.log(`MCP endpoint    : ${mcpUrl}`);
-      console.log("Bind default    : HOST=127.0.0.1 (set HOST=0.0.0.0 for LAN/Docker; ADMIN_PASSWORD is always required for the UI)");
-      console.log("Admin UI        : sign in with ADMIN_PASSWORD, or set a UI password from a local request. Phone setup uses pnpm run admin:setup-code. Recovery is pnpm run admin:recover.");
+      console.log(`Install kind    : ${installKind}`);
+      console.log("Bind default    : HOST=127.0.0.1 (set HOST=0.0.0.0 for LAN/Docker).");
+      console.log("Admin UI        : set a UI password from a local request. Phone setup uses pnpm run admin:setup-code. Recovery is pnpm run admin:recover. Setup does not write ADMIN_PASSWORD.");
+      if (openAdmin) {
+        console.log("Open admin      : OPEN_MCP_INSECURE_OPEN_ADMIN is set. First run can set the password. Setup does not mint a key unless --label is passed.");
+      }
       console.log(`Allowed host    : registered ${effectiveBaseUrl} for Board, plus loopback and host.docker.internal.`);
       console.log("Trust proxy     : leave OPEN_MCP_TRUST_PROXY off unless a trusted reverse proxy sets X-Forwarded-For. Tailscale Serve and most local proxies connect from loopback.");
-      console.log(`API key label   : ${key.label}`);
-      console.log(`API key (once)  : ${token}`);
+      if (key) {
+        console.log(`API key label   : ${key.label}`);
+        console.log(`API key (once)  : ${token}`);
+      } else {
+        console.log("API key         : not minted. First run or Connect can create one.");
+      }
       console.log("\nCopy-paste MCP client config:");
       console.log(snippet);
       console.log("\nStart the server:");
