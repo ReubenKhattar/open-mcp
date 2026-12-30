@@ -1673,6 +1673,13 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
     }
   });
 
+  app.post("/api/keys/:id/rotate", async (c) => {
+    const rotated = await keyStore.rotateKey(c.req.param("id"), "web-ui");
+    if (!rotated) return c.json({ error: "Active key not found" }, 404);
+    bus.emit("keys", rotated.key.id);
+    return c.json(rotated, 201);
+  });
+
   app.post("/api/keys/:id/revoke", async (c) => {
     const revoked = await keyStore.revokeKey(c.req.param("id"), "web-ui");
     if (!revoked) return c.json({ error: "not_found", code: "not_found" }, 404);

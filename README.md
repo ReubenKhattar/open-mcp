@@ -131,6 +131,10 @@ Keep the new module's public name distinct from `open-mcp` and from Board.
 | `DEFAULT_PROJECT` | `Inbox` | Default project name when omitted |
 | `ALLOW_QUERY_TOKEN` | `false` | Set to `true` to allow `?token=` auth on `/mcp` |
 
+## Key rotation
+
+Connect → Rotate creates a replacement key and shows the new secret once. The old key stays active until you revoke it. After rotate, Board says the old key is still active and offers **Revoke old key**, which asks for a short confirm and calls `POST /api/keys/:id/revoke`.
+
 ## Reset
 
 Settings → Danger zone can reset the current Space. The operator types the Space name, and the whole-Board reset requires typing `RESET`. `POST /api/board/reset` is admin-only, requires a matching browser `Origin`, and requires `X-Open-MCP-Space` for a Space reset. Board writes an encrypted backup first, cancels queued deliveries, deletes that Space's records and keys, reseeds the owner and Inbox, and writes a Board audit row. A wrong or missing confirmation changes nothing.
