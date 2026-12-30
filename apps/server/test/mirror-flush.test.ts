@@ -36,4 +36,27 @@ describe("denylist mirror flush interval", () => {
     await new Promise((resolve) => setTimeout(resolve, 200));
     expect(mirrorQueuePending(dataDir)).toBe(false);
   });
+
+  it("keeps serving when a corrupt denylist blocks the mirror flush", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "omcp-mirror-bad-"));
+    const mirrorDir = mkdtempSync(join(tmpdir(), "omcp-mirror-dest-"));
+    process.env.OPEN_MCP_MIRROR_FLUSH_MS = "40";
+    process.env.OPEN_MCP_BACKUP_MIRROR_DIR = mirrorDir;
+    instance = await createOpenMcpApp({
+      pgliteDataDir: dataDir,
+      hookSecret: "unit-test-secret-encryption-key-2026",
+      adminPassword: TEST_ADMIN_PASSWORD,
+    });
+    writeFileSync(join(dataDir, "revoked-keys.json"), "{broken");
+    writeFileSync(join(dataDir, "denylist-mirror-queue.json"), `${JSON.stringify({ pending: true })}\n`);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const health = await instance.app.request("http://127.0.0.1/api/health");
+    expect(health.status).toBe(200);
+    const settings = await instance.app.request("http://127.0.0.1/api/settings", {
+      headers: { authorization: `Bearer ${TEST_ADMIN_PASSWORD}` },
+    });
+    expect(settings.status).toBe(200);
+    const body = await settings.json() as { denylistWarning?: string | null };
+    expect(body.denylistWarning).toMatch(/unreadable/);
+  });
 });

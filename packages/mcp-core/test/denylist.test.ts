@@ -4,8 +4,10 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   appendRevocations,
+  denylistMirrorWarning,
   durableWriteJson,
   ensureDenylist,
+  flushMirrorQueue,
   readDenylist,
   unionDenylist,
 } from "../src/index.js";
@@ -74,6 +76,19 @@ describe("revoked key denylist", () => {
     });
     expect(attempts).toBe(3);
     expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ retried: true });
+  });
+
+  it("keeps running when a corrupt denylist blocks the mirror flush", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omcp-deny-"));
+    ensureDenylist(dir, [], true);
+    writeFileSync(join(dir, "denylist-mirror-queue.json"), `${JSON.stringify({ pending: true })}\n`);
+    writeFileSync(join(dir, "revoked-keys.json"), "{broken");
+    expect(() => flushMirrorQueue({
+      stateDir: dir,
+      hookKey: "unit-test-secret-encryption-key-2026",
+      mirrorDir: join(dir, "mirror"),
+    })).not.toThrow();
+    expect(denylistMirrorWarning(dir)).toMatch(/unreadable/);
   });
 
   it("skips the directory fsync on Windows", () => {

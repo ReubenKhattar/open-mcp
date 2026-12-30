@@ -94,6 +94,20 @@ Options:
 `);
 }
 
+function existingHookKey(fileEnv = {}) {
+  const candidates = [
+    process.env.OPEN_MCP_HOOK_KEY,
+    fileEnv.OPEN_MCP_HOOK_KEY,
+    fileEnv.NOTE_HOOK_KEY,
+    process.env.NOTE_HOOK_KEY,
+  ];
+  for (const candidate of candidates) {
+    const value = String(candidate ?? "").trim();
+    if (value) return value;
+  }
+  return "";
+}
+
 function readEnvFile(filePath) {
   const map = {};
   if (!existsSync(filePath)) return map;
@@ -211,7 +225,7 @@ async function main() {
       mkdirSync(dirname(envPath), { recursive: true });
       const examplePath = resolve(ROOT, ".env.example");
       let content = existsSync(examplePath) ? readFileSync(examplePath, "utf8").replace(/\r\n/g, "\n") : "";
-      const hookKey = randomBytes(32).toString("hex"); // 64 hex chars
+      const hookKey = existingHookKey() || randomBytes(32).toString("hex"); // 64 hex chars
 
       const setVar = (src, key, value) => {
         const re = new RegExp(`^#?\\s*${key}=.*$`, "m");
@@ -238,7 +252,7 @@ async function main() {
       console.log(`[open-mcp setup] Using existing env file: ${envPath} (not overwritten).`);
       const existing = readEnvFile(envPath);
       if (!existing.OPEN_MCP_HOOK_KEY) {
-        const hookKey = randomBytes(32).toString("hex");
+        const hookKey = existingHookKey(existing) || randomBytes(32).toString("hex");
         const current = readFileSync(envPath, "utf8");
         writeFileSync(envPath, `${current.trimEnd()}\nOPEN_MCP_HOOK_KEY=${hookKey}\n`, { encoding: "utf8", mode: 0o600 });
         try { chmodSync(envPath, 0o600); } catch { /* Windows may ignore POSIX modes. */ }
@@ -274,7 +288,7 @@ async function main() {
         : isAbsolute(effectiveDataDir)
           ? effectiveDataDir
           : resolve(ROOT, "apps/server", effectiveDataDir);
-    const effectiveHookKey = process.env.OPEN_MCP_HOOK_KEY || fileEnv.OPEN_MCP_HOOK_KEY || undefined;
+    const effectiveHookKey = existingHookKey(fileEnv) || undefined;
 
     // 2. Ensure workspace is built
     ensureBuilt();

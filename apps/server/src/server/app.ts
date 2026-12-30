@@ -16,6 +16,7 @@ import {
   protectedResourceMetadata,
   publicOriginFromRequest,
   backupDir,
+  denylistMirrorWarning,
   flushMirrorQueue,
   prepareDatabase,
   resolveStateDir,
@@ -1552,7 +1553,10 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
     }
   });
 
-  app.get("/api/settings", async (c) => c.json({ settings: await notesStore.getSettings() }));
+  app.get("/api/settings", async (c) => c.json({
+    settings: await notesStore.getSettings(),
+    denylistWarning: denylistMirrorWarning(stateDir),
+  }));
 
   app.post("/api/webhooks/revoke-grandfathered-lan-http", async (c) => {
     try {
