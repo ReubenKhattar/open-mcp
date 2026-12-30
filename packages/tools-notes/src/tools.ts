@@ -1733,7 +1733,69 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     name: "notes",
     version: "0.2.0",
     description:
-      "Collaborative Board with Directory users/bots, caller/assigned_to/watch_list ownership, optional assignment groups and rosters, activity timeline, signed webhook delivery queue, label routing, changed-since polling, parent/subtask links, due dates, and webhook-first routing.",
-    tools,
+      "Collaborative Board with Directory users/bots, caller/assigned_to/watch_list ownership, optional assignment groups and rosters, activity timeline, signed webhook delivery queue, label routing, changed-since polling, parent/subtask links, due dates, and webhook-first routing. Results are limited to the caller's Space.",
+    tools: tools.map(annotateBoardTool),
   });
+}
+
+const ADMIN_TOOLS = new Set([
+  "export_board",
+  "import_board",
+  "list_webhook_deliveries",
+  "list_global_webhooks",
+  "preview_delete_directory_member",
+  "test_directory_webhook",
+  "test_group_webhook",
+  "test_global_webhook",
+  "sweep_overdue",
+  "create_directory_member",
+  "update_directory_member",
+  "delete_directory_member",
+  "create_group",
+  "update_group",
+  "delete_group",
+  "add_group_member",
+  "remove_group_member",
+  "create_project",
+  "update_project",
+  "archive_project",
+  "retry_webhook_delivery",
+  "replay_failed_webhook_deliveries",
+  "revoke_grandfathered_lan_http",
+  "create_global_webhook",
+  "delete_global_webhook",
+]);
+
+const VERSION_TOOLS = new Set([
+  "update_note",
+  "append_to_note",
+  "add_to_named_note",
+  "complete",
+  "reopen_note",
+  "add_comment",
+  "set_project",
+  "set_tags",
+  "add_watcher",
+  "remove_watcher",
+  "link_records",
+  "unlink_records",
+  "delete_note",
+  "restore_note",
+  "update_directory_member",
+  "update_group",
+  "update_project",
+]);
+
+function annotateBoardTool(tool: McpToolDefinition): McpToolDefinition {
+  let description = tool.description.trim();
+  if (!description.endsWith(".")) description += ".";
+  if (ADMIN_TOOLS.has(tool.name)) description += " Requires an admin session or ADMIN_TOKEN.";
+  if (VERSION_TOOLS.has(tool.name)) {
+    description += " Pass expected_version from the last read. A stale or omitted version returns a version conflict with the current entity.";
+  }
+  if (tool.name === "claim") {
+    description += " Claim by id requires expected_version. Claim by title may omit it. The atomic claim decides the winner.";
+  }
+  description += " Results are limited to the caller's Space. A foreign Space id returns Not found.";
+  return { ...tool, description };
 }
