@@ -197,7 +197,7 @@ export function createMcpHttpHandler(options: McpHandlerOptions) {
         const result = await runWithSpace(boundSpace, () =>
           options.registry.callTool(toolName, args, { identity, request }),
         );
-        if (result.isError && /not found|no matching/i.test(result.text)) {
+        if (result.isError && /not found|no matching|foreign key|violates foreign key/i.test(result.text)) {
           return rpcError(id, -32004, "Not found.");
         }
 

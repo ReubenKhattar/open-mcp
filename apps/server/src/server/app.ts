@@ -24,8 +24,9 @@ import {
   listSpaces,
   isBoardWideApiPath,
   runWithSpace,
-  runAcrossSpaces,
+  runWithSpaceLookupCache,
   DEFAULT_SPACE_ID,
+  currentSpaceId,
   sha256Hex,
   timingSafeEqualStr,
   type DbClient,
@@ -498,10 +499,12 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
     if (header === "board") {
       return c.json({ error: "not_found", code: "not_found" }, 404);
     }
-    const space = await resolveSpaceRef(db, header);
-    if (!space) return c.json({ error: "not_found", code: "not_found" }, 404);
-    c.header("X-Open-MCP-Space", space.id);
-    await runWithSpace(space.id, () => next());
+    return runWithSpaceLookupCache(async () => {
+      const space = await resolveSpaceRef(db, header);
+      if (!space) return c.json({ error: "not_found", code: "not_found" }, 404);
+      c.header("X-Open-MCP-Space", space.id);
+      await runWithSpace(space.id, () => next());
+    });
   });
 
   app.get("/api/spaces", async (c) => c.json({ spaces: await listSpaces(db), addSpaceEnabled: false }));
@@ -525,7 +528,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
         };
         send({ type: "hello", at: new Date().toISOString() }, "hello");
         unsubscribe = bus.subscribe((change) => {
-          if (change.spaceId && change.spaceId !== spaceId) return;
+          if (!change.spaceId || change.spaceId !== spaceId) return;
           send(change, change.type);
         });
         heartbeat = setInterval(() => {
@@ -723,7 +726,12 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       const result = await notesStore.importBoard(Array.isArray(body.notes) ? body.notes : []);
       return c.json(result);
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Import failed" }, 400);
+      const message = err instanceof Error ? err.message : "Import failed";
+      if (/not found|foreign key|violates|constraint|sql/i.test(message)) {
+        if (/not found|foreign key|violates/i.test(message)) return notFound(c);
+        return c.json({ error: "Import failed" }, 400);
+      }
+      return c.json({ error: message }, 400);
     }
   });
 
@@ -1158,7 +1166,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
         createdBy: "web-ui",
         memberId,
       });
-      bus.emit("keys", created.key.id);
+      bus.emit("keys", created.key.id, currentSpaceId());
       return c.json(created, 201);
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : "Failed to create key" }, 400);
@@ -1183,7 +1191,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
         ...(memberId !== undefined ? { memberId } : {}),
       });
       if (!key) return c.json({ error: "not_found", code: "not_found" }, 404);
-      bus.emit("keys", key.id);
+      bus.emit("keys", key.id, currentSpaceId());
       return c.json({ key });
     } catch (err) {
       return routeError(c, err, "Failed to update key");
@@ -1193,7 +1201,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
   app.post("/api/keys/:id/revoke", async (c) => {
     const revoked = await keyStore.revokeKey(c.req.param("id"), "web-ui");
     if (!revoked) return c.json({ error: "not_found", code: "not_found" }, 404);
-    bus.emit("keys", revoked.id);
+    bus.emit("keys", revoked.id, currentSpaceId());
     return c.json({ key: revoked });
   });
 
@@ -1376,7 +1384,11 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
   const sweepTimer =
     Number.isFinite(sweepMs) && sweepMs > 0
       ? setInterval(() => {
-          void runAcrossSpaces(() => notesStore.sweepOverdue()).catch(() => undefined);
+          void (async () => {
+            for (const space of await listSpaces(db)) {
+              await runWithSpace(space.id, () => notesStore.sweepOverdue());
+            }
+          })().catch(() => undefined);
         }, sweepMs)
       : undefined;
   if (sweepTimer && typeof sweepTimer === "object" && "unref" in sweepTimer) {
