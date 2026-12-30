@@ -892,7 +892,8 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
           actor: body.actor ? String(body.actor) : undefined,
         },
       );
-      return c.json({ link }, 201);
+      setEtag(c, link.version);
+      return c.json({ link, version: link.version }, 201);
     } catch (err) {
       return storeError(c, err, "Failed to link records");
     }
@@ -916,6 +917,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
           actor: body.actor ? String(body.actor) : undefined,
         },
       );
+      setEtag(c, result.version);
       return c.json(result);
     } catch (err) {
       return storeError(c, err, "Failed to unlink records");
@@ -1202,12 +1204,16 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       if (!(await notesStore.getGroup(c.req.param("id")))) return notFound(c);
       const expectedVersion = expectedVersionFrom(c, body);
       if (expectedVersion == null) return versionRequired(c);
+      const before = await notesStore.getGroup(c.req.param("id"));
       const members = await notesStore.addGroupMember(
         c.req.param("id"),
         String(body.member ?? body.memberId ?? body.member_id ?? ""),
         expectedVersion,
       );
-      return c.json({ members }, 201);
+      const after = await notesStore.getGroup(c.req.param("id"));
+      if (!after) return notFound(c);
+      setEtag(c, after.version);
+      return c.json({ members, version: after.version }, after.version === before?.version ? 200 : 201);
     } catch (err) {
       return storeError(c, err, "Failed to add group member");
     }
@@ -1220,7 +1226,10 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       const expectedVersion = expectedVersionFrom(c, body);
       if (expectedVersion == null) return versionRequired(c);
       const members = await notesStore.removeGroupMember(c.req.param("id"), c.req.param("memberId"), expectedVersion);
-      return c.json({ members });
+      const group = await notesStore.getGroup(c.req.param("id"));
+      if (!group) return notFound(c);
+      setEtag(c, group.version);
+      return c.json({ members, version: group.version });
     } catch (err) {
       return storeError(c, err, "Failed to remove group member");
     }

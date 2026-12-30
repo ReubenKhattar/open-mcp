@@ -535,6 +535,84 @@ describe("REST version conflicts", () => {
     }
   });
 
+  it("returns the post-change record version from link and unlink", async () => {
+    const from = await json("/api/board", {
+      method: "POST",
+      body: JSON.stringify({ title: "Link version from", kind: "task" }),
+    });
+    const to = await json("/api/board", {
+      method: "POST",
+      body: JSON.stringify({ title: "Link version to", kind: "task" }),
+    });
+    const fromNote = from.body.note as { id: string; version: number };
+    const toNote = to.body.note as { id: string; version: number };
+    const linked = await json(`/api/board/${fromNote.id}/links`, {
+      method: "POST",
+      headers: { "If-Match": `"${fromNote.version}"` },
+      body: JSON.stringify({ toId: toNote.id, kind: "related_to" }),
+    });
+    expect(linked.res.status).toBe(201);
+    expect(linked.body.version).toBe(fromNote.version + 1);
+    const unlinked = await json(`/api/board/${fromNote.id}/unlink`, {
+      method: "POST",
+      headers: { "If-Match": `"${fromNote.version + 1}"` },
+      body: JSON.stringify({ toId: toNote.id, kind: "related_to" }),
+    });
+    expect(unlinked.res.status).toBe(200);
+    expect(unlinked.body.version).toBe(fromNote.version + 2);
+  });
+
+  it("does not bump a group version for a no-op roster add or remove", async () => {
+    const group = await json("/api/groups", { method: "POST", body: JSON.stringify({ name: `No-op roster ${Date.now()}` }) });
+    const groupRow = group.body.group as { id: string; version: number };
+    const member = await json("/api/directory", {
+      method: "POST",
+      body: JSON.stringify({ name: "No-op Member", handle: `noop-${Date.now()}`, kind: "bot" }),
+    });
+    const memberId = (member.body.member as { id: string }).id;
+    const added = await json(`/api/groups/${groupRow.id}/members`, {
+      method: "POST",
+      headers: { "If-Match": `"${groupRow.version}"` },
+      body: JSON.stringify({ member: memberId }),
+    });
+    expect(added.res.status).toBe(201);
+    const afterAdd = added.body.version as number;
+    const again = await json(`/api/groups/${groupRow.id}/members`, {
+      method: "POST",
+      skipVersion: true,
+      headers: { "If-Match": `"${afterAdd}"` },
+      body: JSON.stringify({ member: memberId }),
+    });
+    expect(again.res.status).toBe(200);
+    expect(again.body.version).toBe(afterAdd);
+    const staleAdd = await json(`/api/groups/${groupRow.id}/members`, {
+      method: "POST",
+      skipVersion: true,
+      headers: { "If-Match": `"${groupRow.version}"` },
+      body: JSON.stringify({ member: memberId }),
+    });
+    expect(staleAdd.res.status).toBe(409);
+    const removed = await json(`/api/groups/${groupRow.id}/members/${memberId}`, {
+      method: "DELETE",
+      headers: { "If-Match": `"${afterAdd}"` },
+    });
+    expect(removed.res.status).toBe(200);
+    const afterRemove = removed.body.version as number;
+    const missing = await json(`/api/groups/${groupRow.id}/members/${memberId}`, {
+      method: "DELETE",
+      skipVersion: true,
+      headers: { "If-Match": `"${afterRemove}"` },
+    });
+    expect(missing.res.status).toBe(200);
+    expect(missing.body.version).toBe(afterRemove);
+    const staleRemove = await json(`/api/groups/${groupRow.id}/members/${memberId}`, {
+      method: "DELETE",
+      skipVersion: true,
+      headers: { "If-Match": `"${afterAdd}"` },
+    });
+    expect(staleRemove.res.status).toBe(409);
+  });
+
   it("lets read, search, and create proceed without a version", async () => {
     const created = await json("/api/board", {
       method: "POST",

@@ -45,7 +45,7 @@ export class InvalidIfMatchError extends Error {
   readonly code = "invalid_if_match" as const;
 
   constructor() {
-    super('If-Match must be a quoted ETag ("5") or a bare integer (5).');
+    super('If-Match must be a quoted ETag ("5") or a bare integer (5), with no surrounding whitespace.');
     this.name = "InvalidIfMatchError";
   }
 }
@@ -60,7 +60,7 @@ export function parseVersionValue(value: unknown): number | null {
 }
 
 export function parseIfMatch(header: string | undefined | null): number | null {
-  const raw = String(header ?? "").trim();
+  const raw = String(header ?? "");
   if (!raw) return null;
   const quoted = raw.match(/^"([1-9]\d*)"$/);
   const bare = raw.match(/^([1-9]\d*)$/);

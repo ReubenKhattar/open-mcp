@@ -1554,7 +1554,8 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
         const id = need(args, "id", 120);
         const expectedVersion = await requireEntityVersion(await store.getGroup(id), args, `Assignment group not found: ${id}`);
         const members = await store.addGroupMember(id, need(args, "member", 120), expectedVersion);
-        return { text: `Group roster now has ${members.length} member(s):\n${members.map((m) => `- ${m.name} (@${m.handle})`).join("\n")}` };
+        const group = await store.getGroup(id);
+        return { text: `Group roster now has ${members.length} member(s). version: ${group?.version ?? ""}\n${members.map((m) => `- ${m.name} (@${m.handle})`).join("\n")}` };
       },
     },
 
@@ -1573,7 +1574,8 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
         const id = need(args, "id", 120);
         const expectedVersion = await requireEntityVersion(await store.getGroup(id), args, `Assignment group not found: ${id}`);
         const members = await store.removeGroupMember(id, need(args, "member", 120), expectedVersion);
-        return { text: `Group roster now has ${members.length} member(s).` };
+        const group = await store.getGroup(id);
+        return { text: `Group roster now has ${members.length} member(s). version: ${group?.version ?? ""}` };
       },
     },
 
@@ -1791,7 +1793,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
         if (!to) throw new Error(`Note not found: ${toId}`);
         const expectedVersion = await requireNoteVersion(store, from, args);
         const link = await store.linkRecords(from.id, to.id, kind, { ...actorFrom(args, ctx), expectedVersion });
-        return { text: `Linked ${link.fromId} ${link.kind} ${link.toId}`, target: link.fromId };
+        return { text: `Linked ${link.fromId} ${link.kind} ${link.toId}. version: ${link.version}`, target: link.fromId };
       },
     },
 
@@ -1818,7 +1820,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
         if (!to) throw new Error(`Note not found: ${toId}`);
         const expectedVersion = await requireNoteVersion(store, from, args);
         const result = await store.unlinkRecords(from.id, to.id, kind, { ...actorFrom(args, ctx), expectedVersion });
-        return { text: result.removed ? `Unlinked ${fromId} ${kind} ${toId}` : "No matching link found.", target: fromId };
+        return { text: result.removed ? `Unlinked ${fromId} ${kind} ${toId}. version: ${result.version}` : "No matching link found.", target: fromId };
       },
     },
 

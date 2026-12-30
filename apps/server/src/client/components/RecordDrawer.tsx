@@ -104,10 +104,14 @@ export function RecordDrawer({
     }
   }
 
-  async function refreshAfterOwnLink(): Promise<void> {
+  async function refreshAfterOwnLink(ownVersion: number): Promise<void> {
+    setBaseVersion(ownVersion);
     await onReload();
     const data = await apiFetch<{ note: BoardNote }>(`/api/board/${note.id}`);
-    setBaseVersion(data.note.version);
+    if (data.note.version !== ownVersion) {
+      setError("This record changed while you were editing.");
+      return;
+    }
     setError((current) => (current === "This record changed while you were editing." ? "" : current));
   }
 
@@ -301,7 +305,7 @@ export function RecordDrawer({
                   <button
                     type="button"
                     className="secondary sm"
-                    onClick={() => void apiFetch(`/api/board/${note.id}/unlink`, { method: "POST", headers: versionHeaders(linkVersion()), body: JSON.stringify({ toId: item.id, kind: "blocked_by", actor_id: actorId || undefined }) }).then(() => refreshAfterOwnLink()).catch((err) => setError(err instanceof Error ? err.message : "Failed to unlink"))}
+                    onClick={() => void apiFetch<{ version: number }>(`/api/board/${note.id}/unlink`, { method: "POST", headers: versionHeaders(linkVersion()), body: JSON.stringify({ toId: item.id, kind: "blocked_by", actor_id: actorId || undefined }) }).then((result) => refreshAfterOwnLink(result.version)).catch((err) => setError(err instanceof Error ? err.message : "Failed to unlink"))}
                   >
                     Remove
                   </button>
@@ -316,7 +320,7 @@ export function RecordDrawer({
                   <button
                     type="button"
                     className="secondary sm"
-                    onClick={() => void apiFetch(`/api/board/${note.id}/unlink`, { method: "POST", headers: versionHeaders(linkVersion()), body: JSON.stringify({ toId: item.id, kind: "related_to", actor_id: actorId || undefined }) }).then(() => refreshAfterOwnLink()).catch((err) => setError(err instanceof Error ? err.message : "Failed to unlink"))}
+                    onClick={() => void apiFetch<{ version: number }>(`/api/board/${note.id}/unlink`, { method: "POST", headers: versionHeaders(linkVersion()), body: JSON.stringify({ toId: item.id, kind: "related_to", actor_id: actorId || undefined }) }).then((result) => refreshAfterOwnLink(result.version)).catch((err) => setError(err instanceof Error ? err.message : "Failed to unlink"))}
                   >
                     Remove
                   </button>
@@ -339,13 +343,13 @@ export function RecordDrawer({
                 className="secondary sm"
                 disabled={!linkTarget}
                 onClick={() => {
-                  void apiFetch(`/api/board/${note.id}/links`, {
+                  void apiFetch<{ version: number }>(`/api/board/${note.id}/links`, {
                     method: "POST",
                     headers: versionHeaders(linkVersion()),
                     body: JSON.stringify({ toId: linkTarget, kind: linkKind, actor_id: actorId || undefined }),
-                  }).then(() => {
+                  }).then((result) => {
                     setLinkTarget("");
-                    return refreshAfterOwnLink();
+                    return refreshAfterOwnLink(result.version);
                   }).catch((err) => setError(err instanceof Error ? err.message : "Failed to link"));
                 }}
               >
@@ -360,7 +364,7 @@ export function RecordDrawer({
               <button type="button" className="secondary sm" onClick={() => { setBaseVersion(note.version); setEditing(true); }}>Edit</button>
             ) : (
               <div className="row">
-                <button type="button" className="sm" onClick={() => void saveEdits()} disabled={saving}>
+                <button type="button" className="sm" onClick={() => void saveEdits()} disabled={saving || error === "This record changed while you were editing."}>
                   <Save size={13} /> Save
                 </button>
                 <button type="button" className="secondary sm" onClick={() => { setEditing(false); setTitle(note.title); setBody(note.body); }}>

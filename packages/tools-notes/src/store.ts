@@ -1660,6 +1660,14 @@ export class NotesStore {
     const member = await this.findMember(memberIdOrHandle);
     if (!member) throw new Error(`Directory member not found: ${memberIdOrHandle}`);
     await this.db.withTransaction(async () => {
+      const current = await this.getGroup(group.id);
+      if (!current) throw new Error(`Assignment group not found: ${idOrName}`);
+      if (current.version !== expectedVersion) throw new VersionConflictError(current, current.version);
+      const existing = await this.db.query<{ id: string }>(
+        "select id from group_members where group_id = $1 and member_id = $2 and space_id = $3 limit 1",
+        [group.id, member.id, this.spaceId()],
+      );
+      if (existing.rows[0]) return;
       await this.bumpGroupVersionOrConflict(group.id, expectedVersion);
       await this.db.query(
         `insert into group_members (id, group_id, member_id, space_id)
@@ -1679,6 +1687,14 @@ export class NotesStore {
     const member = await this.findMember(memberIdOrHandle);
     if (!member) throw new Error(`Directory member not found: ${memberIdOrHandle}`);
     await this.db.withTransaction(async () => {
+      const current = await this.getGroup(group.id);
+      if (!current) throw new Error(`Assignment group not found: ${idOrName}`);
+      if (current.version !== expectedVersion) throw new VersionConflictError(current, current.version);
+      const existing = await this.db.query<{ id: string }>(
+        "select id from group_members where group_id = $1 and member_id = $2 and space_id = $3 limit 1",
+        [group.id, member.id, this.spaceId()],
+      );
+      if (!existing.rows[0]) return;
       await this.bumpGroupVersionOrConflict(group.id, expectedVersion);
       await this.db.query("delete from group_members where group_id = $1 and member_id = $2 and space_id = $3", [group.id, member.id, this.spaceId()]);
     });
@@ -3926,7 +3942,7 @@ export class NotesStore {
     toIdOrName: string,
     kind: RecordLinkKind | string,
     actor?: MutationActorInput & { expectedVersion?: number; bumpVersion?: boolean },
-  ): Promise<RecordLink> {
+  ): Promise<RecordLink & { version: number }> {
     return this.db.withTransaction(async () => {
       const from = await this.resolveRecord(fromIdOrName);
       const to = await this.resolveRecord(toIdOrName);
@@ -3942,16 +3958,17 @@ export class NotesStore {
         "select * from record_links where from_id = $1 and to_id = $2 and kind = $3 and space_id = $4 limit 1",
         [from.id, to.id, linkKind, this.spaceId()],
       );
-      if (existing.rows[0]) return toLink(existing.rows[0]);
+      if (existing.rows[0]) return { ...toLink(existing.rows[0]), version: from.version };
       if (linkKind === "related_to") {
         const reverse = await this.db.query<LinkRow>(
           "select * from record_links where from_id = $1 and to_id = $2 and kind = $3 and space_id = $4 limit 1",
           [to.id, from.id, linkKind, this.spaceId()],
         );
-        if (reverse.rows[0]) return toLink(reverse.rows[0]);
+        if (reverse.rows[0]) return { ...toLink(reverse.rows[0]), version: from.version };
       }
+      let version = from.version;
       if (actor?.bumpVersion !== false) {
-        await this.bumpNoteVersion(from.id, actor?.expectedVersion);
+        version = (await this.bumpNoteVersion(from.id, actor?.expectedVersion)).version;
       }
       const id = randomUUID();
       const res = await this.db.query<LinkRow>(
@@ -3984,7 +4001,7 @@ export class NotesStore {
       this.emitChange("board", from.id);
       this.emitChange("record_updated", from.id);
       this.emitChange("record_updated", to.id);
-      return toLink(res.rows[0]);
+      return { ...toLink(res.rows[0]), version };
     });
   }
 
@@ -3993,7 +4010,7 @@ export class NotesStore {
     toIdOrName: string,
     kind: RecordLinkKind | string,
     actor?: MutationActorInput & { expectedVersion?: number; bumpVersion?: boolean },
-  ): Promise<{ removed: boolean }> {
+  ): Promise<{ removed: boolean; version: number }> {
     return this.db.withTransaction(async () => {
       const from = await this.resolveRecord(fromIdOrName);
       const to = await this.resolveRecord(toIdOrName);
@@ -4010,10 +4027,11 @@ export class NotesStore {
         throw new VersionConflictError(from, from.version);
       }
       if (!existing.rows[0]) {
-        return { removed: false };
+        return { removed: false, version: from.version };
       }
+      let version = from.version;
       if (actor?.bumpVersion !== false) {
-        await this.bumpNoteVersion(from.id, actor?.expectedVersion);
+        version = (await this.bumpNoteVersion(from.id, actor?.expectedVersion)).version;
       } else if (actor?.expectedVersion != null && actor.expectedVersion !== from.version) {
         throw new VersionConflictError(from, from.version);
       }
@@ -4041,7 +4059,7 @@ export class NotesStore {
       this.emitChange("board", from.id);
       this.emitChange("record_updated", from.id);
       this.emitChange("record_updated", to.id);
-      return { removed };
+      return { removed, version };
     });
   }
 

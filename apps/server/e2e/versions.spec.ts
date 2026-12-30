@@ -77,6 +77,58 @@ test.describe("Board version UI", () => {
     await expect(page.getByText("This record changed while you were editing.")).toHaveCount(0);
   });
 
+  test("does not adopt a remote version after the drawer's own link", async ({ page, baseURL }) => {
+    const origin = baseURL!;
+    await signInUi(page, origin);
+    const stamp = Date.now();
+    const first = await json(origin, "/api/board", {
+      method: "POST",
+      body: JSON.stringify({ title: `Race link ${stamp}`, body: "Original body", kind: "task" }),
+    });
+    const second = await json(origin, "/api/board", {
+      method: "POST",
+      body: JSON.stringify({ title: `Race target ${stamp}`, body: "Link target", kind: "task" }),
+    });
+    const note = first.body.note as { id: string };
+    const target = second.body.note as { id: string; title: string };
+
+    let injectRemote = false;
+    await page.route(`**/api/board/${note.id}/links`, async (route) => {
+      const response = await route.fetch();
+      injectRemote = true;
+      await route.fulfill({ response });
+    });
+    await page.route((url) => url.pathname === `/api/board/${note.id}`, async (route) => {
+      if (injectRemote && route.request().method() === "GET") {
+        injectRemote = false;
+        const live = await json(origin, `/api/board/${note.id}`);
+        await json(origin, `/api/board/${note.id}`, {
+          method: "PATCH",
+          headers: { "If-Match": `"${(live.body.note as { version: number }).version}"` },
+          body: JSON.stringify({ body: `Remote during link ${stamp}` }),
+        });
+      }
+      await route.continue();
+    });
+
+    await page.goto("/#board");
+    await page.getByText(`Race link ${stamp}`).click();
+    await expect(page.getByRole("dialog")).toBeVisible();
+    await page.getByRole("button", { name: "Edit" }).click();
+    await page.getByRole("dialog").locator("input").first().fill(`Draft after race ${stamp}`);
+    await page.getByLabel("Link target record").selectOption(target.id);
+    await page.getByRole("button", { name: "Add link" }).click();
+    await expect(page.getByText("This record changed while you were editing.")).toBeVisible({ timeout: 10000 });
+    await expect(page.getByRole("dialog").locator("input").first()).toHaveValue(`Draft after race ${stamp}`);
+    const save = page.getByRole("button", { name: "Save" });
+    await expect(save).toBeDisabled();
+    await save.click({ force: true });
+    const after = await json(origin, `/api/board/${note.id}`);
+    expect((after.body.note as { body: string; title: string }).body).toBe(`Remote during link ${stamp}`);
+    expect((after.body.note as { title: string }).title).toBe(`Race link ${stamp}`);
+    await expect(page.getByText("This record changed while you were editing.")).toBeVisible();
+  });
+
   test("keeps bulk conflict messages after reload", async ({ page, baseURL }) => {
     const origin = baseURL!;
     await signInUi(page, origin);

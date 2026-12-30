@@ -366,6 +366,26 @@ describe("record versions, atomic claim, and import conflicts", () => {
     expect(() => parseIfMatch("*")).toThrow(/If-Match/);
     expect(() => parseIfMatch('"5", "6"')).toThrow(/If-Match/);
     expect(() => parseIfMatch("abc")).toThrow(/If-Match/);
+    expect(() => parseIfMatch(" 5")).toThrow(/If-Match/);
+    expect(() => parseIfMatch('"5" ')).toThrow(/If-Match/);
+    expect(() => parseIfMatch(' "5"')).toThrow(/If-Match/);
+  });
+
+  it("does not bump a group version for a no-op roster add or remove", async () => {
+    const group = await store.createGroup({ name: "No-op Roster" });
+    const member = await store.createMember({ name: "No-op Bot", handle: "noop-bot", kind: "bot" });
+    await store.addGroupMember(group.id, member.id, group.version);
+    const afterAdd = (await store.listGroups()).find((item) => item.id === group.id)!;
+    await store.addGroupMember(group.id, member.id, afterAdd.version);
+    const afterNoopAdd = (await store.listGroups()).find((item) => item.id === group.id)!;
+    expect(afterNoopAdd.version).toBe(afterAdd.version);
+    await expect(store.addGroupMember(group.id, member.id, afterAdd.version - 1)).rejects.toMatchObject({ code: "version_conflict" });
+    await store.removeGroupMember(group.id, member.id, afterNoopAdd.version);
+    const afterRemove = (await store.listGroups()).find((item) => item.id === group.id)!;
+    await store.removeGroupMember(group.id, member.id, afterRemove.version);
+    const afterNoopRemove = (await store.listGroups()).find((item) => item.id === group.id)!;
+    expect(afterNoopRemove.version).toBe(afterRemove.version);
+    await expect(store.removeGroupMember(group.id, member.id, afterRemove.version - 1)).rejects.toMatchObject({ code: "version_conflict" });
   });
 
   it("clears claimedBy when assigned_to_id is emptied", async () => {
