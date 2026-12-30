@@ -115,6 +115,7 @@ export async function createOpenMcpApp(
       mirrorDir: process.env.OPEN_MCP_BACKUP_MIRROR_DIR,
     },
     globalWebhookUrl: config.globalWebhookUrl,
+    publicUrl: config.publicUrl,
     allowLanHttp: config.allowLanHttp,
     revokeGrandfatheredLanHttp: config.revokeGrandfatheredLanHttp,
     onChange: (event) => bus.emit(event.type, event.recordId, event.spaceId),

@@ -589,4 +589,23 @@ export const NOTES_MIGRATIONS: DbMigration[] = [
       end $$;
     `,
   },
+  {
+    id: "notes_0013_webhook_space",
+    sql: `
+      alter table directory_members add column if not exists webhook_signing_secret_previous_encrypted text not null default '';
+      alter table directory_members add column if not exists webhook_signing_rotated_at timestamptz;
+      alter table directory_members add column if not exists webhook_enabled boolean not null default true;
+
+      alter table assignment_groups add column if not exists webhook_signing_secret_previous_enc text not null default '';
+      alter table assignment_groups add column if not exists webhook_signing_rotated_at timestamptz;
+      alter table assignment_groups add column if not exists webhook_enabled boolean not null default true;
+
+      alter table note_hooks add column if not exists signing_secret_previous_enc text not null default '';
+      alter table note_hooks add column if not exists signing_rotated_at timestamptz;
+      alter table note_hooks add column if not exists enabled boolean not null default true;
+
+      create index if not exists webhook_deliveries_space_due_idx
+        on webhook_deliveries (space_id, status, next_attempt_at, created_at);
+    `,
+  },
 ];

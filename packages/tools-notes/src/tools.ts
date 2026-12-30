@@ -899,7 +899,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     {
       name: "import_board",
       description:
-        "Import notes from a board export array. Matches by id; does not delete existing notes; skips notes whose existing updatedAt is newer or equal.",
+        "Import notes from a board export array. Matches by id; does not delete existing notes; skips notes whose existing updatedAt is newer or equal. Import suppresses per-record webhooks and emits one import.completed event after commit.",
       inputSchema: schema({ notes: { type: "array", items: { type: "object" } } }, ["notes"]),
       async handler(args): Promise<McpToolResult> {
         const list = Array.isArray(args.notes) ? (args.notes as Record<string, unknown>[]) : [];
@@ -1112,7 +1112,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     {
       name: "create_directory_member",
       description:
-        "Onboard a Directory user or bot in one step: name, handle, kind, role, webhook URL, Bearer secret, optional HMAC signing secret, label subscriptions, and event preferences. Upserts when the handle already exists. Secrets are encrypted at rest and never returned except a generated signing secret shown once.",
+        "Onboard a Directory user or bot in one step: name, handle, kind, role, webhook URL, Bearer secret, HMAC signing secret, label subscriptions, and event preferences. A new webhook URL generates an HMAC secret by default and returns it once. Signed payloads include space_id, slug, and record_url. Upserts when the handle already exists. Secrets are encrypted at rest and never returned except a generated signing secret shown once.",
       inputSchema: schema(
         {
           name: str,
@@ -1158,7 +1158,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     // 34. update_directory_member
     {
       name: "update_directory_member",
-      description: "Update a Directory member's name, handle, kind, role, webhook URL, Bearer secret, signing secret, label subscriptions, or event preferences. Secrets are never returned except a generated signing secret shown once.",
+      description: "Update a Directory member's name, handle, kind, role, webhook URL, Bearer secret, signing secret, label subscriptions, or event preferences. generate_signing_secret rotates the HMAC secret: for 24 hours Board sends X-Open-MCP-Signature for the new secret and X-Open-MCP-Signature-Previous for the old secret, both sha256=<hex>. Disabling or clearing the webhook cancels queued deliveries. Secrets are never returned except a generated signing secret shown once.",
       inputSchema: schema(
         {
           id: { ...str, description: "Member id, handle, or name." },
@@ -1327,7 +1327,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
 
     {
       name: "retry_webhook_delivery",
-      description: "Manually retry a failed webhook delivery by id. Does not retry successful deliveries unless forced.",
+      description: "Manually retry a failed webhook delivery by id. Retry checks that the delivery and the destination still share a Space; a mismatch is marked dead with reason space_mismatch. A missing or disabled destination is marked dead with reason destination_unavailable.",
       inputSchema: schema({ id: str }, ["id"]),
       async handler(args): Promise<McpToolResult> {
         const updated = await store.retryDelivery(need(args, "id", 120));
@@ -1341,7 +1341,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     {
       name: "replay_failed_webhook_deliveries",
       description:
-        "Replay dead/failed webhook deliveries. Optionally limit to one target_id. Delivery ids stay stable so receivers can drop duplicates. At-least-once delivery.",
+        "Replay dead/failed webhook deliveries. Optionally limit to one target_id. Replay checks that the delivery and the destination still share a Space. Delivery ids stay stable so receivers can drop duplicates. At-least-once delivery.",
       inputSchema: schema({
         target_id: { ...str, description: "Optional Directory member, group, or global webhook id." },
       }),
@@ -1586,7 +1586,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
 
     {
       name: "create_global_webhook",
-      description: "Create or update a global firehose webhook. webhook_labels accepts include labels such as for:alfred and exclude labels such as -watchdog. Empty filters fire for every record. Excludes win over includes. Secrets are encrypted at rest and never returned.",
+      description: "Create or update a global firehose webhook in the current Space. A new hook generates an HMAC secret by default. webhook_labels accepts include labels such as for:alfred and exclude labels such as -watchdog. Empty filters fire for every record in that Space. Excludes win over includes. A hook cannot receive another Space's events. Secrets are encrypted at rest and never returned.",
       inputSchema: schema(
         {
           name: str,
@@ -1627,7 +1627,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
 
     {
       name: "delete_global_webhook",
-      description: "Delete a global firehose webhook by id.",
+      description: "Delete a global firehose webhook by id and cancel its queued deliveries.",
       inputSchema: schema({ id: str }, ["id"]),
       async handler(args): Promise<McpToolResult> {
         const ok = await store.deleteHook(need(args, "id", 120));

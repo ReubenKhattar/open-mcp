@@ -2,10 +2,12 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 
 export const WEBHOOK_TIMESTAMP_HEADER = "X-Open-MCP-Timestamp";
 export const WEBHOOK_SIGNATURE_HEADER = "X-Open-MCP-Signature";
+export const WEBHOOK_SIGNATURE_PREVIOUS_HEADER = "X-Open-MCP-Signature-Previous";
 export const WEBHOOK_DELIVERY_HEADER = "X-Open-MCP-Delivery";
 export const WEBHOOK_EVENT_ID_HEADER = "X-Open-MCP-Event-Id";
 export const WEBHOOK_EVENT_HEADER = "X-Open-MCP-Event";
 export const DEFAULT_SIGNATURE_WINDOW_SEC = 300;
+export const SIGNING_SECRET_OVERLAP_MS = 24 * 60 * 60 * 1000;
 
 export function generateSigningSecret(): string {
   return `whsec_${randomBytes(24).toString("base64url")}`;
@@ -52,6 +54,7 @@ export function webhookSignatureHeaders(input: {
   event: string;
   rawBody: string;
   signingSecret?: string;
+  previousSigningSecret?: string;
   timestampSec?: number;
 }): Record<string, string> {
   const headers: Record<string, string> = {
@@ -60,9 +63,45 @@ export function webhookSignatureHeaders(input: {
     [WEBHOOK_EVENT_HEADER]: input.event,
   };
   const secret = input.signingSecret?.trim() ?? "";
-  if (!secret) return headers;
+  const previous = input.previousSigningSecret?.trim() ?? "";
+  if (!secret && !previous) return headers;
   const timestamp = String(input.timestampSec ?? Math.floor(Date.now() / 1000));
   headers[WEBHOOK_TIMESTAMP_HEADER] = timestamp;
-  headers[WEBHOOK_SIGNATURE_HEADER] = signWebhookBody(secret, timestamp, input.rawBody);
+  if (secret) headers[WEBHOOK_SIGNATURE_HEADER] = signWebhookBody(secret, timestamp, input.rawBody);
+  if (previous) headers[WEBHOOK_SIGNATURE_PREVIOUS_HEADER] = signWebhookBody(previous, timestamp, input.rawBody);
   return headers;
+}
+
+export function verifyWebhookSignatureHeaders(input: {
+  secrets: string[];
+  timestamp: string;
+  rawBody: string;
+  signature?: string;
+  previousSignature?: string;
+  nowSec?: number;
+  windowSec?: number;
+}): boolean {
+  const secrets = input.secrets.map((item) => item.trim()).filter(Boolean);
+  if (secrets.length === 0) return false;
+  const candidates = [input.signature, input.previousSignature].map((item) => String(item ?? "").trim()).filter(Boolean);
+  if (candidates.length === 0) return false;
+  return secrets.some((secret) =>
+    candidates.some((signature) =>
+      verifyWebhookSignature({
+        secret,
+        timestamp: input.timestamp,
+        rawBody: input.rawBody,
+        signature,
+        nowSec: input.nowSec,
+        windowSec: input.windowSec,
+      }),
+    ),
+  );
+}
+
+export function signingOverlapActive(rotatedAt: string | Date | null | undefined, nowMs = Date.now()): boolean {
+  if (!rotatedAt) return false;
+  const at = rotatedAt instanceof Date ? rotatedAt.getTime() : Date.parse(String(rotatedAt));
+  if (!Number.isFinite(at)) return false;
+  return nowMs - at < SIGNING_SECRET_OVERLAP_MS;
 }

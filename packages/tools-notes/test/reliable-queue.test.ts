@@ -404,7 +404,10 @@ describe("reliable Board queue, signatures, labels, and polling", () => {
         webhookSecret: "legacy-bearer",
         upsert: true,
       });
-      expect(member.hasWebhookSigningSecret).toBe(false);
+      expect(member.hasWebhookSigningSecret).toBe(true);
+      await store.updateMember(member.id, { webhookSigningSecret: "" });
+      const cleared = await store.getMemberById(member.id);
+      expect(cleared?.hasWebhookSigningSecret).toBe(false);
       const result = await store.testMemberWebhook(member.id);
       expect(result.ok).toBe(true);
       expect(received[0]?.headers.authorization).toBe("Bearer legacy-bearer");

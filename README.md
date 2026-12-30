@@ -114,7 +114,7 @@ Keep the new module's public name distinct from `open-mcp` and from Board.
 | `OPEN_MCP_STATE_DIR` | *(data dir or `/data/open-mcp` in Docker)* | Directory for `revoked-keys.json` when using Postgres |
 | `OPEN_MCP_BACKUP_DIR` | `backups/` under the state directory | Local encrypted backup directory |
 | `OPEN_MCP_BACKUP_MIRROR_DIR` | *(unset)* | Optional second copy of backups and the encrypted denylist |
-| `OPEN_MCP_WEBHOOK_URL` | *(unset)* | Optional global firehose webhook URL for record change events |
+| `OPEN_MCP_WEBHOOK_URL` | *(unset)* | Optional global firehose webhook URL for default Space record change events only |
 | `OPEN_MCP_WEBHOOK_SIGNING_SECRET` | *(unset)* | Optional HMAC signing secret for the env firehose URL |
 | `OPEN_MCP_WEBHOOK_MAX_ATTEMPTS` | `8` | Max delivery attempts before a webhook is marked dead |
 | `OPEN_MCP_WEBHOOK_RETRY_MS` | `500` | Base delay for exponential backoff with jitter |
@@ -174,11 +174,13 @@ docker compose up -d --build
 
 Use this when a self-hosted agent on the same LAN shares Board with cloud agents.
 
-1. **Onboard the runtime** in Directory with a webhook URL, optional Bearer secret, and an HMAC signing secret. Subscribe it to labels such as `for:local-agent`. Tag records with those labels, or set `for` / Assigned To as usual.
+1. **Onboard the runtime** in Directory with a webhook URL and optional Bearer secret. A new webhook generates an HMAC signing secret by default and shows it once. Subscribe it to labels such as `for:local-agent`. Tag records with those labels, or set `for` / Assigned To as usual.
 2. **Verify signatures.** When a signing secret is set, every delivery includes:
    - `X-Open-MCP-Timestamp`: Unix seconds
    - `X-Open-MCP-Signature`: `sha256=<hex>` HMAC-SHA256 over `${timestamp}.${rawBody}`
+   - During the 24-hour overlap after rotation, Board also sends `X-Open-MCP-Signature-Previous: sha256=<hex>` over the same timestamp and body using the previous secret. Receivers that know only `X-Open-MCP-Signature` keep working. After the overlap, Board deletes the previous secret and stops sending the previous header.
    - Reject timestamps older than **5 minutes**. Bearer auth can be used together with signatures.
+   - The signed JSON includes `space_id`, the Space `slug`, and `record_url` (`Public URL` + `#/work/record/:id?space=:slug`).
 3. **Drop duplicates.** Every delivery includes stable `X-Open-MCP-Delivery` and `X-Open-MCP-Event-Id` headers (also `delivery_id` / `event_id` in the JSON). The delivery id stays the same across retries.
 4. **Poll if the runtime was offline.** Call MCP `list_changes` or `GET /api/changes?cursor=...&assigned_to=...&label=for:local-agent`. Persist `next_cursor`. The cursor is sequence-based, so same-millisecond writes are not missed.
 5. **LAN HTTP is opt-in.** Loopback `http://127.0.0.1` is always allowed. Private LAN / Docker / `.local` HTTP requires `OPEN_MCP_ALLOW_LAN_HTTP=true` or the Directory setting. Public hosts still require HTTPS. `OPEN_MCP_ALLOW_LAN_HTTP` only governs plain HTTP.
@@ -186,7 +188,8 @@ Use this when a self-hosted agent on the same LAN shares Board with cloud agents
 7. **DNS pinning applies to plain HTTP.** Board resolves DNS once per HTTP send, pins the validated addresses, and refuses HTTP if the name resolves to a public address.
 8. **Grandfathered LAN HTTP.** Turning LAN HTTP off does not stop already-stored private HTTP targets. Those targets are marked `lan_http_grandfathered` / **LAN http – grandfathered**. Revoke them with `OPEN_MCP_REVOKE_GRANDFATHERED_LAN_HTTP=true`, the Directory toggle, `POST /api/webhooks/revoke-grandfathered-lan-http`, or MCP `revoke_grandfathered_lan_http`. Revoked deliveries become dead with reason `grandfathered_lan_http_revoked`.
 9. **Global hook label filters.** `POST /api/hooks` and MCP `create_global_webhook` accept `webhook_labels`. Empty means every record. A hook with only `-watchdog` skips watchdog-labeled records and still receives everything else. Filters use the record labels at event time, including the labels after a change: removing `watchdog` makes the next event eligible again. Already-queued deliveries are not re-filtered on retry or replay. Directory member and Assignment Group subscriptions accept the same `-label` exclude syntax; an exclude suppresses a label-subscription delivery, and a subscription with only excludes does not subscribe that target to every record. The `OPEN_MCP_WEBHOOK_URL` env firehose has no label filter.
-10. **Remove a Directory member.** The Directory UI Remove button, `GET /api/directory/:id/delete-preview`, `DELETE /api/directory/:id?revoke_keys=true|false`, and MCP `preview_delete_directory_member` / `delete_directory_member` share one cascade. Removal deletes the webhook URL, Bearer secret, HMAC signing secret, and label subscriptions. Bound API keys are revoked by default, or unbound when `revoke_keys=false`. Pending or retrying deliveries become dead with reason `member_deleted`; delivered history stays and shows `(deleted member)`. Assigned records are unassigned, Watch List entries are cleared, Caller references stay and display as a deleted member, and Assignment Group roster rows are removed. Global hooks with no include filters receive `member.deleted`.
+10. **Space delivery checks.** Send, retry, and replay check that the delivery and the destination hook still share a Space. A mismatch is marked dead with reason `space_mismatch`. A missing or disabled destination is marked dead with reason `destination_unavailable`. Disabling or deleting a hook cancels its queued deliveries. Import and restore suppress per-record webhooks and emit one `import.completed` or `restore.completed` event. The `OPEN_MCP_WEBHOOK_URL` firehose receives events from the default Space only. The delivery worker takes one due delivery from each Space in turn.
+11. **Remove a Directory member.** The Directory UI Remove button, `GET /api/directory/:id/delete-preview`, `DELETE /api/directory/:id?revoke_keys=true|false`, and MCP `preview_delete_directory_member` / `delete_directory_member` share one cascade. Removal deletes the webhook URL, Bearer secret, HMAC signing secret, and label subscriptions. Bound API keys are revoked by default, or unbound when `revoke_keys=false`. Pending or retrying deliveries become dead with reason `member_deleted`; delivered history stays and shows `(deleted member)`. Assigned records are unassigned, Watch List entries are cleared, Caller references stay and display as a deleted member, and Assignment Group roster rows are removed. Global hooks with no include filters receive `member.deleted`.
 
 Node verification:
 
@@ -215,7 +218,7 @@ def verify_open_mcp_webhook(secret: str, timestamp: str, signature: str, raw_bod
     return hmac.compare_digest(expected, signature or "")
 ```
 
-Existing Bearer-only webhooks keep working. Signing is optional per target.
+Existing Bearer-only webhooks keep working. New webhooks generate an HMAC secret by default; the operator can clear it later.
 
 ## Verification
 
