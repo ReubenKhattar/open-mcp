@@ -74,6 +74,13 @@ export async function adminJson(baseURL: string, path: string, init?: RequestIni
       const version = body.hooks?.find((item) => item.id === hook[1])?.version;
       if (version) headers["If-Match"] = `"${version}"`;
     }
+    const label = clean.match(/^\/api\/labels\/([^/]+)$/);
+    if (label) {
+      const listed = await fetch(`${baseURL}/api/labels`, { headers: { cookie } });
+      const body = (await listed.json()) as { labels?: { name: string; version?: number }[] };
+      const version = body.labels?.find((item) => item.name === decodeURIComponent(label[1]).toLowerCase())?.version;
+      if (version) headers["If-Match"] = `"${version}"`;
+    }
     const project = path.match(/^\/api\/projects\/([^/]+)/);
     if (project) {
       const listed = await fetch(`${baseURL}/api/projects`, { headers: { cookie } });

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { currentSpaceId, resolveSpaceRef, runAcrossSpaces, runWithSpace, spaceFilterId, type DbClient } from "@open-mcp/core";
+import { currentSpaceId, NOT_FOUND, resolveSpaceRef, runAcrossSpaces, runWithSpace, ScopeError, spaceFilterId, type DbClient } from "@open-mcp/core";
 import {
   deriveHandleFromName,
   memberMatchesQuery,
@@ -546,6 +546,7 @@ export interface NoteWriteInput extends MutationActorInput {
   slaAt?: string | null;
   blockedBy?: string[];
   relatedTo?: string[];
+  scopeGuard?: (next: { project: string; tags: string[]; audience: string }) => void;
 }
 
 export interface NotePatchInput extends MutationActorInput {
@@ -573,6 +574,7 @@ export interface NotePatchInput extends MutationActorInput {
   blockedBy?: string[];
   relatedTo?: string[];
   expectedVersion?: number;
+  scopeGuard?: (next: { project: string; tags: string[]; audience: string }) => void;
 }
 
 export function rowVersion(value: unknown): number {
@@ -1625,7 +1627,7 @@ export class NotesStore {
 
   async listGroupMembers(idOrName: string): Promise<MemberSummary[]> {
     const group = await this.findGroup(idOrName);
-    if (!group) throw new Error(`Assignment group not found: ${idOrName}`);
+    if (!group) throw new ScopeError(NOT_FOUND, 404, -32004);
     const memberMap = await this.memberMap();
     const res = await this.db.query<GroupMemberRow>(
       "select * from group_members where group_id = $1 and space_id = $2 order by created_at asc",
@@ -1655,7 +1657,7 @@ export class NotesStore {
 
   async addGroupMember(idOrName: string, memberIdOrHandle: string, expectedVersion?: number): Promise<MemberSummary[]> {
     const group = await this.findGroup(idOrName);
-    if (!group) throw new Error(`Assignment group not found: ${idOrName}`);
+    if (!group) throw new ScopeError(NOT_FOUND, 404, -32004);
     if (expectedVersion == null) throw new VersionRequiredError();
     const member = await this.findMember(memberIdOrHandle);
     if (!member) throw new Error(`Directory member not found: ${memberIdOrHandle}`);
@@ -1682,7 +1684,7 @@ export class NotesStore {
 
   async removeGroupMember(idOrName: string, memberIdOrHandle: string, expectedVersion?: number): Promise<MemberSummary[]> {
     const group = await this.findGroup(idOrName);
-    if (!group) throw new Error(`Assignment group not found: ${idOrName}`);
+    if (!group) throw new ScopeError(NOT_FOUND, 404, -32004);
     if (expectedVersion == null) throw new VersionRequiredError();
     const member = await this.findMember(memberIdOrHandle);
     if (!member) throw new Error(`Directory member not found: ${memberIdOrHandle}`);
@@ -2484,6 +2486,7 @@ export class NotesStore {
     const priority = normalizePriority(input.priority);
     const dueAt = parseIsoTimestamp(input.dueAt, "due_at");
     const slaAt = parseIsoTimestamp(input.slaAt, "sla_at");
+    input.scopeGuard?.({ project, tags, audience });
 
     const id = input.id?.trim() || randomUUID();
     const parentId = await this.resolveParentId(id, input.parentId);
@@ -2637,7 +2640,8 @@ export class NotesStore {
     const slaChanged = (slaAt || "") !== (existing.slaAt || "");
 
     const callerSnap = await this.callerSnapshot(ownership.callerId);
-    const res = await this.db.query<NoteRow>(
+    patch.scopeGuard?.({ project, tags, audience });
+    const res = await this.db.withTransaction(async (tx) => tx.query<NoteRow>(
       `update board_notes
        set title = $2, body = $3, project = $4, folder = $5, tags = $6,
            audience = $7, kind = $8, status = $9, priority = $10, claimed_by = $11, pinned = $12,
@@ -2683,7 +2687,7 @@ export class NotesStore {
         projectRow?.id ?? null,
         patch.expectedVersion ?? null,
       ],
-    );
+    ));
     if (!res.rows[0]) {
       const current = await this.getNoteById(id);
       if (!current) throw new Error(`Note not found: ${id}`);
@@ -2987,9 +2991,9 @@ export class NotesStore {
 
   async addWatcher(id: string, memberIdOrHandle: string, actor?: MutationActorInput & { expectedVersion?: number }): Promise<BoardNote> {
     const existing = await this.getNoteById(id);
-    if (!existing) throw new Error(`Note not found: ${id}`);
+    if (!existing) throw new ScopeError(NOT_FOUND, 404, -32004);
     const member = await this.findMember(memberIdOrHandle);
-    if (!member) throw new Error(`Directory member not found: ${memberIdOrHandle}`);
+    if (!member) throw new ScopeError(NOT_FOUND, 404, -32004);
     if (existing.watchList.includes(member.id)) return existing;
     return this.updateNote(id, { watchList: [...existing.watchList, member.id], ...actor });
   }
@@ -4335,5 +4339,137 @@ export class NotesStore {
       }
       this.emitChange("record_updated", dependent.id);
     }
+  }
+
+  async listLabels(): Promise<{ id: string; name: string; spaceId: string; version: number }[]> {
+    const res = await this.db.query<{ id: string; name: string; space_id: string; version: number }>(
+      "select id, name, space_id, version from labels where space_id = $1 order by name asc",
+      [currentSpaceId()],
+    );
+    return res.rows.map((row) => ({
+      id: row.id,
+      name: row.name,
+      spaceId: row.space_id,
+      version: Number(row.version ?? 1) || 1,
+    }));
+  }
+
+  async createLabel(name: string): Promise<{ id: string; name: string; spaceId: string; version: number }> {
+    const normalized = name.trim().toLowerCase().slice(0, 48);
+    if (!normalized) throw new Error("Label name is required");
+    const spaceId = currentSpaceId();
+    const id = randomUUID();
+    await this.db.query(
+      `insert into labels (id, space_id, name, version) values ($1, $2, $3, 1)
+       on conflict (space_id, name) do nothing`,
+      [id, spaceId, normalized],
+    );
+    const existing = await this.db.query<{ id: string; name: string; space_id: string; version: number }>(
+      "select id, name, space_id, version from labels where space_id = $1 and name = $2 limit 1",
+      [spaceId, normalized],
+    );
+    const row = existing.rows[0];
+    if (!row) throw new Error("Failed to create label");
+    return { id: row.id, name: row.name, spaceId: row.space_id, version: Number(row.version ?? 1) || 1 };
+  }
+
+  async renameLabel(from: string, to: string, expectedVersion?: number): Promise<{ id: string; name: string; version: number }> {
+    const current = from.trim().toLowerCase();
+    const next = to.trim().toLowerCase();
+    if (!current || !next) throw new Error("Label name is required");
+    if (expectedVersion == null) throw new VersionRequiredError();
+    const spaceId = this.spaceId();
+    const existing = await this.db.query<{ id: string; name: string; version: number }>(
+      "select id, name, version from labels where space_id = $1 and name = $2 limit 1",
+      [spaceId, current],
+    );
+    if (!existing.rows[0]) throw new ScopeError(NOT_FOUND, 404, -32004);
+    if (Number(existing.rows[0].version) !== expectedVersion) {
+      throw new VersionConflictError({ id: existing.rows[0].id, name: existing.rows[0].name, version: Number(existing.rows[0].version) }, Number(existing.rows[0].version));
+    }
+    const res = await this.db.query<{ id: string; version: number }>(
+      "update labels set name = $3, version = version + 1, updated_at = now() where space_id = $1 and name = $2 and version = $4 and version < 2147483647 returning id, version",
+      [spaceId, current, next, expectedVersion],
+    );
+    if (!res.rows[0]) {
+      const latest = await this.db.query<{ id: string; name: string; version: number }>(
+        "select id, name, version from labels where space_id = $1 and id = $2 limit 1",
+        [spaceId, existing.rows[0].id],
+      );
+      if (!latest.rows[0]) throw new ScopeError(NOT_FOUND, 404, -32004);
+      throw new VersionConflictError({ id: latest.rows[0].id, name: latest.rows[0].name, version: Number(latest.rows[0].version) }, Number(latest.rows[0].version));
+    }
+    const notes = await this.listAllNotes(true);
+    for (const note of notes) {
+      if (!note.tags.includes(current) && note.audience !== current) continue;
+      const tags = note.tags.map((tag) => (tag === current ? next : tag));
+      await this.updateNote(note.id, { tags, audience: note.audience === current ? next : note.audience });
+    }
+    const keys = await this.db.query<{ id: string; label_names: string }>(
+      "select id, label_names from mcp_keys where space_id = $1",
+      [spaceId],
+    );
+    for (const key of keys.rows) {
+      const names = JSON.parse(key.label_names || "[]") as string[];
+      if (!names.includes(current)) continue;
+      const updated = names.map((name) => (name === current ? next : name));
+      await this.db.query("update mcp_keys set label_names = $2 where id = $1", [key.id, JSON.stringify(updated)]);
+    }
+    return { id: res.rows[0].id, name: next, version: Number(res.rows[0].version) };
+  }
+
+  async deleteLabel(name: string, expectedVersion?: number): Promise<void> {
+    const current = name.trim().toLowerCase();
+    if (expectedVersion == null) throw new VersionRequiredError();
+    const spaceId = this.spaceId();
+    await this.db.withTransaction(async () => {
+      const existing = await this.db.query<{ id: string; name: string; version: number }>(
+        "select id, name, version from labels where space_id = $1 and name = $2 limit 1",
+        [spaceId, current],
+      );
+      if (!existing.rows[0]) throw new ScopeError(NOT_FOUND, 404, -32004);
+      if (Number(existing.rows[0].version) !== expectedVersion) {
+        throw new VersionConflictError({ id: existing.rows[0].id, name: existing.rows[0].name, version: Number(existing.rows[0].version) }, Number(existing.rows[0].version));
+      }
+      const removed = await this.db.query(
+        "delete from labels where space_id = $1 and name = $2 and version = $3",
+        [spaceId, current, expectedVersion],
+      );
+      if ((removed.rowCount ?? 0) === 0) {
+        throw new VersionConflictError({ id: existing.rows[0].id, name: current, version: Number(existing.rows[0].version) }, Number(existing.rows[0].version));
+      }
+      const keys = await this.db.query<{ id: string; label_names: string; restriction_mode: string }>(
+        "select id, label_names, restriction_mode from mcp_keys where space_id = $1",
+        [spaceId],
+      );
+      for (const key of keys.rows) {
+        const names = JSON.parse(key.label_names || "[]") as string[];
+        if (!names.includes(current)) continue;
+        const updated = names.filter((item) => item !== current);
+        const mode = updated.length === 0 ? "deny_all" : key.restriction_mode;
+        await this.db.query(
+          "update mcp_keys set label_names = $2, restriction_mode = $3 where id = $1",
+          [key.id, JSON.stringify(updated), mode],
+        );
+      }
+      const notes = await this.listAllNotes(true);
+      for (const note of notes) {
+        if (!note.tags.includes(current) && note.audience !== current) continue;
+        await this.updateNote(note.id, {
+          tags: note.tags.filter((tag) => tag !== current),
+          audience: note.audience === current ? "" : note.audience,
+        });
+      }
+    });
+  }
+
+  async purgeNote(id: string): Promise<void> {
+    const existing = await this.getNoteById(id);
+    if (!existing) throw new ScopeError(NOT_FOUND, 404, -32004);
+    await this.db.query("delete from record_activities where record_id = $1", [id]);
+    await this.db.query("delete from record_links where from_id = $1 or to_id = $1", [id]);
+    await this.db.query("delete from board_change_log where record_id = $1", [id]);
+    await this.db.query("delete from board_notes where id = $1", [id]);
+    this.emitChange("board", id);
   }
 }

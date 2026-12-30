@@ -31,6 +31,10 @@ export function storeError(c: Context, err: unknown, fallback: string, status: 4
   if (isVersionConflictError(err)) return versionConflict(c, err.current);
   if (isVersionRequiredError(err)) return versionRequired(c);
   if (isInvalidIfMatchError(err)) return invalidIfMatch(c);
+  if (err && typeof err === "object" && "status" in err && "toRestBody" in err && err instanceof Error) {
+    const scoped = err as Error & { status: number; toRestBody: () => unknown };
+    return c.json(scoped.toRestBody(), scoped.status as 403 | 404);
+  }
   const message = err instanceof Error ? err.message : fallback;
   const notFound = /not found|foreign key|violates foreign key/i.test(message);
   return c.json({ error: notFound ? "not_found" : message, ...(notFound ? { code: "not_found" } : {}) }, notFound ? 404 : status);

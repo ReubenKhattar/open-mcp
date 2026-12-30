@@ -36,6 +36,11 @@ async function currentVersion(instance: OpenMcpAppInstance, path: string): Promi
     const projects = await instance.notesStore.listProjects(true);
     return projects.find((item) => item.id === project[1] || item.slug === project[1])?.version ?? null;
   }
+  const label = path.match(/^\/api\/labels\/([^/]+)$/);
+  if (label) {
+    const labels = await instance.notesStore.listLabels();
+    return labels.find((item) => item.name === decodeURIComponent(label[1]).toLowerCase())?.version ?? null;
+  }
   return null;
 }
 

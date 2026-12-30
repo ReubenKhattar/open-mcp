@@ -208,10 +208,19 @@ describe("Alfred second isolation review for Spaces", () => {
     });
     expectNotFound(restUpdate.res.status, restUpdate.body);
 
-    const mcpUpdate = await mcp(workKeyToken, "create_global_webhook", {
+    const writeKeyUpdate = await mcp(workKeyToken, "create_global_webhook", {
       id: ids.defaultHookId,
       name: "Hijacked default hook",
       url: "https://example.com/hijacked",
+    });
+    expect(writeKeyUpdate.body.error?.code).toBe(-32003);
+    expect(writeKeyUpdate.body.error?.data?.code).toBe("admin_required");
+
+    const mcpUpdate = await mcp(TEST_ADMIN_PASSWORD, "create_global_webhook", {
+      id: ids.defaultHookId,
+      name: "Hijacked default hook",
+      url: "https://example.com/hijacked",
+      space: WORK_SPACE_ID,
     });
     expect(mcpUpdate.body.error).toEqual({ code: -32004, message: "Not found." });
 
@@ -316,7 +325,20 @@ describe("Alfred second isolation review for Spaces", () => {
     expect(restImport.text.toLowerCase()).toContain("record id already exists");
     expect(restImport.text).not.toMatch(SQL_LEAK);
 
-    const mcpImport = await mcp(workKeyToken, "import_board", {
+    const writeKeyImport = await mcp(workKeyToken, "import_board", {
+      notes: [
+        {
+          id: ids.defaultNoteId,
+          title: "Hijack default id via MCP",
+          updatedAt: new Date().toISOString(),
+        },
+      ],
+    });
+    expect(writeKeyImport.body.error?.code).toBe(-32003);
+    expect(writeKeyImport.body.error?.data?.code).toBe("admin_required");
+
+    const mcpImport = await mcp(TEST_ADMIN_PASSWORD, "import_board", {
+      space: WORK_SPACE_ID,
       notes: [
         {
           id: ids.defaultNoteId,
@@ -405,27 +427,52 @@ describe("Alfred second isolation review for Spaces", () => {
       expect(text, tool.name).not.toContain("Default hook");
     }
 
+    const writeKeyUpdate = await mcp(workKeyToken, "update_project", {
+      id: "project-default-shared",
+      name: "Hijacked project",
+    });
+    expect(writeKeyUpdate.body.error?.code).toBe(-32003);
+    expect(writeKeyUpdate.body.error?.data?.code).toBe("admin_required");
+
+    const adminUpdate = await mcp(TEST_ADMIN_PASSWORD, "update_project", {
+      id: "project-default-shared",
+      name: "Hijacked project",
+      space: WORK_SPACE_ID,
+    });
+    expect(adminUpdate.body.error, "update_project").toEqual({ code: -32004, message: "Not found." });
+    expect(JSON.stringify(adminUpdate.body), "update_project").not.toMatch(SQL_LEAK);
+
     const foreignMutations: { name: string; args: Record<string, unknown> }[] = [
-      { name: "update_project", args: { id: "project-default-shared", name: "Hijacked project" } },
-      { name: "archive_project", args: { id: "project-default-shared" } },
       { name: "set_project", args: { id: ids.defaultNoteId, project: "Work Inbox" } },
       { name: "set_tags", args: { id: ids.defaultNoteId, tags: ["hijacked-label"] } },
-      { name: "update_group", args: { id: ids.defaultGroupId, name: "Hijacked group" } },
-      { name: "delete_group", args: { id: ids.defaultGroupId } },
       { name: "list_group_members", args: { id: ids.defaultGroupId } },
-      { name: "add_group_member", args: { id: ids.defaultGroupId, member: ids.workMemberId } },
-      { name: "remove_group_member", args: { id: ids.defaultGroupId, member: ids.defaultMemberId } },
-      { name: "test_group_webhook", args: { id: ids.defaultGroupId } },
-      { name: "update_directory_member", args: { id: ids.defaultMemberId, role: "hijacked" } },
-      { name: "preview_delete_directory_member", args: { id: ids.defaultMemberId } },
-      { name: "delete_directory_member", args: { id: ids.defaultMemberId } },
-      { name: "test_directory_webhook", args: { id: ids.defaultMemberId } },
-      { name: "create_global_webhook", args: { id: ids.defaultHookId, name: "Hijacked hook", url: "https://example.com/hijack" } },
-      { name: "delete_global_webhook", args: { id: ids.defaultHookId } },
-      { name: "test_global_webhook", args: { id: ids.defaultHookId } },
     ];
     for (const tool of foreignMutations) {
       const result = await mcp(workKeyToken, tool.name, tool.args);
+      expect(result.body.error, tool.name).toEqual({ code: -32004, message: "Not found." });
+      expect(JSON.stringify(result.body), tool.name).not.toMatch(SQL_LEAK);
+    }
+
+    const adminForeign: { name: string; args: Record<string, unknown> }[] = [
+      { name: "archive_project", args: { id: "project-default-shared", space: WORK_SPACE_ID } },
+      { name: "update_group", args: { id: ids.defaultGroupId, name: "Hijacked group", space: WORK_SPACE_ID } },
+      { name: "delete_group", args: { id: ids.defaultGroupId, space: WORK_SPACE_ID } },
+      { name: "add_group_member", args: { id: ids.defaultGroupId, member: ids.workMemberId, space: WORK_SPACE_ID } },
+      { name: "remove_group_member", args: { id: ids.defaultGroupId, member: ids.defaultMemberId, space: WORK_SPACE_ID } },
+      { name: "test_group_webhook", args: { id: ids.defaultGroupId, space: WORK_SPACE_ID } },
+      { name: "update_directory_member", args: { id: ids.defaultMemberId, role: "hijacked", space: WORK_SPACE_ID } },
+      { name: "preview_delete_directory_member", args: { id: ids.defaultMemberId, space: WORK_SPACE_ID } },
+      { name: "delete_directory_member", args: { id: ids.defaultMemberId, space: WORK_SPACE_ID } },
+      { name: "test_directory_webhook", args: { id: ids.defaultMemberId, space: WORK_SPACE_ID } },
+      { name: "create_global_webhook", args: { id: ids.defaultHookId, name: "Hijacked hook", url: "https://example.com/hijack", space: WORK_SPACE_ID } },
+      { name: "delete_global_webhook", args: { id: ids.defaultHookId, space: WORK_SPACE_ID } },
+      { name: "test_global_webhook", args: { id: ids.defaultHookId, space: WORK_SPACE_ID } },
+    ];
+    for (const tool of adminForeign) {
+      const denied = await mcp(workKeyToken, tool.name, tool.args);
+      expect(denied.body.error?.code, tool.name).toBe(-32003);
+      expect(denied.body.error?.data?.code, tool.name).toBe("admin_required");
+      const result = await mcp(TEST_ADMIN_PASSWORD, tool.name, tool.args);
       expect(result.body.error, tool.name).toEqual({ code: -32004, message: "Not found." });
       expect(JSON.stringify(result.body), tool.name).not.toMatch(SQL_LEAK);
     }

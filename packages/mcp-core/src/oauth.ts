@@ -130,6 +130,7 @@ export class OAuthStore {
     userId: string;
     redirectUri: string;
     codeChallenge: string;
+    spaceId?: string;
   }): Promise<string> {
     const client = await this.getClient(input.clientId);
     if (!client) throw new Error("invalid_client");
@@ -146,7 +147,7 @@ export class OAuthStore {
       await this.db.query(
         `insert into mcp_oauth_codes (code_hash, client_id, user_id, redirect_uri, code_challenge, expires_at, space_id)
          values ($1, $2, $3, $4, $5, $6, $7)`,
-        [sha256Hex(code), input.clientId, input.userId, input.redirectUri, input.codeChallenge, expiresAt, currentSpaceId()],
+        [sha256Hex(code), input.clientId, input.userId, input.redirectUri, input.codeChallenge, expiresAt, input.spaceId?.trim() || currentSpaceId()],
       );
     } catch {
       await this.db.query(

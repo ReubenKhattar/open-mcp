@@ -20,6 +20,7 @@ export interface DbClient {
 export interface DbMigration {
   id: string;
   sql: string;
+  down?: string;
 }
 
 export interface CreateDbOptions {

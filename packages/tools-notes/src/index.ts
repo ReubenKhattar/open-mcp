@@ -11,3 +11,4 @@ export * from "./signing.js";
 export * from "./labels.js";
 export * from "./webhook-url.js";
 export * from "./versions.js";
+export * from "./key-scope.js";
