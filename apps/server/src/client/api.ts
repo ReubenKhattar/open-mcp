@@ -57,6 +57,7 @@ export interface DirectoryMember extends MemberSummary {
   webhookLabels: string[];
   webhookEvents: RoutingEvent[];
   lanHttpGrandfathered: boolean;
+  version: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -105,6 +106,7 @@ export interface BoardNote {
   slaAt: string;
   dueEscalatedAt: string;
   slaEscalatedAt: string;
+  version: number;
   blockedBy: LinkedRecordRef[];
   blocking: LinkedRecordRef[];
   relatedTo: LinkedRecordRef[];
@@ -125,6 +127,7 @@ export interface ProjectRecord {
   slug: string;
   description: string;
   archivedAt: string | null;
+  version: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -140,6 +143,7 @@ export interface AssignmentGroup {
   webhookLabels: string[];
   lanHttpGrandfathered: boolean;
   members: MemberSummary[];
+  version: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -155,6 +159,11 @@ export interface ApiKeyRecord {
   lastUsedAt: string | null;
   revokedAt: string | null;
   memberId: string | null;
+  spaceId?: string;
+  access?: "read" | "write";
+  projectIds?: string[];
+  labelNames?: string[];
+  restrictionMode?: "open" | "deny_all";
 }
 
 export interface RecordActivity {
@@ -224,6 +233,7 @@ export interface NoteHookRecord {
   hasSigningSecret: boolean;
   webhookLabels: string[];
   lanHttpGrandfathered: boolean;
+  version: number;
   updatedAt: string;
 }
 
@@ -241,6 +251,21 @@ export interface WebhookPingResult {
   text: string;
 }
 
+export class ApiError extends Error {
+  status: number;
+  body: Record<string, unknown>;
+  constructor(message: string, status: number, body: Record<string, unknown>) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.body = body;
+  }
+}
+
+export function versionHeaders(version: number | undefined): Record<string, string> {
+  return version ? { "If-Match": `"${version}"` } : {};
+}
+
 let unauthorizedHandler: (() => void) | null = null;
 
 export function setUnauthorizedHandler(handler: (() => void) | null): void {
@@ -255,12 +280,16 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> 
       ...(init?.headers ?? {}),
     },
   });
-  const data = await res.json().catch(() => ({}));
+  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
   if (!res.ok) {
     if (res.status === 401 && !path.startsWith("/api/auth/") && path !== "/api/config") {
       unauthorizedHandler?.();
     }
-    throw new Error((data as { error?: string; text?: string }).error || (data as { text?: string }).text || `Request failed (${res.status})`);
+    const message =
+      res.status === 409
+        ? "This record changed while you were editing."
+        : (data.error as string) || (data.text as string) || `Request failed (${res.status})`;
+    throw new ApiError(message, res.status, data);
   }
   return data as T;
 }

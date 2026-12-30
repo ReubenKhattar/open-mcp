@@ -58,6 +58,7 @@ describe("@open-mcp/core", () => {
       rateLimiter: new AuthRateLimiter({ maxAttempts: 3, windowMs: 60_000 }),
       serverName: "test-open-mcp",
       staticToken: "static-secret-token",
+      adminToken: "admin-secret-token",
     });
   });
 

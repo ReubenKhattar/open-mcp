@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
-import { currentSpaceId, resolveSpaceRef, runAcrossSpaces, runWithSpace, spaceFilterId, type DbClient } from "@open-mcp/core";
+import { currentSpaceId, NOT_FOUND, resolveSpaceRef, runAcrossSpaces, runWithSpace, ScopeError, spaceFilterId, type DbClient } from "@open-mcp/core";
 import {
   deriveHandleFromName,
   memberMatchesQuery,
@@ -85,6 +85,7 @@ import {
   resolvePublicUrl,
   type SpaceRef,
 } from "./webhook-space.js";
+import { MAX_VERSION, VersionConflictError, VersionRequiredError } from "./versions.js";
 
 type NoteRow = {
   id: string;
@@ -117,6 +118,7 @@ type NoteRow = {
   due_escalated_at?: string | Date | null;
   sla_escalated_at?: string | Date | null;
   space_id?: string | null;
+  version?: number | string | null;
 };
 
 type LinkRow = {
@@ -135,6 +137,7 @@ type ProjectRow = {
   archived_at: string | Date | null;
   created_at: string | Date;
   updated_at: string | Date;
+  version?: number | string | null;
 };
 
 type GroupRow = {
@@ -152,6 +155,7 @@ type GroupRow = {
   space_id?: string | null;
   created_at: string | Date;
   updated_at: string | Date;
+  version?: number | string | null;
 };
 
 type HookRow = {
@@ -167,6 +171,7 @@ type HookRow = {
   enabled?: boolean | null;
   space_id?: string | null;
   updated_at: string | Date;
+  version?: number | string | null;
 };
 
 type MemberRow = {
@@ -186,6 +191,7 @@ type MemberRow = {
   space_id?: string | null;
   created_at: string | Date;
   updated_at: string | Date;
+  version?: number | string | null;
 };
 
 type DeliveryRow = {
@@ -291,6 +297,7 @@ function toMember(row: MemberRow): DirectoryMember {
     webhookEvents: parseWebhookEvents(row.webhook_events),
     lanHttpGrandfathered: false,
     spaceId: row.space_id || DEFAULT_SPACE_ID,
+    version: rowVersion(row.version),
     createdAt: iso(row.created_at),
     updatedAt: iso(row.updated_at),
   };
@@ -348,6 +355,7 @@ function toNote(row: NoteRow, members: Map<string, DirectoryMember> = new Map())
     slaAt: row.sla_at ? iso(row.sla_at) : "",
     dueEscalatedAt: row.due_escalated_at ? iso(row.due_escalated_at) : "",
     slaEscalatedAt: row.sla_escalated_at ? iso(row.sla_escalated_at) : "",
+    version: rowVersion(row.version),
     blockedBy: [],
     blocking: [],
     relatedTo: [],
@@ -378,6 +386,7 @@ function toProject(row: ProjectRow): ProjectRecord {
     slug: row.slug,
     description: row.description ?? "",
     archivedAt: row.archived_at ? iso(row.archived_at) : null,
+    version: rowVersion(row.version),
     createdAt: iso(row.created_at),
     updatedAt: iso(row.updated_at),
   };
@@ -397,6 +406,7 @@ function toGroup(row: GroupRow, members: MemberSummary[] = []): AssignmentGroup 
     lanHttpGrandfathered: false,
     spaceId: row.space_id || DEFAULT_SPACE_ID,
     members,
+    version: rowVersion(row.version),
     createdAt: iso(row.created_at),
     updatedAt: iso(row.updated_at),
   };
@@ -501,6 +511,7 @@ function toHook(row: HookRow): NoteHookRecord {
     lanHttpGrandfathered: false,
     enabled: row.enabled !== false,
     spaceId: row.space_id || DEFAULT_SPACE_ID,
+    version: rowVersion(row.version),
     updatedAt: iso(row.updated_at),
   };
 }
@@ -565,6 +576,7 @@ export interface NoteWriteInput extends MutationActorInput {
   slaAt?: string | null;
   blockedBy?: string[];
   relatedTo?: string[];
+  scopeGuard?: (next: { project: string; tags: string[]; audience: string }) => void;
 }
 
 export interface NotePatchInput extends MutationActorInput {
@@ -591,6 +603,13 @@ export interface NotePatchInput extends MutationActorInput {
   slaAt?: string | null;
   blockedBy?: string[];
   relatedTo?: string[];
+  expectedVersion?: number;
+  scopeGuard?: (next: { project: string; tags: string[]; audience: string }) => void;
+}
+
+export function rowVersion(value: unknown): number {
+  const parsed = Number(value ?? 1);
+  return Number.isInteger(parsed) && parsed >= 1 ? parsed : 1;
 }
 
 export class NotesStore {
@@ -773,6 +792,100 @@ export class NotesStore {
     return this.suppressRecordWebhooks.getStore() === true;
   }
 
+  private async confineHookPayload(
+    payload: unknown,
+    spaceId: string,
+    recordId: string,
+    targetType: WebhookTargetType,
+    targetId: string,
+    route?: string,
+  ): Promise<unknown> {
+    const notes = await this.db.query<{ id: string; space_id: string | null; tags: string; audience: string }>(
+      "select id, space_id, tags, audience from board_notes",
+    );
+    const byId = new Map(notes.rows.map((row) => [row.id, row]));
+    const inSpace = (id: string) => {
+      const row = byId.get(id);
+      if (!row) return true;
+      return (row.space_id || DEFAULT_SPACE_ID) === spaceId;
+    };
+    const matchesFilter = async (id: string) => {
+      const row = byId.get(id);
+      if (!row) return true;
+      if (!inSpace(id)) return false;
+      const labels = recordLabels({
+        tags: String(row.tags ?? "").split(",").map((item) => item.trim()).filter(Boolean),
+        audience: row.audience ?? "",
+      });
+      if (targetType === "global" && targetId && targetId !== "env") {
+        const hook = await this.db.query<{ webhook_labels: string | null }>(
+          "select webhook_labels from note_hooks where id = $1 limit 1",
+          [targetId],
+        );
+        return globalHookMatchesLabels(hook.rows[0]?.webhook_labels ?? "[]", labels);
+      }
+      if ((targetType === "member" || targetType === "group") && route === "label") {
+        if (targetType === "member") {
+          const member = await this.db.query<{ webhook_labels: string | null }>(
+            "select webhook_labels from directory_members where id = $1 limit 1",
+            [targetId],
+          );
+          return subscriptionMatchesLabels(member.rows[0]?.webhook_labels ?? "[]", labels);
+        }
+        const group = await this.db.query<{ webhook_labels: string | null }>(
+          "select webhook_labels from assignment_groups where id = $1 limit 1",
+          [targetId],
+        );
+        return subscriptionMatchesLabels(group.rows[0]?.webhook_labels ?? "[]", labels);
+      }
+      return true;
+    };
+    const allowed = async (id: string) => inSpace(id) && (await matchesFilter(id));
+    const walk = async (value: unknown): Promise<unknown> => {
+      if (Array.isArray(value)) {
+        const next = [];
+        for (const item of value) {
+          if (item && typeof item === "object" && !Array.isArray(item) && typeof (item as { id?: unknown }).id === "string") {
+            if (!(await allowed(String((item as { id: string }).id)))) continue;
+          }
+          next.push(await walk(item));
+        }
+        return next;
+      }
+      if (!value || typeof value !== "object") return value;
+      const source = value as Record<string, unknown>;
+      const out: Record<string, unknown> = {};
+      for (const [key, nested] of Object.entries(source)) {
+        if ((key === "parent_id" || key === "parentId") && typeof nested === "string" && nested && !(await allowed(nested))) {
+          out[key] = "";
+          continue;
+        }
+        if ((key === "record" || key === "note") && nested && typeof nested === "object") {
+          const nestedId = String((nested as { id?: unknown }).id ?? "");
+          if (nestedId && !(await allowed(nestedId))) {
+            out[key] = { id: nestedId };
+            continue;
+          }
+        }
+        out[key] = await walk(nested);
+      }
+      if (typeof out.id === "string" && typeof out.title === "string" && !(await allowed(out.id))) {
+        return { id: out.id };
+      }
+      return out;
+    };
+    if (recordId && !(await allowed(recordId)) && payload && typeof payload === "object") {
+      const stripped = (await walk(payload)) as Record<string, unknown>;
+      if (stripped && typeof stripped === "object") {
+        delete stripped.record;
+        delete stripped.title;
+        delete stripped.body;
+      }
+      return stripped;
+    }
+    return walk(payload);
+  }
+
   private async recordSpaceId(recordId: string): Promise<string | null> {
     if (!recordId) return null;
     try {
@@ -930,8 +1043,7 @@ export class NotesStore {
 
   /**
    * Disable member, group, and global hooks in one Space when a deleted label was
-   * their last include or exclude filter. PR 4 owns the Space-scoped deleteLabel
-   * body; after that lands, call this helper from that deleteLabel.
+   * their last include or exclude filter. Call this from the Space-scoped deleteLabel.
    */
   async disableHooksLosingLastLabelFilter(
     spaceId: string,
@@ -1027,30 +1139,6 @@ export class NotesStore {
       ? `Deleted label ${label}. ${disabledHooks.length} hook${disabledHooks.length === 1 ? "" : "s"} turned off because this was the last include or exclude filter.`
       : "";
     return { disabledHooks, warning };
-  }
-
-  async deleteLabel(name: string): Promise<{ removedFromRecords: number; disabledHooks: string[]; warning: string }> {
-    const label = name.trim().toLowerCase();
-    if (!label) throw new Error("Label name is required");
-    this.lastLabelDeleteWarning = "";
-    const space = this.spaceId();
-    const notes = await this.db.query<{ id: string; tags: string }>("select id, tags from board_notes where space_id = $1", [space]);
-    let removedFromRecords = 0;
-    for (const note of notes.rows) {
-      const tags = note.tags.split(",").map((item) => item.trim()).filter(Boolean);
-      if (!tags.some((item) => item.toLowerCase() === label)) continue;
-      const next = tags.filter((item) => item.toLowerCase() !== label);
-      await this.db.query("update board_notes set tags = $2, updated_at = now() where id = $1 and space_id = $3", [
-        note.id,
-        next.join(","),
-        space,
-      ]);
-      removedFromRecords++;
-    }
-
-    const disabled = await this.disableHooksLosingLastLabelFilter(space, label);
-    this.lastLabelDeleteWarning = disabled.warning;
-    return { removedFromRecords, disabledHooks: disabled.disabledHooks, warning: disabled.warning };
   }
 
   private async retryOptions(): Promise<Required<WebhookRetryOptions>> {
@@ -1183,6 +1271,19 @@ export class NotesStore {
     return members.find((member) => memberMatchesQuery(member, trimmed)) ?? null;
   }
 
+  async memberExistsAnywhere(raw: string): Promise<boolean> {
+    const trimmed = raw.trim();
+    if (!trimmed) return false;
+    const handle = normalizeHandle(trimmed);
+    const res = await this.db.query<{ id: string }>(
+      `select id from directory_members
+        where id = $1 or lower(handle) = lower($2) or lower(name) = lower($1)
+        limit 1`,
+      [trimmed, handle || trimmed],
+    );
+    return Boolean(res.rows[0]);
+  }
+
   async resolveMemberId(raw?: string | null): Promise<string> {
     const value = (raw ?? "").trim();
     if (!value) return "";
@@ -1214,6 +1315,8 @@ export class NotesStore {
     webhookLabels?: string[] | string;
     webhookEvents?: string[] | string;
     upsert?: boolean;
+    expectedVersion?: number;
+    internal?: boolean;
   }): Promise<DirectoryMember> {
     const name = input.name.trim().slice(0, 80);
     if (!name) throw new Error("Member name is required");
@@ -1243,6 +1346,7 @@ export class NotesStore {
     const existing = await this.findMember(handle);
     if (existing) {
       if (!input.upsert) throw new Error(`Directory member "${existing.handle}" already exists`);
+      if (!input.internal && input.expectedVersion == null) throw new VersionRequiredError();
       return this.updateMember(existing.id, {
         name,
         handle,
@@ -1254,6 +1358,7 @@ export class NotesStore {
         generateSigningSecret: input.generateSigningSecret,
         webhookLabels: input.webhookLabels,
         webhookEvents: input.webhookEvents,
+        expectedVersion: input.expectedVersion,
       });
     }
 
@@ -1284,6 +1389,7 @@ export class NotesStore {
       webhookEnabled?: boolean;
       webhookLabels?: string[] | string;
       webhookEvents?: string[] | string;
+      expectedVersion?: number;
     },
   ): Promise<DirectoryMember> {
     const space = this.scopedSpace();
@@ -1379,8 +1485,12 @@ export class NotesStore {
            webhook_secret_encrypted = $7, webhook_signing_secret_encrypted = $8,
            webhook_labels = $9, webhook_events = $10, webhook_enabled = $11,
            webhook_signing_secret_previous_encrypted = $12, webhook_signing_rotated_at = $13,
-           updated_at = now()
-       where id = $1 and space_id = $14
+           updated_at = now(),
+           version = version + 1
+       where id = $1
+         and space_id = $14
+         and version < 2147483647
+         and ($15::int is null or version = $15)
        returning *`,
       [
         existing.id,
@@ -1397,8 +1507,14 @@ export class NotesStore {
         nextPrevious,
         nextRotatedAt,
         this.spaceId(),
+        input.expectedVersion ?? null,
       ],
     );
+    if (!res.rows[0]) {
+      const current = await this.findMember(existing.id);
+      if (!current) throw new Error(`Directory member not found: ${idOrHandle}`);
+      throw new VersionConflictError(current, current.version);
+    }
     if (generated) this.lastGeneratedSigningSecret = generated;
     const member = await this.flagMember(toMember(res.rows[0]));
     if (!member.webhookUrl || !member.webhookEnabled) {
@@ -1424,10 +1540,11 @@ export class NotesStore {
 
   async deleteMember(
     idOrHandle: string,
-    options: { revokeKeys?: boolean; actor?: MutationActorInput } = {},
+    options: { revokeKeys?: boolean; actor?: MutationActorInput; expectedVersion?: number } = {},
   ): Promise<MemberDeleteResult | null> {
     const existing = await this.findMember(idOrHandle);
     if (!existing) return null;
+    if (options.expectedVersion == null) throw new VersionRequiredError();
     const revokeKeys = options.revokeKeys !== false;
     const actor = await this.resolveActor(options.actor ?? {});
     const preview = await this.collectDeletePreview(existing);
@@ -1446,14 +1563,13 @@ export class NotesStore {
       [`%${existing.id}%`, this.spaceId()],
     );
 
-    const boundKeys = revokeKeys
-      ? await this.db.query<{ id: string; token_hash: string }>(
-          "select id, token_hash from mcp_keys where member_id = $1 and status = 'active'",
-          [existing.id],
-        )
-      : { rows: [] as { id: string; token_hash: string }[] };
-
-    await this.db.withTransaction(async (tx) => {
+    let revokedKeys: { id: string; tokenHash: string }[] = [];
+    const deleted = await this.db.withTransaction(async (tx) => {
+      const locked = await tx.query<{ id: string }>(
+        "select id from directory_members where id = $1 and space_id = $2 and version = $3 for update",
+        [existing.id, this.spaceId(), options.expectedVersion],
+      );
+      if (!locked.rows[0]) return false;
       await tx.query(
         `update board_notes
             set caller_name = $2, caller_handle = $3, caller_kind = $4
@@ -1464,24 +1580,40 @@ export class NotesStore {
         `update board_notes
             set assigned_to_id = null,
                 claimed_by = '',
-                updated_at = now()
+                updated_at = now(),
+                version = version + 1
           where space_id = $5
             and (assigned_to_id = $1
              or claimed_by = $2
-             or ($3::boolean and claimed_by = $4))`,
+             or ($3::boolean and claimed_by = $4))
+            and version < 2147483647`,
         [existing.id, existing.handle, nameIsUnique, existing.name, this.spaceId()],
       );
       for (const note of watched.rows) {
         const next = parseWatchList(note.watch_list).filter((id) => id !== existing.id);
-        await tx.query("update board_notes set watch_list = $2, updated_at = now() where id = $1 and space_id = $3", [
-          note.id,
-          serializeWatchList(next),
-          this.spaceId(),
-        ]);
+        await tx.query(
+          "update board_notes set watch_list = $2, updated_at = now(), version = version + 1 where id = $1 and space_id = $3 and version < 2147483647",
+          [note.id, serializeWatchList(next), this.spaceId()],
+        );
       }
+      const roster = await tx.query<{ group_id: string }>(
+        "select group_id from group_members where member_id = $1 and space_id = $2",
+        [existing.id, this.spaceId()],
+      );
       await tx.query("delete from record_watchers where member_id = $1 and space_id = $2", [existing.id, this.spaceId()]);
       await tx.query("delete from group_members where member_id = $1 and space_id = $2", [existing.id, this.spaceId()]);
+      for (const row of roster.rows) {
+        await tx.query(
+          "update assignment_groups set version = version + 1, updated_at = now() where id = $1 and space_id = $2 and version < 2147483647",
+          [row.group_id, this.spaceId()],
+        );
+      }
       if (revokeKeys) {
+        const bound = await tx.query<{ id: string; token_hash: string }>(
+          "select id, token_hash from mcp_keys where member_id = $1 and status = 'active'",
+          [existing.id],
+        );
+        revokedKeys = bound.rows.map((row) => ({ id: row.id, tokenHash: row.token_hash }));
         await tx.query(
           `update mcp_keys
               set status = 'revoked', revoked_at = now(), member_id = null
@@ -1504,12 +1636,20 @@ export class NotesStore {
             and status in ('pending', 'retrying')`,
         [existing.id],
       );
-      await tx.query("delete from directory_members where id = $1 and space_id = $2", [existing.id, this.spaceId()]);
+      const gone = await tx.query<{ id: string }>(
+        "delete from directory_members where id = $1 and space_id = $2 and version = $3 returning id",
+        [existing.id, this.spaceId(), options.expectedVersion],
+      );
+      return Boolean(gone.rows[0]);
     });
-
-    if (revokeKeys && this.revocation && boundKeys.rows.length) {
+    if (!deleted) {
+      const current = await this.findMember(existing.id);
+      if (!current) return null;
+      throw new VersionConflictError(current, current.version);
+    }
+    if (revokeKeys && this.revocation && revokedKeys.length > 0) {
       const { appendRevocations } = await import("@open-mcp/core");
-      appendRevocations(this.revocation, boundKeys.rows.map((row) => ({ id: row.id, tokenHash: row.token_hash })));
+      appendRevocations(this.revocation, revokedKeys);
     }
 
     for (const row of assigned.rows) {
@@ -1775,9 +1915,10 @@ export class NotesStore {
     if (existing) {
       if (existing.archivedAt) {
         const res = await this.db.query<ProjectRow>(
-          "update projects set name = $2, description = $3, archived_at = null, updated_at = now() where id = $1 and space_id = $4 returning *",
+          "update projects set name = $2, description = $3, archived_at = null, updated_at = now(), version = version + 1 where id = $1 and space_id = $4 and version < 2147483647 returning *",
           [existing.id, name, description || existing.description, this.spaceId()],
         );
+        if (!res.rows[0]) throw new VersionConflictError(existing, existing.version);
         const restored = toProject(res.rows[0]);
         this.emitChange("projects", restored.id);
         return restored;
@@ -1798,7 +1939,14 @@ export class NotesStore {
 
   async updateProject(
     idOrName: string,
-    input: { name?: string; description?: string },
+    input: { name?: string; description?: string; expectedVersion?: number },
+  ): Promise<ProjectRecord> {
+    return this.db.withTransaction(() => this.updateProjectInTx(idOrName, input));
+  }
+
+  private async updateProjectInTx(
+    idOrName: string,
+    input: { name?: string; description?: string; expectedVersion?: number },
   ): Promise<ProjectRecord> {
     const trimmed = idOrName.trim();
     if (!trimmed) throw new Error("Project id is required");
@@ -1829,14 +1977,23 @@ export class NotesStore {
 
     const res = await this.db.query<ProjectRow>(
       `update projects
-       set name = $2, slug = $3, description = $4, updated_at = now()
-       where id = $1 and space_id = $5
+       set name = $2, slug = $3, description = $4, updated_at = now(), version = version + 1
+       where id = $1
+         and space_id = $5
+         and version < 2147483647
+         and ($6::int is null or version = $6)
        returning *`,
-      [existing.id, nextName, nextSlug, nextDesc, this.spaceId()],
+      [existing.id, nextName, nextSlug, nextDesc, this.spaceId(), input.expectedVersion ?? null],
     );
+    if (!res.rows[0]) {
+      const current = await this.db.query<ProjectRow>("select * from projects where id = $1 and space_id = $2 limit 1", [existing.id, this.spaceId()]);
+      if (!current.rows[0]) throw new Error(`Project not found: ${idOrName}`);
+      const project = toProject(current.rows[0]);
+      throw new VersionConflictError(project, project.version);
+    }
     if (existing.name !== nextName) {
       await this.db.query(
-        "update board_notes set project = $2, updated_at = now() where lower(project) = lower($1) and space_id = $3",
+        "update board_notes set project = $2, updated_at = now(), version = version + 1 where lower(project) = lower($1) and space_id = $3 and version < 2147483647",
         [existing.name, nextName, this.spaceId()],
       );
     }
@@ -1846,7 +2003,7 @@ export class NotesStore {
     return project;
   }
 
-  async archiveProject(idOrName: string): Promise<ProjectRecord | null> {
+  async archiveProject(idOrName: string, expectedVersion?: number): Promise<ProjectRecord | null> {
     const trimmed = idOrName.trim();
     if (!trimmed) return null;
     const slug = slugify(trimmed);
@@ -1854,21 +2011,46 @@ export class NotesStore {
     const res = space
       ? await this.db.query<ProjectRow>(
           `update projects
-           set archived_at = now(), updated_at = now()
-           where space_id = $3 and (id = $1 or slug = $2 or lower(name) = lower($1)) and archived_at is null
+           set archived_at = now(), updated_at = now(), version = version + 1
+           where space_id = $3
+             and (id = $1 or slug = $2 or lower(name) = lower($1))
+             and archived_at is null
+             and version < 2147483647
+             and ($4::int is null or version = $4)
            returning *`,
-          [trimmed, slug, space],
+          [trimmed, slug, space, expectedVersion ?? null],
         )
       : await this.db.query<ProjectRow>(
           `update projects
-           set archived_at = now(), updated_at = now()
-           where (id = $1 or slug = $2 or lower(name) = lower($1)) and archived_at is null
+           set archived_at = now(), updated_at = now(), version = version + 1
+           where (id = $1 or slug = $2 or lower(name) = lower($1))
+             and archived_at is null
+             and version < 2147483647
+             and ($3::int is null or version = $3)
            returning *`,
+          [trimmed, slug, expectedVersion ?? null],
+        );
+    if (res.rows[0]) {
+      const project = toProject(res.rows[0]);
+      this.emitChange("projects", project.id);
+      return project;
+    }
+    const currentRes = space
+      ? await this.db.query<ProjectRow>(
+          "select * from projects where space_id = $3 and (id = $1 or slug = $2 or lower(name) = lower($1)) limit 1",
+          [trimmed, slug, space],
+        )
+      : await this.db.query<ProjectRow>(
+          "select * from projects where id = $1 or slug = $2 or lower(name) = lower($1) limit 1",
           [trimmed, slug],
         );
-    const project = res.rows[0] ? toProject(res.rows[0]) : null;
-    if (project) this.emitChange("projects", project.id);
-    return project;
+    if (!currentRes.rows[0]) return null;
+    const current = toProject(currentRes.rows[0]);
+    if (expectedVersion != null && current.version !== expectedVersion) {
+      throw new VersionConflictError(current, current.version);
+    }
+    if (current.version >= MAX_VERSION) throw new VersionConflictError(current, current.version);
+    return current.archivedAt ? current : null;
   }
 
   async resolveProjectName(raw?: string): Promise<string> {
@@ -1909,7 +2091,7 @@ export class NotesStore {
 
   async listGroupMembers(idOrName: string): Promise<MemberSummary[]> {
     const group = await this.findGroup(idOrName);
-    if (!group) throw new Error(`Assignment group not found: ${idOrName}`);
+    if (!group) throw new ScopeError(NOT_FOUND, 404, -32004);
     const memberMap = await this.memberMap();
     const res = await this.db.query<GroupMemberRow>(
       "select * from group_members where group_id = $1 and space_id = $2 order by created_at asc",
@@ -1920,27 +2102,68 @@ export class NotesStore {
       .filter((item): item is MemberSummary => Boolean(item));
   }
 
-  async addGroupMember(idOrName: string, memberIdOrHandle: string): Promise<MemberSummary[]> {
+  private async bumpGroupVersionOrConflict(groupId: string, expectedVersion: number): Promise<void> {
+    const bumped = await this.db.query(
+      `update assignment_groups
+          set version = version + 1, updated_at = now()
+        where id = $1
+          and space_id = $3
+          and version = $2
+          and version < 2147483647`,
+      [groupId, expectedVersion, this.spaceId()],
+    );
+    if ((bumped.rowCount ?? 0) === 0) {
+      const latest = await this.getGroup(groupId);
+      if (!latest) throw new Error(`Assignment group not found: ${groupId}`);
+      throw new VersionConflictError(latest, latest.version);
+    }
+  }
+
+  async addGroupMember(idOrName: string, memberIdOrHandle: string, expectedVersion?: number): Promise<MemberSummary[]> {
     const group = await this.findGroup(idOrName);
-    if (!group) throw new Error(`Assignment group not found: ${idOrName}`);
+    if (!group) throw new ScopeError(NOT_FOUND, 404, -32004);
+    if (expectedVersion == null) throw new VersionRequiredError();
     const member = await this.findMember(memberIdOrHandle);
     if (!member) throw new Error(`Directory member not found: ${memberIdOrHandle}`);
-    await this.db.query(
-      `insert into group_members (id, group_id, member_id, space_id)
-       values ($1, $2, $3, $4)
-       on conflict (group_id, member_id) do nothing`,
-      [randomUUID(), group.id, member.id, this.spaceId()],
-    );
+    await this.db.withTransaction(async () => {
+      const current = await this.getGroup(group.id);
+      if (!current) throw new Error(`Assignment group not found: ${idOrName}`);
+      if (current.version !== expectedVersion) throw new VersionConflictError(current, current.version);
+      const existing = await this.db.query<{ id: string }>(
+        "select id from group_members where group_id = $1 and member_id = $2 and space_id = $3 limit 1",
+        [group.id, member.id, this.spaceId()],
+      );
+      if (existing.rows[0]) return;
+      await this.bumpGroupVersionOrConflict(group.id, expectedVersion);
+      await this.db.query(
+        `insert into group_members (id, group_id, member_id, space_id)
+         values ($1, $2, $3, $4)
+         on conflict (group_id, member_id) do nothing`,
+        [randomUUID(), group.id, member.id, this.spaceId()],
+      );
+    });
     this.emitChange("groups", group.id);
     return this.listGroupMembers(group.id);
   }
 
-  async removeGroupMember(idOrName: string, memberIdOrHandle: string): Promise<MemberSummary[]> {
+  async removeGroupMember(idOrName: string, memberIdOrHandle: string, expectedVersion?: number): Promise<MemberSummary[]> {
     const group = await this.findGroup(idOrName);
-    if (!group) throw new Error(`Assignment group not found: ${idOrName}`);
+    if (!group) throw new ScopeError(NOT_FOUND, 404, -32004);
+    if (expectedVersion == null) throw new VersionRequiredError();
     const member = await this.findMember(memberIdOrHandle);
     if (!member) throw new Error(`Directory member not found: ${memberIdOrHandle}`);
-    await this.db.query("delete from group_members where group_id = $1 and member_id = $2 and space_id = $3", [group.id, member.id, this.spaceId()]);
+    await this.db.withTransaction(async () => {
+      const current = await this.getGroup(group.id);
+      if (!current) throw new Error(`Assignment group not found: ${idOrName}`);
+      if (current.version !== expectedVersion) throw new VersionConflictError(current, current.version);
+      const existing = await this.db.query<{ id: string }>(
+        "select id from group_members where group_id = $1 and member_id = $2 and space_id = $3 limit 1",
+        [group.id, member.id, this.spaceId()],
+      );
+      if (!existing.rows[0]) return;
+      await this.bumpGroupVersionOrConflict(group.id, expectedVersion);
+      await this.db.query("delete from group_members where group_id = $1 and member_id = $2 and space_id = $3", [group.id, member.id, this.spaceId()]);
+    });
     this.emitChange("groups", group.id);
     return this.listGroupMembers(group.id);
   }
@@ -1999,6 +2222,17 @@ export class NotesStore {
         ? `Webhook responded with HTTP ${updated.httpStatus} in ${updated.latencyMs}ms.`
         : updated?.errorMessage || "Webhook request failed.",
     };
+  }
+
+  async getGroup(idOrNameOrSlug: string): Promise<AssignmentGroup | null> {
+    const row = await this.findGroup(idOrNameOrSlug);
+    if (!row) return null;
+    const groups = await this.listGroups();
+    return groups.find((group) => group.id === row.id) ?? this.flagGroup(toGroup(row));
+  }
+
+  async runInTransaction<T>(fn: () => Promise<T>): Promise<T> {
+    return this.db.withTransaction(() => fn());
   }
 
   async findGroup(idOrNameOrSlug: string): Promise<GroupRow | null> {
@@ -2076,6 +2310,7 @@ export class NotesStore {
       generateSigningSecret?: boolean;
       webhookEnabled?: boolean;
       webhookLabels?: string[] | string;
+      expectedVersion?: number;
     },
   ): Promise<AssignmentGroup> {
     const existing = await this.findGroup(idOrName);
@@ -2144,11 +2379,21 @@ export class NotesStore {
       `update assignment_groups
        set name = $2, slug = $3, description = $4, webhook_url = $5, webhook_bearer_enc = $6,
            webhook_signing_secret_enc = $7, webhook_labels = $8, webhook_enabled = $9,
-           webhook_signing_secret_previous_enc = $10, webhook_signing_rotated_at = $11, updated_at = now()
-       where id = $1 and space_id = $12
+           webhook_signing_secret_previous_enc = $10, webhook_signing_rotated_at = $11,
+           updated_at = now(),
+           version = version + 1
+       where id = $1
+         and space_id = $12
+         and version < 2147483647
+         and ($13::int is null or version = $13)
        returning *`,
-      [existing.id, nextName, nextSlug, nextDesc, nextUrl, nextBearerEnc, nextSigning, nextLabels, nextEnabled, nextPrevious, nextRotatedAt, this.spaceId()],
+      [existing.id, nextName, nextSlug, nextDesc, nextUrl, nextBearerEnc, nextSigning, nextLabels, nextEnabled, nextPrevious, nextRotatedAt, this.spaceId(), input.expectedVersion ?? null],
     );
+    if (!res.rows[0]) {
+      const current = await this.findGroup(existing.id);
+      if (!current) throw new Error(`Assignment group not found: ${idOrName}`);
+      throw new VersionConflictError(await this.flagGroup(toGroup(current)), rowVersion(current.version));
+    }
     const group = await this.flagGroup(toGroup(res.rows[0]));
     if (!group.webhookUrl || !group.webhookEnabled) {
       await this.cancelQueuedDeliveries("group", group.id, group.webhookUrl ? "hook_disabled" : "hook_deleted");
@@ -2157,15 +2402,35 @@ export class NotesStore {
     return group;
   }
 
-  async deleteGroup(idOrName: string): Promise<AssignmentGroup | null> {
+  async deleteGroup(idOrName: string, expectedVersion?: number): Promise<AssignmentGroup | null> {
     const existing = await this.findGroup(idOrName);
     if (!existing) return null;
-    await this.cancelQueuedDeliveries("group", existing.id, "hook_deleted");
-    await this.db.withTransaction(async (tx) => {
-      await tx.query("delete from group_members where group_id = $1 and space_id = $2", [existing.id, this.spaceId()]);
-      await tx.query("update board_notes set group_id = null, audience = '' where group_id = $1 and space_id = $2", [existing.id, this.spaceId()]);
-      await tx.query("delete from assignment_groups where id = $1 and space_id = $2", [existing.id, this.spaceId()]);
+    const current = await this.getGroup(existing.id);
+    if (!current) return null;
+    if (expectedVersion == null) throw new VersionRequiredError();
+    const deleted = await this.db.withTransaction(async () => {
+      const locked = await this.db.query<{ id: string }>(
+        "select id from assignment_groups where id = $1 and space_id = $2 and version = $3 for update",
+        [existing.id, this.spaceId(), expectedVersion],
+      );
+      if (!locked.rows[0]) return false;
+      await this.cancelQueuedDeliveries("group", existing.id, "hook_deleted");
+      await this.db.query("delete from group_members where group_id = $1 and space_id = $2", [existing.id, this.spaceId()]);
+      await this.db.query(
+        "update board_notes set group_id = null, audience = '', updated_at = now(), version = version + 1 where group_id = $1 and space_id = $2 and version < 2147483647",
+        [existing.id, this.spaceId()],
+      );
+      const gone = await this.db.query<{ id: string }>(
+        "delete from assignment_groups where id = $1 and space_id = $2 and version = $3 returning id",
+        [existing.id, this.spaceId(), expectedVersion],
+      );
+      return Boolean(gone.rows[0]);
     });
+    if (!deleted) {
+      const latest = await this.getGroup(existing.id);
+      if (!latest) return null;
+      throw new VersionConflictError(latest, latest.version);
+    }
     this.emitChange("groups", existing.id);
     this.emitChange("board");
     return toGroup(existing);
@@ -2219,6 +2484,7 @@ export class NotesStore {
     webhookEnabled?: boolean;
     webhookLabels?: string[] | string;
     environment?: "preview" | "production" | "all";
+    expectedVersion?: number;
   }): Promise<NoteHookRecord> {
     const name = input.name.trim().slice(0, 80);
     if (!name) throw new Error("Webhook name is required");
@@ -2277,10 +2543,21 @@ export class NotesStore {
       const res = await this.db.query<HookRow>(
         `update note_hooks set name = $2, url = $3, bearer_enc = $4, environment = $5,
                 signing_secret_enc = $6, webhook_labels = $7, enabled = $8,
-                signing_secret_previous_enc = $9, signing_rotated_at = $10, updated_at = now()
-         where id = $1 and space_id = $11 returning *`,
-        [input.id, name, url, bearerEnc, environment, signingEnc, labels, enabled, previousEnc, rotatedAt, space],
+                signing_secret_previous_enc = $9, signing_rotated_at = $10, updated_at = now(),
+                version = version + 1
+         where id = $1
+           and space_id = $11
+           and version < 2147483647
+           and ($12::int is null or version = $12)
+         returning *`,
+        [input.id, name, url, bearerEnc, environment, signingEnc, labels, enabled, previousEnc, rotatedAt, space, input.expectedVersion ?? null],
       );
+      if (!res.rows[0]) {
+        const current = await this.db.query<HookRow>("select * from note_hooks where id = $1 and space_id = $2", [input.id, this.spaceId()]);
+        if (!current.rows[0]) throw new Error("Webhook not found");
+        const hook = await this.flagHook(toHook(current.rows[0]));
+        throw new VersionConflictError(hook, hook.version);
+      }
       if (generated) this.lastGeneratedSigningSecret = generated;
       const hook = await this.flagHook(toHook(res.rows[0]));
       if (!hook.enabled) await this.cancelQueuedDeliveries("global", hook.id, "hook_disabled");
@@ -2301,17 +2578,23 @@ export class NotesStore {
     return this.flagHook(toHook(res.rows[0]));
   }
 
-  async deleteHook(id: string): Promise<boolean> {
+  async deleteHook(id: string, expectedVersion?: number): Promise<boolean> {
+    if (expectedVersion == null) throw new VersionRequiredError();
     const space = this.scopedSpace();
     const existing = space
       ? await this.db.query("select id from note_hooks where id = $1 and space_id = $2", [id, space])
       : await this.db.query("select id from note_hooks where id = $1", [id]);
-    if (!existing.rowCount) return false;
+    if (!existing.rows[0]) return false;
     await this.cancelQueuedDeliveries("global", id, "hook_deleted");
     const res = space
-      ? await this.db.query("delete from note_hooks where id = $1 and space_id = $2", [id, space])
-      : await this.db.query("delete from note_hooks where id = $1", [id]);
-    return res.rowCount > 0;
+      ? await this.db.query("delete from note_hooks where id = $1 and space_id = $2 and version = $3", [id, space, expectedVersion])
+      : await this.db.query("delete from note_hooks where id = $1 and version = $2", [id, expectedVersion]);
+    if ((res.rowCount ?? 0) === 0) {
+      const latest = (await this.listHooks()).find((hook) => hook.id === id);
+      if (!latest) return false;
+      throw new VersionConflictError(latest, latest.version);
+    }
+    return true;
   }
 
   async disableHook(id: string): Promise<NoteHookRecord | null> {
@@ -2643,14 +2926,38 @@ export class NotesStore {
     }
 
     let claimedBy = input.existing?.claimedBy ?? "";
-    if (input.claimedBy !== undefined) claimedBy = (input.claimedBy ?? "").trim().slice(0, 80);
+    if (input.claimedBy !== undefined) {
+      const rawClaimed = (input.claimedBy ?? "").trim().slice(0, 80);
+      if (!rawClaimed) {
+        claimedBy = "";
+      } else {
+        const member = await this.findMember(rawClaimed);
+        if (!member) {
+          const handle = normalizeHandle(rawClaimed);
+          const elsewhere = await this.db.query<{ id: string }>(
+            `select id from directory_members
+              where id = $1 or lower(handle) = lower($2) or lower(name) = lower($1)
+              limit 1`,
+            [rawClaimed, handle || rawClaimed],
+          );
+          if (elsewhere.rows[0]) throw new Error(`Directory member not found: ${rawClaimed}`);
+          claimedBy = rawClaimed;
+        } else {
+          claimedBy = member.name;
+          if (!assignedToId) assignedToId = member.id;
+        }
+      }
+    }
     if (assignedToId) {
       const member = await this.getMemberById(assignedToId);
       if (member && !claimedBy) claimedBy = member.name;
       if (member && input.assignedToId !== undefined) claimedBy = member.name;
       if (member && input.assignedTo !== undefined) claimedBy = member.name;
     }
-    if (!assignedToId && input.assignedToId === null) claimedBy = input.claimedBy !== undefined ? claimedBy : "";
+    if (!assignedToId && input.assignedToId !== undefined && input.claimedBy === undefined) claimedBy = "";
+    if (!assignedToId && input.assignedTo !== undefined && !(input.assignedTo ?? "").trim() && input.claimedBy === undefined) {
+      claimedBy = "";
+    }
     if (input.assignedTo === null || input.assignedToId === null) {
       assignedToId = "";
       if (input.claimedBy === undefined) claimedBy = "";
@@ -2742,6 +3049,7 @@ export class NotesStore {
     const priority = normalizePriority(input.priority);
     const dueAt = parseIsoTimestamp(input.dueAt, "due_at");
     const slaAt = parseIsoTimestamp(input.slaAt, "sla_at");
+    input.scopeGuard?.({ project, tags, audience });
 
     const id = input.id?.trim() || randomUUID();
     const parentId = await this.resolveParentId(id, input.parentId);
@@ -2792,12 +3100,12 @@ export class NotesStore {
     });
     if (input.blockedBy?.length) {
       for (const blocker of input.blockedBy) {
-        await this.linkRecords(note.id, blocker, "blocked_by", input);
+        await this.linkRecords(note.id, blocker, "blocked_by", { ...input, bumpVersion: false });
       }
     }
     if (input.relatedTo?.length) {
       for (const related of input.relatedTo) {
-        await this.linkRecords(note.id, related, "related_to", input);
+        await this.linkRecords(note.id, related, "related_to", { ...input, bumpVersion: false });
       }
     }
     await this.syncRecordWatchers(note.id, watchList);
@@ -2815,6 +3123,23 @@ export class NotesStore {
   }
 
   async updateNote(id: string, patch: NotePatchInput): Promise<BoardNote> {
+    const result = await this.db.withTransaction(() => this.updateNoteInTx(id, patch));
+    this.routeNoteUpdate(result);
+    return result.note;
+  }
+
+  private async updateNoteInTx(id: string, patch: NotePatchInput): Promise<{
+    note: BoardNote;
+    existing: BoardNote;
+    actor: ActorRef | null;
+    patch: NotePatchInput;
+    assignedChanged: boolean;
+    reopened: boolean;
+    closed: boolean;
+    blocked: boolean;
+    statusChanged: boolean;
+    bodyChanged: boolean;
+  }> {
     const existing = await this.getNoteById(id);
     if (!existing) throw new Error(`Note not found: ${id}`);
     const actor = await this.resolveActor(patch);
@@ -2878,7 +3203,8 @@ export class NotesStore {
     const slaChanged = (slaAt || "") !== (existing.slaAt || "");
 
     const callerSnap = await this.callerSnapshot(ownership.callerId);
-    const res = await this.db.query<NoteRow>(
+    patch.scopeGuard?.({ project, tags, audience });
+    const res = await this.db.withTransaction(async (tx) => tx.query<NoteRow>(
       `update board_notes
        set title = $2, body = $3, project = $4, folder = $5, tags = $6,
            audience = $7, kind = $8, status = $9, priority = $10, claimed_by = $11, pinned = $12,
@@ -2888,8 +3214,12 @@ export class NotesStore {
            due_escalated_at = case when $23 then null else due_escalated_at end,
            sla_escalated_at = case when $24 then null else sla_escalated_at end,
            project_id = $26,
-           updated_at = now()
-       where id = $1 and space_id = $25
+           updated_at = now(),
+           version = version + 1
+       where id = $1
+         and space_id = $25
+         and version < 2147483647
+         and ($27::int is null or version = $27)
        returning *`,
       [
         id,
@@ -2918,8 +3248,14 @@ export class NotesStore {
         slaChanged,
         this.spaceId(),
         projectRow?.id ?? null,
+        patch.expectedVersion ?? null,
       ],
-    );
+    ));
+    if (!res.rows[0]) {
+      const current = await this.getNoteById(id);
+      if (!current) throw new Error(`Note not found: ${id}`);
+      throw new VersionConflictError(current, current.version);
+    }
     await this.syncRecordWatchers(id, watchList);
     let note = await this.hydrate(res.rows[0]);
 
@@ -2963,17 +3299,35 @@ export class NotesStore {
         metadata: { due_at: dueAt, sla_at: slaAt },
       });
     }
+    const linkActor = { ...patch, expectedVersion: undefined };
     if (patch.blockedBy) {
-      await this.replaceLinks(note.id, "blocked_by", patch.blockedBy, patch);
+      await this.replaceLinks(note.id, "blocked_by", patch.blockedBy, linkActor);
     }
     if (patch.relatedTo) {
-      await this.replaceLinks(note.id, "related_to", patch.relatedTo, patch);
+      await this.replaceLinks(note.id, "related_to", patch.relatedTo, linkActor);
     }
     if (closed) {
       await this.notifyDependentsOfResolution(note, actor);
     }
     note = (await this.getNoteById(note.id)) ?? note;
 
+    await this.recordChange(note, "updated");
+    return { note, existing, actor, patch, assignedChanged, reopened, closed, blocked, statusChanged, bodyChanged };
+  }
+
+  private routeNoteUpdate(result: {
+    note: BoardNote;
+    existing: BoardNote;
+    actor: ActorRef | null;
+    patch: NotePatchInput;
+    assignedChanged: boolean;
+    reopened: boolean;
+    closed: boolean;
+    blocked: boolean;
+    statusChanged: boolean;
+    bodyChanged: boolean;
+  }): void {
+    const { note, existing, actor, patch, assignedChanged, reopened, closed, blocked, statusChanged, bodyChanged } = result;
     let event: RoutingEvent = "status_changed";
     if (reopened) event = "reopened";
     else if (assignedChanged && existing.assignedToId) event = "reassigned";
@@ -3015,13 +3369,11 @@ export class NotesStore {
         project: note.project,
       });
     }
-    await this.recordChange(note, "updated");
     this.emitChange("board", note.id);
     this.emitChange("record_updated", note.id);
-    return note;
   }
 
-  async appendToNote(id: string, text: string, actor?: MutationActorInput): Promise<BoardNote> {
+  async appendToNote(id: string, text: string, actor?: MutationActorInput & { expectedVersion?: number }): Promise<BoardNote> {
     const existing = await this.getNoteById(id);
     if (!existing) throw new Error(`Note not found: ${id}`);
     const addition = text.trim();
@@ -3051,18 +3403,33 @@ export class NotesStore {
     return { note, created: true };
   }
 
-  async trashNote(id: string, actorInput?: MutationActorInput): Promise<BoardNote> {
+  async trashNote(id: string, actorInput?: MutationActorInput & { expectedVersion?: number }): Promise<BoardNote> {
     const space = this.scopedSpace();
     const res = space
       ? await this.db.query<NoteRow>(
-          "update board_notes set trashed_at = now(), updated_at = now() where id = $1 and space_id = $2 returning *",
-          [id, space],
+          `update board_notes
+              set trashed_at = now(), updated_at = now(), version = version + 1
+            where id = $1
+              and space_id = $2
+              and version < 2147483647
+              and ($3::int is null or version = $3)
+            returning *`,
+          [id, space, actorInput?.expectedVersion ?? null],
         )
       : await this.db.query<NoteRow>(
-          "update board_notes set trashed_at = now(), updated_at = now() where id = $1 returning *",
-          [id],
+          `update board_notes
+              set trashed_at = now(), updated_at = now(), version = version + 1
+            where id = $1
+              and version < 2147483647
+              and ($2::int is null or version = $2)
+            returning *`,
+          [id, actorInput?.expectedVersion ?? null],
         );
-    if (!res.rows[0]) throw new Error(`Note not found: ${id}`);
+    if (!res.rows[0]) {
+      const current = await this.getNoteById(id);
+      if (!current) throw new Error(`Note not found: ${id}`);
+      throw new VersionConflictError(current, current.version);
+    }
     const note = await this.hydrate(res.rows[0]);
     const actor = actorInput ? await this.resolveActor(actorInput) : null;
     await this.recordActivity({
@@ -3077,18 +3444,33 @@ export class NotesStore {
     return note;
   }
 
-  async restoreNote(id: string, actorInput?: MutationActorInput): Promise<BoardNote> {
+  async restoreNote(id: string, actorInput?: MutationActorInput & { expectedVersion?: number }): Promise<BoardNote> {
     const space = this.scopedSpace();
     const res = space
       ? await this.db.query<NoteRow>(
-          "update board_notes set trashed_at = null, updated_at = now() where id = $1 and space_id = $2 returning *",
-          [id, space],
+          `update board_notes
+              set trashed_at = null, updated_at = now(), version = version + 1
+            where id = $1
+              and space_id = $2
+              and version < 2147483647
+              and ($3::int is null or version = $3)
+            returning *`,
+          [id, space, actorInput?.expectedVersion ?? null],
         )
       : await this.db.query<NoteRow>(
-          "update board_notes set trashed_at = null, updated_at = now() where id = $1 returning *",
-          [id],
+          `update board_notes
+              set trashed_at = null, updated_at = now(), version = version + 1
+            where id = $1
+              and version < 2147483647
+              and ($2::int is null or version = $2)
+            returning *`,
+          [id, actorInput?.expectedVersion ?? null],
         );
-    if (!res.rows[0]) throw new Error(`Note not found: ${id}`);
+    if (!res.rows[0]) {
+      const current = await this.getNoteById(id);
+      if (!current) throw new Error(`Note not found: ${id}`);
+      throw new VersionConflictError(current, current.version);
+    }
     const note = await this.hydrate(res.rows[0]);
     const actor = actorInput ? await this.resolveActor(actorInput) : null;
     await this.recordActivity({
@@ -3103,16 +3485,83 @@ export class NotesStore {
     return note;
   }
 
-  async addWatcher(id: string, memberIdOrHandle: string, actor?: MutationActorInput): Promise<BoardNote> {
+  async claimNote(
+    id: string,
+    input: MutationActorInput & { expectedVersion?: number; assignedTo?: string; assignedToId?: string; claimedBy?: string } = {},
+  ): Promise<BoardNote> {
     const existing = await this.getNoteById(id);
     if (!existing) throw new Error(`Note not found: ${id}`);
+    if (input.expectedVersion != null && input.expectedVersion !== existing.version) {
+      throw new VersionConflictError(existing, existing.version);
+    }
+    const actor = await this.resolveActor(input);
+    const claimer = (input.claimedBy || input.actor || actor?.name || actor?.handle || "agent").trim().slice(0, 80);
+    const actorId = actor?.id ?? "";
+    const assignedToId =
+      input.assignedToId !== undefined
+        ? String(input.assignedToId ?? "")
+        : input.assignedTo
+          ? await this.resolveMemberId(input.assignedTo)
+          : actorId;
+    const sameActor =
+      existing.status === "claimed" &&
+      ((existing.claimedBy && (existing.claimedBy === claimer || existing.claimedBy === actor?.handle)) ||
+        (actorId && existing.assignedToId === actorId));
+    if (sameActor) return existing;
+
+    const res = await this.db.query<NoteRow>(
+      `update board_notes
+          set status = 'claimed',
+              claimed_by = $2,
+              assigned_to_id = case when $3 <> '' then $3 else assigned_to_id end,
+              updated_at = now(),
+              version = version + 1
+        where id = $1
+          and trashed_at is null
+          and status <> 'done'
+          and space_id = $6
+          and version < 2147483647
+          and (coalesce(claimed_by, '') = '' or claimed_by = $2 or ($4 <> '' and assigned_to_id = $4))
+          and ($5::int is null or version = $5)
+        returning *`,
+      [id, claimer, assignedToId, actorId, input.expectedVersion ?? null, this.spaceId()],
+    );
+    if (!res.rows[0]) {
+      const current = await this.getNoteById(id);
+      if (!current) throw new Error(`Note not found: ${id}`);
+      throw new VersionConflictError(current, current.version);
+    }
+    let note = await this.hydrate(res.rows[0]);
+    await this.recordActivity({
+      recordId: note.id,
+      kind: "status_changed",
+      actor,
+      summary: `Claimed by ${claimer}`,
+      metadata: { status: note.status, claimed_by: note.claimedBy, assigned_to_id: note.assignedToId },
+    });
+    this.fireRouting({
+      event: existing.assignedToId && existing.assignedToId !== note.assignedToId ? "reassigned" : "assigned",
+      note,
+      actor,
+      noticeEvent: "updated",
+    });
+    await this.recordChange(note, "updated");
+    this.emitChange("board", note.id);
+    this.emitChange("record_updated", note.id);
+    note = (await this.getNoteById(note.id)) ?? note;
+    return note;
+  }
+
+  async addWatcher(id: string, memberIdOrHandle: string, actor?: MutationActorInput & { expectedVersion?: number }): Promise<BoardNote> {
+    const existing = await this.getNoteById(id);
+    if (!existing) throw new ScopeError(NOT_FOUND, 404, -32004);
     const member = await this.findMember(memberIdOrHandle);
-    if (!member) throw new Error(`Directory member not found: ${memberIdOrHandle}`);
+    if (!member) throw new ScopeError(NOT_FOUND, 404, -32004);
     if (existing.watchList.includes(member.id)) return existing;
     return this.updateNote(id, { watchList: [...existing.watchList, member.id], ...actor });
   }
 
-  async removeWatcher(id: string, memberIdOrHandle: string, actor?: MutationActorInput): Promise<BoardNote> {
+  async removeWatcher(id: string, memberIdOrHandle: string, actor?: MutationActorInput & { expectedVersion?: number }): Promise<BoardNote> {
     const existing = await this.getNoteById(id);
     if (!existing) throw new Error(`Note not found: ${id}`);
     const member = await this.findMember(memberIdOrHandle);
@@ -3292,7 +3741,8 @@ export class NotesStore {
     const recordSpace = input.recordId ? await this.recordSpaceId(input.recordId) : null;
     const space = await this.resolveSpace(input.spaceId || recordSpace || this.spaceId());
     const settings = await this.getSettings();
-    const enriched = enrichSpacePayload(input.payload, space, settings.publicUrl, recordSpace ? input.recordId : "");
+    const confined = await this.confineHookPayload(input.payload, space.id, input.recordId, input.targetType, input.targetId, input.route);
+    const enriched = enrichSpacePayload(confined, space, settings.publicUrl, recordSpace === space.id ? input.recordId : "");
     const payload = { ...enriched, delivery_id: id, event_id: eventId };
     await this.db.query(
       `insert into webhook_deliveries
@@ -3989,19 +4439,31 @@ export class NotesStore {
         trashedAt: n.trashedAt || undefined,
         createdAt: n.createdAt,
         updatedAt: n.updatedAt,
+        version: n.version,
       })),
     };
   }
 
-  async importBoard(notesInput: Record<string, unknown>[]): Promise<{ imported: number; updated: number; skipped: number }> {
-    return this.suppressRecordWebhooks.run(true, () => this.importBoardSuppressed(notesInput));
+  async importBoard(notesInput: Record<string, unknown>[]): Promise<{
+    imported: number;
+    updated: number;
+    skipped: number;
+    conflicts: { id: string; current: BoardNote; incoming: Record<string, unknown> }[];
+  }> {
+    return this.suppressRecordWebhooks.run(true, () => this.db.withTransaction(() => this.importBoardInTx(notesInput)));
   }
 
-  private async importBoardSuppressed(notesInput: Record<string, unknown>[]): Promise<{ imported: number; updated: number; skipped: number }> {
+  private async importBoardInTx(notesInput: Record<string, unknown>[]): Promise<{
+    imported: number;
+    updated: number;
+    skipped: number;
+    conflicts: { id: string; current: BoardNote; incoming: Record<string, unknown> }[];
+  }> {
     try {
     let imported = 0;
     let updated = 0;
     let skipped = 0;
+    const conflicts: { id: string; current: BoardNote; incoming: Record<string, unknown> }[] = [];
 
     for (const raw of notesInput) {
       if (!raw || typeof raw !== "object") {
@@ -4040,6 +4502,9 @@ export class NotesStore {
       const updatedRaw = String(raw.updatedAt ?? raw.updated_at ?? "").trim();
       const updatedAt = updatedRaw && !Number.isNaN(Date.parse(updatedRaw)) ? new Date(updatedRaw).toISOString() : createdAt;
 
+      const incomingVersion = Number(raw.version ?? 1);
+      const version =
+        Number.isInteger(incomingVersion) && incomingVersion >= 1 && incomingVersion <= MAX_VERSION ? incomingVersion : 1;
       if (callerId && !(await this.getMemberById(callerId))) throw new Error(`Directory member not found: ${callerId}`);
       if (assignedToId && !(await this.getMemberById(assignedToId))) throw new Error(`Directory member not found: ${assignedToId}`);
       for (const watcher of parseWatchList(watchList)) {
@@ -4053,7 +4518,31 @@ export class NotesStore {
       if (foreign.rows[0]) throw new Error("record id already exists");
       const existing = await this.getNoteById(id);
       if (existing) {
-        if (Date.parse(existing.updatedAt) >= Date.parse(updatedAt)) {
+        const sameContent =
+          existing.title === title &&
+          existing.body === body &&
+          existing.project === project &&
+          existing.folder === folder &&
+          existing.source === source &&
+          existing.tags.join(",") === tags.join(",") &&
+          existing.kind === kind &&
+          existing.audience === audience &&
+          existing.status === status &&
+          existing.priority === priority &&
+          existing.claimedBy === claimedBy &&
+          existing.callerId === callerId &&
+          existing.assignedToId === assignedToId &&
+          serializeWatchList(existing.watchList) === watchList &&
+          existing.groupId === group.id &&
+          existing.pinned === pinned &&
+          (existing.dailyOn || "") === (dailyOn || "") &&
+          (existing.trashedAt || "") === (trashedAt || "");
+        if (version < existing.version || (version === existing.version && sameContent)) {
+          skipped++;
+          continue;
+        }
+        if (version === existing.version && !sameContent) {
+          conflicts.push({ id, current: existing, incoming: raw });
           skipped++;
           continue;
         }
@@ -4062,18 +4551,18 @@ export class NotesStore {
            set title = $2, body = $3, project = $4, folder = $5, source = $6, tags = $7,
                kind = $8, audience = $9, status = $10, priority = $11, claimed_by = $12, pinned = $13,
                daily_on = $14, trashed_at = $15, updated_at = $16, caller_id = $17, assigned_to_id = $18,
-               watch_list = $19, group_id = $20, project_id = $21
-           where id = $1 and space_id = $22`,
-          [id, title, body, project, folder, source, tags.join(","), kind, audience, status, priority, claimedBy, pinned, dailyOn, trashedAt, updatedAt, callerId || null, assignedToId || null, watchList, group.id || null, projectRow?.id ?? null, this.spaceId()],
+               watch_list = $19, group_id = $20, project_id = $21, version = $22
+           where id = $1 and space_id = $23`,
+          [id, title, body, project, folder, source, tags.join(","), kind, audience, status, priority, claimedBy, pinned, dailyOn, trashedAt, updatedAt, callerId || null, assignedToId || null, watchList, group.id || null, projectRow?.id ?? null, version, this.spaceId()],
         );
         await this.syncRecordWatchers(id, parseWatchList(watchList));
         updated++;
       } else {
         await this.db.query(
           `insert into board_notes
-             (id, title, body, project, folder, source, tags, kind, audience, status, priority, claimed_by, pinned, daily_on, trashed_at, created_at, updated_at, caller_id, assigned_to_id, watch_list, group_id, space_id, project_id)
-           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)`,
-          [id, title, body, project, folder, source, tags.join(","), kind, audience, status, priority, claimedBy, pinned, dailyOn, trashedAt, createdAt, updatedAt, callerId || null, assignedToId || null, watchList, group.id || null, this.spaceId(), projectRow?.id ?? null],
+             (id, title, body, project, folder, source, tags, kind, audience, status, priority, claimed_by, pinned, daily_on, trashed_at, created_at, updated_at, caller_id, assigned_to_id, watch_list, group_id, space_id, project_id, version)
+           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)`,
+          [id, title, body, project, folder, source, tags.join(","), kind, audience, status, priority, claimedBy, pinned, dailyOn, trashedAt, createdAt, updatedAt, callerId || null, assignedToId || null, watchList, group.id || null, this.spaceId(), projectRow?.id ?? null, version],
         );
         await this.syncRecordWatchers(id, parseWatchList(watchList));
         imported++;
@@ -4082,7 +4571,7 @@ export class NotesStore {
 
     if (imported || updated) this.emitChange("board");
     await this.emitSpaceCompletion("import.completed", this.spaceId(), { imported, updated, skipped });
-    return { imported, updated, skipped };
+    return { imported, updated, skipped, conflicts };
     } catch (err) {
       this.importFailure(err);
     }
@@ -4142,76 +4631,110 @@ export class NotesStore {
     fromIdOrName: string,
     toIdOrName: string,
     kind: RecordLinkKind | string,
-    actor?: MutationActorInput,
-  ): Promise<RecordLink> {
-    const from = await this.resolveRecord(fromIdOrName);
-    const to = await this.resolveRecord(toIdOrName);
-    const linkKind: RecordLinkKind = kind === "related_to" ? "related_to" : "blocked_by";
-    if (from.id === to.id) throw new Error("A record cannot link to itself");
-    if (linkKind === "blocked_by") {
-      await this.assertNoBlockedByCycle(from.id, to.id);
-    }
-    const existing = await this.db.query<LinkRow>(
-      "select * from record_links where from_id = $1 and to_id = $2 and kind = $3 and space_id = $4 limit 1",
-      [from.id, to.id, linkKind, this.spaceId()],
-    );
-    if (existing.rows[0]) return toLink(existing.rows[0]);
-    if (linkKind === "related_to") {
-      const reverse = await this.db.query<LinkRow>(
+    actor?: MutationActorInput & { expectedVersion?: number; bumpVersion?: boolean },
+  ): Promise<RecordLink & { version: number }> {
+    return this.db.withTransaction(async () => {
+      const from = await this.resolveRecord(fromIdOrName);
+      const to = await this.resolveRecord(toIdOrName);
+      const linkKind: RecordLinkKind = kind === "related_to" ? "related_to" : "blocked_by";
+      if (from.id === to.id) throw new Error("A record cannot link to itself");
+      if (actor?.expectedVersion != null && actor.expectedVersion !== from.version) {
+        throw new VersionConflictError(from, from.version);
+      }
+      if (linkKind === "blocked_by") {
+        await this.assertNoBlockedByCycle(from.id, to.id);
+      }
+      const existing = await this.db.query<LinkRow>(
         "select * from record_links where from_id = $1 and to_id = $2 and kind = $3 and space_id = $4 limit 1",
-        [to.id, from.id, linkKind, this.spaceId()],
+        [from.id, to.id, linkKind, this.spaceId()],
       );
-      if (reverse.rows[0]) return toLink(reverse.rows[0]);
-    }
-    const id = randomUUID();
-    const res = await this.db.query<LinkRow>(
-      `insert into record_links (id, from_id, to_id, kind, space_id)
-       values ($1, $2, $3, $4, $5)
-       returning *`,
-      [id, from.id, to.id, linkKind, this.spaceId()],
-    );
-    const resolvedActor = actor ? await this.resolveActor(actor) : null;
-    await this.recordActivity({
-      recordId: from.id,
-      kind: "linked",
-      actor: resolvedActor,
-      summary:
-        linkKind === "blocked_by"
-          ? `Blocked by "${to.title || "Untitled"}"`
-          : `Related to "${to.title || "Untitled"}"`,
-      metadata: { to_id: to.id, kind: linkKind },
-    });
-    if (linkKind === "related_to") {
+      if (existing.rows[0]) return { ...toLink(existing.rows[0]), version: from.version };
+      if (linkKind === "related_to") {
+        const reverse = await this.db.query<LinkRow>(
+          "select * from record_links where from_id = $1 and to_id = $2 and kind = $3 and space_id = $4 limit 1",
+          [to.id, from.id, linkKind, this.spaceId()],
+        );
+        if (reverse.rows[0]) return { ...toLink(reverse.rows[0]), version: from.version };
+      }
+      let version = from.version;
+      if (actor?.bumpVersion !== false) {
+        version = (await this.bumpNoteVersion(from.id, actor?.expectedVersion)).version;
+      }
+      const id = randomUUID();
+      const res = await this.db.query<LinkRow>(
+        `insert into record_links (id, from_id, to_id, kind, space_id)
+         values ($1, $2, $3, $4, $5)
+         returning *`,
+        [id, from.id, to.id, linkKind, this.spaceId()],
+      );
+      const resolvedActor = actor ? await this.resolveActor(actor) : null;
       await this.recordActivity({
-        recordId: to.id,
+        recordId: from.id,
         kind: "linked",
         actor: resolvedActor,
-        summary: `Related to "${from.title || "Untitled"}"`,
-        metadata: { to_id: from.id, kind: linkKind },
+        summary:
+          linkKind === "blocked_by"
+            ? `Blocked by "${to.title || "Untitled"}"`
+            : `Related to "${to.title || "Untitled"}"`,
+        metadata: { to_id: to.id, kind: linkKind },
       });
-    }
-    this.emitChange("board", from.id);
-    this.emitChange("record_updated", from.id);
-    this.emitChange("record_updated", to.id);
-    return toLink(res.rows[0]);
+      if (linkKind === "related_to") {
+        await this.recordActivity({
+          recordId: to.id,
+          kind: "linked",
+          actor: resolvedActor,
+          summary: `Related to "${from.title || "Untitled"}"`,
+          metadata: { to_id: from.id, kind: linkKind },
+        });
+      }
+      await this.bumpNoteVersion(to.id);
+      this.emitChange("board", from.id);
+      this.emitChange("record_updated", from.id);
+      this.emitChange("record_updated", to.id);
+      return { ...toLink(res.rows[0]), version };
+    });
   }
 
   async unlinkRecords(
     fromIdOrName: string,
     toIdOrName: string,
     kind: RecordLinkKind | string,
-    actor?: MutationActorInput,
-  ): Promise<{ removed: boolean }> {
-    const from = await this.resolveRecord(fromIdOrName);
-    const to = await this.resolveRecord(toIdOrName);
-    const linkKind: RecordLinkKind = kind === "related_to" ? "related_to" : "blocked_by";
-    const res = await this.db.query(
-      `delete from record_links
-       where kind = $3 and ((from_id = $1 and to_id = $2) or ($3 = 'related_to' and from_id = $2 and to_id = $1))`,
-      [from.id, to.id, linkKind],
-    );
-    const removed = (res.rowCount ?? 0) > 0;
-    if (removed) {
+    actor?: MutationActorInput & { expectedVersion?: number; bumpVersion?: boolean },
+  ): Promise<{ removed: boolean; version: number }> {
+    return this.db.withTransaction(async () => {
+      const from = await this.resolveRecord(fromIdOrName);
+      const to = await this.resolveRecord(toIdOrName);
+      const linkKind: RecordLinkKind = kind === "related_to" ? "related_to" : "blocked_by";
+      const existing = await this.db.query<LinkRow>(
+        `select * from record_links
+         where space_id = $4
+           and kind = $3
+           and ((from_id = $1 and to_id = $2) or ($3 = 'related_to' and from_id = $2 and to_id = $1))
+         limit 1`,
+        [from.id, to.id, linkKind, this.spaceId()],
+      );
+      if (actor?.expectedVersion != null && actor.expectedVersion !== from.version) {
+        throw new VersionConflictError(from, from.version);
+      }
+      if (!existing.rows[0]) {
+        return { removed: false, version: from.version };
+      }
+      let version = from.version;
+      if (actor?.bumpVersion !== false) {
+        version = (await this.bumpNoteVersion(from.id, actor?.expectedVersion)).version;
+      } else if (actor?.expectedVersion != null && actor.expectedVersion !== from.version) {
+        throw new VersionConflictError(from, from.version);
+      }
+      await this.bumpNoteVersion(to.id);
+      const res = await this.db.query(
+        `delete from record_links
+         where space_id = $4
+           and kind = $3
+           and ((from_id = $1 and to_id = $2) or ($3 = 'related_to' and from_id = $2 and to_id = $1))`,
+        [from.id, to.id, linkKind, this.spaceId()],
+      );
+      const removed = (res.rowCount ?? 0) > 0;
+      if (!removed) throw new VersionConflictError((await this.getNoteById(from.id)) ?? from, from.version);
       const resolvedActor = actor ? await this.resolveActor(actor) : null;
       await this.recordActivity({
         recordId: from.id,
@@ -4225,8 +4748,28 @@ export class NotesStore {
       });
       this.emitChange("board", from.id);
       this.emitChange("record_updated", from.id);
+      this.emitChange("record_updated", to.id);
+      return { removed, version };
+    });
+  }
+
+  private async bumpNoteVersion(id: string, expectedVersion?: number): Promise<BoardNote> {
+    const res = await this.db.query<NoteRow>(
+      `update board_notes
+          set version = version + 1, updated_at = now()
+        where id = $1
+          and space_id = $3
+          and version < 2147483647
+          and ($2::int is null or version = $2)
+        returning *`,
+      [id, expectedVersion ?? null, this.spaceId()],
+    );
+    if (!res.rows[0]) {
+      const current = await this.getNoteById(id);
+      if (!current) throw new Error(`Note not found: ${id}`);
+      throw new VersionConflictError(current, current.version);
     }
-    return { removed };
+    return this.hydrate(res.rows[0]);
   }
 
   async copyNoteToSpace(id: string, targetSpaceRef: string): Promise<BoardNote> {
@@ -4278,27 +4821,60 @@ export class NotesStore {
       assignedToId?: string;
       status?: string;
       archive?: boolean;
+      expectedVersions?: Record<string, number>;
     } & MutationActorInput,
   ): Promise<BoardNote[]> {
+    const result = await this.bulkUpdateDetailed(ids, patch);
+    return result.updated;
+  }
+
+  async bulkUpdateDetailed(
+    ids: string[],
+    patch: {
+      assignedToId?: string;
+      status?: string;
+      archive?: boolean;
+      expectedVersions?: Record<string, number>;
+    } & MutationActorInput,
+  ): Promise<{ updated: BoardNote[]; results: { id: string; status: "updated" | "conflict"; current?: BoardNote }[] }> {
     const unique = [...new Set(ids.map((id) => id.trim()).filter(Boolean))];
     if (unique.length === 0) throw new Error("At least one record id is required");
     for (const id of unique) {
       if (!(await this.getNoteById(id))) throw new Error(`Note not found: ${id}`);
     }
-    const out: BoardNote[] = [];
-    for (const id of unique) {
-      if (patch.archive) {
-        out.push(await this.trashNote(id, patch));
-        continue;
+    const updated: BoardNote[] = [];
+    const results: { id: string; status: "updated" | "conflict"; current?: BoardNote }[] = [];
+    await this.db.withTransaction(async () => {
+      for (const id of unique) {
+        const expectedVersion = patch.expectedVersions?.[id];
+        if (patch.expectedVersions && expectedVersion == null) {
+          throw new VersionRequiredError();
+        }
+        try {
+          if (patch.archive) {
+            const note = await this.trashNote(id, { ...patch, expectedVersion });
+            updated.push(note);
+            results.push({ id, status: "updated" });
+            continue;
+          }
+          const next: NotePatchInput = { ...patch, expectedVersion };
+          if (patch.status === "claimed" || patch.status === "in_progress") {
+            next.status = "claimed";
+            if (!next.claimedBy) next.claimedBy = "web-ui";
+          }
+          const note = await this.updateNote(id, next);
+          updated.push(note);
+          results.push({ id, status: "updated" });
+        } catch (err) {
+          if (err instanceof VersionConflictError) {
+            results.push({ id, status: "conflict", current: err.current as BoardNote });
+            continue;
+          }
+          throw err;
+        }
       }
-      const next: NotePatchInput = { ...patch };
-      if (patch.status === "claimed" || patch.status === "in_progress") {
-        next.status = "claimed";
-        if (!next.claimedBy) next.claimedBy = "web-ui";
-      }
-      out.push(await this.updateNote(id, next));
-    }
-    return out;
+    });
+    return { updated, results };
   }
 
   async sweepOverdue(now = new Date()): Promise<{ due: number; sla: number; recordIds: string[] }> {
@@ -4311,7 +4887,7 @@ export class NotesStore {
       const slaHit = isSlaBreached(note, now.getTime()) && !note.slaEscalatedAt;
       if (!dueHit && !slaHit) continue;
       if (dueHit) {
-        await this.db.query("update board_notes set due_escalated_at = $2, updated_at = now() where id = $1 and space_id = $3", [
+        await this.db.query("update board_notes set due_escalated_at = $2, updated_at = now(), version = version + 1 where id = $1 and space_id = $3 and version < 2147483647", [
           note.id,
           now.toISOString(),
           this.spaceId(),
@@ -4319,7 +4895,7 @@ export class NotesStore {
         due += 1;
       }
       if (slaHit) {
-        await this.db.query("update board_notes set sla_escalated_at = $2, updated_at = now() where id = $1 and space_id = $3", [
+        await this.db.query("update board_notes set sla_escalated_at = $2, updated_at = now(), version = version + 1 where id = $1 and space_id = $3 and version < 2147483647", [
           note.id,
           now.toISOString(),
           this.spaceId(),
@@ -4415,10 +4991,10 @@ export class NotesStore {
     }
     for (const row of current.rows) {
       const other = row.from_id === recordId ? row.to_id : row.from_id;
-      if (!wanted.has(other)) await this.unlinkRecords(recordId, other, kind, actor);
+      if (!wanted.has(other)) await this.unlinkRecords(recordId, other, kind, { ...actor, bumpVersion: false });
     }
     for (const target of wanted) {
-      await this.linkRecords(recordId, target, kind, actor);
+      await this.linkRecords(recordId, target, kind, { ...actor, bumpVersion: false });
     }
   }
 
@@ -4449,5 +5025,139 @@ export class NotesStore {
       }
       this.emitChange("record_updated", dependent.id);
     }
+  }
+
+  async listLabels(): Promise<{ id: string; name: string; spaceId: string; version: number }[]> {
+    const res = await this.db.query<{ id: string; name: string; space_id: string; version: number }>(
+      "select id, name, space_id, version from labels where space_id = $1 order by name asc",
+      [currentSpaceId()],
+    );
+    return res.rows.map((row) => ({
+      id: row.id,
+      name: row.name,
+      spaceId: row.space_id,
+      version: Number(row.version ?? 1) || 1,
+    }));
+  }
+
+  async createLabel(name: string): Promise<{ id: string; name: string; spaceId: string; version: number }> {
+    const normalized = name.trim().toLowerCase().slice(0, 48);
+    if (!normalized) throw new Error("Label name is required");
+    const spaceId = currentSpaceId();
+    const id = randomUUID();
+    await this.db.query(
+      `insert into labels (id, space_id, name, version) values ($1, $2, $3, 1)
+       on conflict (space_id, name) do nothing`,
+      [id, spaceId, normalized],
+    );
+    const existing = await this.db.query<{ id: string; name: string; space_id: string; version: number }>(
+      "select id, name, space_id, version from labels where space_id = $1 and name = $2 limit 1",
+      [spaceId, normalized],
+    );
+    const row = existing.rows[0];
+    if (!row) throw new Error("Failed to create label");
+    return { id: row.id, name: row.name, spaceId: row.space_id, version: Number(row.version ?? 1) || 1 };
+  }
+
+  async renameLabel(from: string, to: string, expectedVersion?: number): Promise<{ id: string; name: string; version: number }> {
+    const current = from.trim().toLowerCase();
+    const next = to.trim().toLowerCase();
+    if (!current || !next) throw new Error("Label name is required");
+    if (expectedVersion == null) throw new VersionRequiredError();
+    const spaceId = this.spaceId();
+    const existing = await this.db.query<{ id: string; name: string; version: number }>(
+      "select id, name, version from labels where space_id = $1 and name = $2 limit 1",
+      [spaceId, current],
+    );
+    if (!existing.rows[0]) throw new ScopeError(NOT_FOUND, 404, -32004);
+    if (Number(existing.rows[0].version) !== expectedVersion) {
+      throw new VersionConflictError({ id: existing.rows[0].id, name: existing.rows[0].name, version: Number(existing.rows[0].version) }, Number(existing.rows[0].version));
+    }
+    const res = await this.db.query<{ id: string; version: number }>(
+      "update labels set name = $3, version = version + 1, updated_at = now() where space_id = $1 and name = $2 and version = $4 and version < 2147483647 returning id, version",
+      [spaceId, current, next, expectedVersion],
+    );
+    if (!res.rows[0]) {
+      const latest = await this.db.query<{ id: string; name: string; version: number }>(
+        "select id, name, version from labels where space_id = $1 and id = $2 limit 1",
+        [spaceId, existing.rows[0].id],
+      );
+      if (!latest.rows[0]) throw new ScopeError(NOT_FOUND, 404, -32004);
+      throw new VersionConflictError({ id: latest.rows[0].id, name: latest.rows[0].name, version: Number(latest.rows[0].version) }, Number(latest.rows[0].version));
+    }
+    const notes = await this.listAllNotes(true);
+    for (const note of notes) {
+      if (!note.tags.includes(current) && note.audience !== current) continue;
+      const tags = note.tags.map((tag) => (tag === current ? next : tag));
+      await this.updateNote(note.id, { tags, audience: note.audience === current ? next : note.audience });
+    }
+    const keys = await this.db.query<{ id: string; label_names: string }>(
+      "select id, label_names from mcp_keys where space_id = $1",
+      [spaceId],
+    );
+    for (const key of keys.rows) {
+      const names = JSON.parse(key.label_names || "[]") as string[];
+      if (!names.includes(current)) continue;
+      const updated = names.map((name) => (name === current ? next : name));
+      await this.db.query("update mcp_keys set label_names = $2 where id = $1", [key.id, JSON.stringify(updated)]);
+    }
+    return { id: res.rows[0].id, name: next, version: Number(res.rows[0].version) };
+  }
+
+  async deleteLabel(name: string, expectedVersion?: number): Promise<void> {
+    const current = name.trim().toLowerCase();
+    if (expectedVersion == null) throw new VersionRequiredError();
+    const spaceId = this.spaceId();
+    await this.db.withTransaction(async () => {
+      const existing = await this.db.query<{ id: string; name: string; version: number }>(
+        "select id, name, version from labels where space_id = $1 and name = $2 limit 1",
+        [spaceId, current],
+      );
+      if (!existing.rows[0]) throw new ScopeError(NOT_FOUND, 404, -32004);
+      if (Number(existing.rows[0].version) !== expectedVersion) {
+        throw new VersionConflictError({ id: existing.rows[0].id, name: existing.rows[0].name, version: Number(existing.rows[0].version) }, Number(existing.rows[0].version));
+      }
+      const removed = await this.db.query(
+        "delete from labels where space_id = $1 and name = $2 and version = $3",
+        [spaceId, current, expectedVersion],
+      );
+      if ((removed.rowCount ?? 0) === 0) {
+        throw new VersionConflictError({ id: existing.rows[0].id, name: current, version: Number(existing.rows[0].version) }, Number(existing.rows[0].version));
+      }
+      const keys = await this.db.query<{ id: string; label_names: string; restriction_mode: string }>(
+        "select id, label_names, restriction_mode from mcp_keys where space_id = $1",
+        [spaceId],
+      );
+      for (const key of keys.rows) {
+        const names = JSON.parse(key.label_names || "[]") as string[];
+        if (!names.includes(current)) continue;
+        const updated = names.filter((item) => item !== current);
+        const mode = updated.length === 0 ? "deny_all" : key.restriction_mode;
+        await this.db.query(
+          "update mcp_keys set label_names = $2, restriction_mode = $3 where id = $1",
+          [key.id, JSON.stringify(updated), mode],
+        );
+      }
+      const notes = await this.listAllNotes(true);
+      for (const note of notes) {
+        if (!note.tags.includes(current) && note.audience !== current) continue;
+        await this.updateNote(note.id, {
+          tags: note.tags.filter((tag) => tag !== current),
+          audience: note.audience === current ? "" : note.audience,
+        });
+      }
+      const disabled = await this.disableHooksLosingLastLabelFilter(spaceId, current);
+      this.lastLabelDeleteWarning = disabled.warning;
+    });
+  }
+
+  async purgeNote(id: string): Promise<void> {
+    const existing = await this.getNoteById(id);
+    if (!existing) throw new ScopeError(NOT_FOUND, 404, -32004);
+    await this.db.query("delete from record_activities where record_id = $1", [id]);
+    await this.db.query("delete from record_links where from_id = $1 or to_id = $1", [id]);
+    await this.db.query("delete from board_change_log where record_id = $1", [id]);
+    await this.db.query("delete from board_notes where id = $1", [id]);
+    this.emitChange("board", id);
   }
 }

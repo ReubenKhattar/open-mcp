@@ -590,6 +590,57 @@ export const NOTES_MIGRATIONS: DbMigration[] = [
     `,
   },
   {
+    id: "notes_0011_labels",
+    sql: `
+      create table if not exists labels (
+        id text primary key,
+        space_id text not null default 'spc_default',
+        name text not null,
+        version integer not null default 1,
+        created_at timestamptz not null default now(),
+        updated_at timestamptz not null default now()
+      );
+
+      alter table labels add column if not exists version integer not null default 1;
+
+      create unique index if not exists labels_space_name_uidx on labels (space_id, name);
+      create index if not exists labels_space_id_idx on labels (space_id);
+
+      insert into labels (id, space_id, name, version)
+      select md5(coalesce(n.space_id, 'spc_default') || ':' || lower(trim(tag))),
+             coalesce(n.space_id, 'spc_default'),
+             lower(trim(tag)),
+             1
+        from (
+          select space_id, unnest(string_to_array(tags, ',')) as tag
+            from board_notes
+           where coalesce(tags, '') <> ''
+        ) n
+       where trim(tag) <> ''
+      on conflict do nothing;
+    `,
+    down: `
+      delete from labels;
+      drop table if exists labels;
+    `,
+  },
+  {
+    id: "notes_0012_versions_and_dates",
+    sql: `
+      alter table board_notes add column if not exists version integer not null default 1;
+      alter table directory_members add column if not exists version integer not null default 1;
+      alter table assignment_groups add column if not exists version integer not null default 1;
+      alter table projects add column if not exists version integer not null default 1;
+      alter table note_hooks add column if not exists version integer not null default 1;
+      alter table if exists labels add column if not exists version integer not null default 1;
+      alter table if exists spaces add column if not exists version integer not null default 1;
+      alter table board_notes add column if not exists due_on date;
+      alter table board_notes add column if not exists due_date_only boolean not null default false;
+      alter table board_notes add column if not exists sla_on date;
+      alter table board_notes add column if not exists sla_date_only boolean not null default false;
+    `,
+  },
+  {
     id: "notes_0013_webhook_space",
     sql: `
       alter table directory_members add column if not exists webhook_signing_secret_previous_encrypted text not null default '';

@@ -51,6 +51,7 @@ export interface DirectoryMember {
   webhookEvents: RoutingEvent[];
   lanHttpGrandfathered: boolean;
   spaceId: string;
+  version: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -119,6 +120,7 @@ export interface BoardNote {
   slaAt: string;
   dueEscalatedAt: string;
   slaEscalatedAt: string;
+  version: number;
   blockedBy: LinkedRecordRef[];
   blocking: LinkedRecordRef[];
   relatedTo: LinkedRecordRef[];
@@ -168,6 +170,7 @@ export interface ProjectRecord {
   slug: string;
   description: string;
   archivedAt: string | null;
+  version: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -185,6 +188,7 @@ export interface AssignmentGroup {
   lanHttpGrandfathered: boolean;
   spaceId: string;
   members: MemberSummary[];
+  version: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -288,6 +292,7 @@ export interface NoteHookRecord {
   lanHttpGrandfathered: boolean;
   enabled: boolean;
   spaceId: string;
+  version: number;
   updatedAt: string;
 }
 
@@ -336,6 +341,7 @@ export interface ExportedBoardNote {
   trashedAt?: string;
   createdAt: string;
   updatedAt: string;
+  version?: number;
   parentId?: string;
   dueAt?: string;
   slaAt?: string;

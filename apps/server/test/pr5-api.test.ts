@@ -3,6 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createDbClient } from "@open-mcp/core";
 import { createOpenMcpApp, type OpenMcpAppInstance } from "../src/server/app.js";
 import { TEST_ADMIN_PASSWORD, adminHeaders } from "./admin-auth.js";
+import { adminRequest } from "./if-match.js";
 
 describe("PR5 REST API", () => {
   let instance: OpenMcpAppInstance;
@@ -23,11 +24,7 @@ describe("PR5 REST API", () => {
   });
 
   async function json(path: string, init?: RequestInit) {
-    const res = await instance.app.request(`http://127.0.0.1:3000${path}`, {
-      ...init,
-      headers: { ...adminHeaders(), ...(init?.headers ?? {}) },
-    });
-    return { res, body: (await res.json()) as Record<string, unknown> };
+    return adminRequest(instance, path, init);
   }
 
   it("lists activity, binds keys, manages group rosters, and retries deliveries", async () => {
@@ -159,7 +156,7 @@ describe("PR5 REST API", () => {
         jsonrpc: "2.0",
         id: 1,
         method: "tools/call",
-        params: { name: "add_comment", arguments: { id: noteId, comment: "from bound key" } },
+        params: { name: "add_comment", arguments: { id: noteId, comment: "from bound key", expected_version: (note.body.note as { version: number }).version } },
       }),
     });
     expect(mcp.status).toBe(200);

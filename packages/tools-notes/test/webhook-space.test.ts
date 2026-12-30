@@ -329,6 +329,12 @@ describe("Board webhook Space payload, signatures, and queues", () => {
     });
   });
 
+  async function deleteRegisteredLabel(name: string) {
+    const labels = await store.listLabels();
+    const existing = labels.find((item) => item.name === name) ?? (await store.createLabel(name));
+    await store.deleteLabel(name, existing.version);
+  }
+
   it("disables a hook when label delete removes its last include or exclude", async () => {
     const member = await store.createMember({
       name: "Filter Bot",
@@ -337,11 +343,24 @@ describe("Board webhook Space payload, signatures, and queues", () => {
       webhookUrl: "http://127.0.0.1:9/filter",
       webhookLabels: ["urgent"],
     });
-    const result = await store.deleteLabel("urgent");
-    expect(result.disabledHooks).toContain(member.id);
-    expect(result.warning).toMatch(/turned off/);
+    await deleteRegisteredLabel("urgent");
+    expect(store.lastLabelDeleteWarning).toMatch(/turned off/);
     const updated = await store.getMemberById(member.id);
     expect(updated?.webhookEnabled).toBe(false);
+  });
+
+  it("leaves a hook enabled when another filter label remains", async () => {
+    const member = await store.createMember({
+      name: "Two Label Bot",
+      handle: "two-label-bot",
+      kind: "bot",
+      webhookUrl: "http://127.0.0.1:9/two-label",
+      webhookLabels: ["keep-me", "drop-me"],
+    });
+    await deleteRegisteredLabel("drop-me");
+    const updated = await store.getMemberById(member.id);
+    expect(updated?.webhookEnabled).toBe(true);
+    expect(updated?.webhookLabels).toEqual(["keep-me"]);
   });
 
   it("takes one due delivery from each Space in turn", async () => {
@@ -384,38 +403,53 @@ describe("Board webhook Space payload, signatures, and queues", () => {
     }, 20);
   });
 
-  it("delivers one Space before draining another Space's queue", async () => {
+  it("delivers Space B before Space A's second retry", async () => {
     await db.query(
       `insert into spaces (id, name, slug) values ('spc_alpha', 'Alpha', 'alpha'), ('spc_beta', 'Beta', 'beta')
        on conflict (id) do nothing`,
     );
-    await withHookServer(async (port, received) => {
-      const alpha = await store.saveHook({ name: "Alpha order", url: `http://127.0.0.1:${port}/alpha-order` });
-      const beta = await store.saveHook({ name: "Beta order", url: `http://127.0.0.1:${port}/beta-order` });
+    const received: string[] = [];
+    let alphaFails = true;
+    const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+      received.push(req.url ?? "/");
+      const fail = (req.url ?? "").includes("alpha-retry") && alphaFails;
+      res.writeHead(fail ? 500 : 200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: !fail }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const address = server.address();
+    const port = typeof address === "object" && address ? address.port : 0;
+    try {
+      const alpha = await store.saveHook({ name: "Alpha retry", url: `http://127.0.0.1:${port}/alpha-retry` });
+      const beta = await store.saveHook({ name: "Beta retry", url: `http://127.0.0.1:${port}/beta-retry` });
       await db.query("update note_hooks set space_id = 'spc_alpha' where id = $1", [alpha.id]);
       await db.query("update note_hooks set space_id = 'spc_beta' where id = $1", [beta.id]);
-      for (let i = 0; i < 3; i++) {
-        await db.query(
-          `insert into webhook_deliveries
-             (id, event_id, target_type, target_id, target_name, target_url, event, record_id, payload_json,
-              attempt_count, ok, status, route, next_attempt_at, space_id, created_at)
-           values ($1, $2, 'global', $3, 'Alpha order', $4, 'updated', '', '{}', 0, false, 'pending', 'global', now(), 'spc_alpha', now() + ($5 || ' milliseconds')::interval)`,
-          [`order-a-${i}`, `evt-order-a-${i}`, alpha.id, alpha.url, String(i)],
-        );
-      }
       await db.query(
         `insert into webhook_deliveries
            (id, event_id, target_type, target_id, target_name, target_url, event, record_id, payload_json,
             attempt_count, ok, status, route, next_attempt_at, space_id)
-         values ('order-b-0', 'evt-order-b-0', 'global', $1, 'Beta order', $2, 'updated', '', '{}', 0, false, 'pending', 'global', now(), 'spc_beta')`,
+         values ('retry-a-0', 'evt-retry-a-0', 'global', $1, 'Alpha retry', $2, 'updated', '', '{}', 0, false, 'pending', 'global', now(), 'spc_alpha')`,
+        [alpha.id, alpha.url],
+      );
+      await db.query(
+        `insert into webhook_deliveries
+           (id, event_id, target_type, target_id, target_name, target_url, event, record_id, payload_json,
+            attempt_count, ok, status, route, next_attempt_at, space_id)
+         values ('retry-b-0', 'evt-retry-b-0', 'global', $1, 'Beta retry', $2, 'updated', '', '{}', 0, false, 'pending', 'global', now(), 'spc_beta')`,
         [beta.id, beta.url],
       );
-      received.length = 0;
       await store.processDueDeliveries();
-      const paths = received.map((item) => item.path);
-      expect(paths.indexOf("/beta-order")).toBeGreaterThanOrEqual(0);
-      expect(paths.indexOf("/beta-order")).toBeLessThan(paths.lastIndexOf("/alpha-order"));
-    }, 20);
+      alphaFails = false;
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      await store.processDueDeliveries();
+      const betaAt = received.indexOf("/beta-retry");
+      const alphaSecond = received.indexOf("/alpha-retry", received.indexOf("/alpha-retry") + 1);
+      expect(betaAt).toBeGreaterThanOrEqual(0);
+      expect(alphaSecond).toBeGreaterThanOrEqual(0);
+      expect(betaAt).toBeLessThan(alphaSecond);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 
   it("delivers a ping and member.deleted in a non-default Space", async () => {
@@ -440,7 +474,7 @@ describe("Board webhook Space payload, signatures, and queues", () => {
         expect(pingRow.rows[0]?.status).toBe("delivered");
         expect(pingRow.rows[0]?.dead_reason ?? "").not.toBe("space_mismatch");
 
-        await store.deleteMember(member.id, { revokeKeys: false });
+        await store.deleteMember(member.id, { revokeKeys: false, expectedVersion: member.version });
         await store.flushNotifications();
         const deleted = received.filter((item) => item.body.event === "member.deleted");
         expect(deleted.length).toBeGreaterThan(0);
@@ -498,8 +532,8 @@ describe("Board webhook Space payload, signatures, and queues", () => {
     expect(restored.webhookEnabled).toBe(true);
 
     await store.updateMember(member.id, { webhookLabels: ["urgent-reenable"] });
-    const deleted = await store.deleteLabel("urgent-reenable");
-    expect(deleted.disabledHooks).toContain(member.id);
+    await deleteRegisteredLabel("urgent-reenable");
+    expect(store.lastLabelDeleteWarning).toMatch(/turned off/);
     const reenabled = await store.updateMember(member.id, { webhookEnabled: true });
     expect(reenabled.webhookEnabled).toBe(true);
 
@@ -582,7 +616,7 @@ describe("Board webhook Space payload, signatures, and queues", () => {
         webhookLabels: ["shared"],
       }),
     );
-    await store.deleteLabel("shared");
+    await deleteRegisteredLabel("shared");
     const still = await runWithSpace("spc_a", () => store.getMemberById(other.id));
     expect(still?.webhookEnabled).toBe(true);
     expect(still?.webhookLabels).toContain("shared");
@@ -603,6 +637,26 @@ describe("Board webhook Space payload, signatures, and queues", () => {
       await store.flushNotifications();
       const spaces = received.filter((item) => item.body.event === "restore.completed").map((item) => item.body.space_id);
       expect(spaces).toEqual(expect.arrayContaining(["spc_a", "spc_b"]));
+    });
+  });
+
+  it("does not deliver a record that misses a hook filter, and keeps unmatched related ids out of the payload", async () => {
+    await withHookServer(async (port, received) => {
+      await store.saveHook({
+        name: "Alfred only",
+        url: `http://127.0.0.1:${port}/alfred-only`,
+        webhookLabels: ["for:alfred"],
+      });
+      received.length = 0;
+      const skipped = await store.createNote({ title: "No alfred label", kind: "task", tags: ["watchdog"] });
+      await store.flushNotifications();
+      expect(received.filter((item) => item.body.id === skipped.id || (item.body.record as { id?: string } | undefined)?.id === skipped.id)).toHaveLength(0);
+
+      const matched = await store.createNote({ title: "Alfred card", kind: "task", tags: ["for:alfred"] });
+      await store.flushNotifications();
+      const hit = received.find((item) => item.body.id === matched.id || (item.body.record as { id?: string } | undefined)?.id === matched.id);
+      expect(hit).toBeTruthy();
+      expect(JSON.stringify(hit?.body ?? {})).toContain("Alfred card");
     });
   });
 
