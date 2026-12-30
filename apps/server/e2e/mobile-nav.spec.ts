@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { signInBoard, startServer } from "./helpers";
+import { finishFreshFirstRun, signInBoard, startServer } from "./helpers";
 
 test("phone bottom bar opens Work, Members, Connect, and Settings", async ({ page, baseURL }) => {
   await signInBoard(page, baseURL!);
@@ -23,6 +23,7 @@ test("phone bottom bar stays usable with the insecure banner", async ({ page }) 
   try {
     await page.goto("http://127.0.0.1:3463/#/work");
     await expect(page.locator(".insecure-admin-banner")).toBeVisible();
+    await finishFreshFirstRun(page);
     await expect(page.locator(".bottom-tab-bar")).toBeVisible();
     await page.locator(".bottom-tab-bar").getByRole("button", { name: "Connect" }).tap();
     await expect(page.getByRole("heading", { name: "Connect" }).first()).toBeVisible();

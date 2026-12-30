@@ -72,10 +72,13 @@ test("locked page, login, and insecure admin banner", async ({ page, baseURL }) 
 
     await page.goto("http://127.0.0.1:3462/");
     await expect(page.locator(".insecure-admin-banner")).toBeVisible();
+    await expect(page.getByRole("heading", { name: /First run|Work|Sign In/ }).first()).toBeVisible();
     await applyTheme(page, "light");
-    await page.locator(".insecure-admin-banner").screenshot({ path: "/opt/cursor/artifacts/admin-insecure-banner-light.png" });
+    await expect(page.locator(".insecure-admin-banner")).toBeVisible();
+    await page.screenshot({ path: "/opt/cursor/artifacts/admin-insecure-banner-light.png" });
     await applyTheme(page, "dark");
-    await page.locator(".insecure-admin-banner").screenshot({ path: "/opt/cursor/artifacts/admin-insecure-banner-dark.png" });
+    await expect(page.locator(".insecure-admin-banner")).toBeVisible();
+    await page.screenshot({ path: "/opt/cursor/artifacts/admin-insecure-banner-dark.png" });
   } finally {
     locked.kill("SIGTERM");
     insecure.kill("SIGTERM");

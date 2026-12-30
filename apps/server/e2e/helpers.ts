@@ -216,6 +216,23 @@ export async function signInBoard(page: Page, baseURL: string) {
   await signInUi(page, baseURL);
 }
 
+export async function finishFreshFirstRun(page: Page, password = "fresh-install-password") {
+  await expect(page.getByRole("heading", { name: /First run|Work/ }).first()).toBeVisible();
+  if (!(await page.getByRole("heading", { name: "First run" }).isVisible().catch(() => false))) return;
+  const passwordField = page.getByLabel("New admin password");
+  if (await passwordField.isVisible().catch(() => false)) {
+    await passwordField.fill(password);
+    await page.getByLabel("Confirm admin password").fill(password);
+    await page.getByLabel(/OPEN_MCP_HOOK_KEY/).check();
+    await page.getByRole("button", { name: "Continue" }).click();
+  }
+  const skip = page.getByRole("button", { name: "Skip" });
+  await expect(skip).toBeVisible();
+  await skip.click();
+  await expect(page.getByRole("heading", { name: "Work" }).first()).toBeVisible();
+  await expect(page.locator(".bottom-tab-bar, .desktop-sidebar").first()).toBeVisible();
+}
+
 export async function openArea(page: Page, area: "Work" | "Members" | "Connect" | "Settings") {
   const phoneTab = page.locator(".bottom-tab-bar").getByRole("button", { name: area });
   if (await phoneTab.isVisible().catch(() => false)) {

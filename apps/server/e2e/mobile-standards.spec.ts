@@ -7,6 +7,7 @@ import {
   assertNoHorizontalOverflow,
   assertTapTarget,
   expectFieldAttrs,
+  finishFreshFirstRun,
   isPhoneProject,
   openArea,
   signInBoard,
@@ -266,6 +267,7 @@ test("insecure banner stays compact on a phone and offers a 44px password button
   const server = await startServer(3471, { OPEN_MCP_INSECURE_OPEN_ADMIN: "1", ADMIN_PASSWORD: "" });
   try {
     await page.goto("http://127.0.0.1:3471/#/work");
+    await finishFreshFirstRun(page);
     const banner = page.locator(".insecure-admin-banner");
     await expect(banner).toBeVisible();
     await expect(banner).toContainText("Admin is open without a password.");
