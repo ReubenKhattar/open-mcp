@@ -45,17 +45,21 @@ import {
   createNotesToolModule,
   NOTES_MIGRATIONS,
   NotesStore,
+  parseVersionValue,
   applyCreateDefaults,
   assertMoveAllowed,
   assertNoteVisible,
   noteVisible,
+  redactConflictPayload,
   redactNoteGraph,
   redactVisibleNotes,
   visibleNoteIds,
+  isVersionConflictError,
 } from "@open-mcp/tools-notes";
 import { AdminAuthLimiter, adminClientIp, socketRemoteAddress } from "./admin-rate-limit.js";
 import { loadConfig, type ServerConfig } from "./config.js";
 import { ChangeBus } from "./events.js";
+import { expectedVersionFrom, setEtag, storeError, versionConflict, versionRequired } from "./versions.js";
 import {
   allowedOriginForHost,
   buildAllowedOrigins,
@@ -308,6 +312,32 @@ export async function createOpenMcpApp(
 
   function notFound(c: Parameters<Parameters<Hono["use"]>[1]>[0]) {
     return c.json({ error: "not_found", code: "not_found" }, 404);
+  }
+
+  async function noteInSpace(id: string) {
+    return notesStore.getNoteById(id);
+  }
+
+  async function foreignNoteRefs(body: Record<string, unknown>): Promise<boolean> {
+    const refs = [
+      body.assignedToId ?? body.assigned_to_id,
+      body.assignedTo ?? body.assigned_to,
+      body.callerId ?? body.caller_id,
+      body.caller,
+    ]
+      .map((value) => (value == null ? "" : String(value).trim()))
+      .filter(Boolean);
+    const watch = body.watchList ?? body.watch_list;
+    if (Array.isArray(watch)) refs.push(...watch.map((value) => String(value).trim()).filter(Boolean));
+    for (const ref of refs) {
+      if (!(await notesStore.findMember(ref))) return true;
+    }
+    const claimed = body.claimedBy ?? body.claimed_by;
+    if (claimed != null && String(claimed).trim()) {
+      const value = String(claimed).trim();
+      if (!(await notesStore.findMember(value)) && (await notesStore.memberExistsAnywhere(value))) return true;
+    }
+    return false;
   }
 
   function routeError(
@@ -941,6 +971,27 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
     return true;
   }
 
+  async function redactConflictForRequest(c: { get: (key: string) => unknown }, current: unknown) {
+    const key = (c as unknown as { get: (k: string) => unknown }).get("apiKey") as Parameters<typeof keyScopeOf>[0];
+    if (!key) return current;
+    const scope = keyScopeOf(key);
+    const projects = await notesStore.listProjects(true);
+    const all = await notesStore.listAllNotes(true);
+    return redactConflictPayload(current, scope, projects, all);
+  }
+
+  async function scopedStoreError(
+    c: Parameters<typeof storeError>[0],
+    err: unknown,
+    fallback: string,
+    status: 400 | 404 = 400,
+  ) {
+    if (isVersionConflictError(err)) {
+      return versionConflict(c, await redactConflictForRequest(c, err.current));
+    }
+    return storeError(c, err, fallback, status);
+  }
+
   async function scopedNote(c: { get: (key: string) => unknown }, note: Awaited<ReturnType<NotesStore["getNoteById"]>>) {
     if (!note) return note;
     const key = (c as unknown as { get: (k: string) => unknown }).get("apiKey") as Parameters<typeof keyScopeOf>[0];
@@ -1152,6 +1203,7 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       const existing = await visibleNote(c, id);
       if (!existing) return notFound(c);
       const body = (await c.req.json()) as Record<string, unknown>;
+      if (await foreignNoteRefs(body)) return notFound(c);
       const scope = keyScopeOf((c as unknown as { get: (k: string) => unknown }).get("apiKey") as Parameters<typeof keyScopeOf>[0]);
       const projects = await notesStore.listProjects(true);
       const parentRef = body.parentId !== undefined || body.parent_id !== undefined ? String(body.parentId ?? body.parent_id ?? "") : "";
@@ -1162,7 +1214,10 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
         ? (Array.isArray(body.blockedBy) ? body.blockedBy.map(String) : Array.isArray(body.blocked_by) ? body.blocked_by.map(String) : [])
         : [];
       if (!(await requireVisibleRefs(c, [parentRef, ...relatedRefs, ...blockedRefs]))) return notFound(c);
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
       const note = await notesStore.updateNote(id, {
+        expectedVersion,
         scopeGuard: scope ? (next) => assertMoveAllowed(scope, next, projects) : undefined,
         ...(body.title !== undefined ? { title: String(body.title) } : {}),
         ...(body.body !== undefined ? { body: String(body.body) } : {}),
@@ -1224,9 +1279,10 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
         actor: body.actor ? String(body.actor) : undefined,
         actorHandle: body.actorHandle ? String(body.actorHandle) : body.actor_handle ? String(body.actor_handle) : undefined,
       });
+      setEtag(c, note.version);
       return c.json({ note: await scopedNote(c, note) });
     } catch (err) {
-      return routeError(c, err, "Failed to update note");
+      return scopedStoreError(c, err, "Failed to update note");
     }
   });
 
@@ -1235,13 +1291,17 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       const existing = await visibleNote(c, c.req.param("id"));
       if (!existing) return notFound(c);
       const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!(await noteInSpace(c.req.param("id")))) return notFound(c);
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
       const note = await notesStore.trashNote(c.req.param("id"), {
+        expectedVersion,
         actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
         actor: body.actor ? String(body.actor) : undefined,
       });
       return c.json({ note: await scopedNote(c, note) });
     } catch (err) {
-      return routeError(c, err, "Not found", 404);
+      return scopedStoreError(c, err, "Not found", 404);
     }
   });
 
@@ -1250,13 +1310,17 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       const existing = await visibleNote(c, c.req.param("id"));
       if (!existing) return notFound(c);
       const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!(await noteInSpace(c.req.param("id")))) return notFound(c);
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
       const note = await notesStore.restoreNote(c.req.param("id"), {
+        expectedVersion,
         actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
         actor: body.actor ? String(body.actor) : undefined,
       });
       return c.json({ note: await scopedNote(c, note) });
     } catch (err) {
-      return routeError(c, err, "Not found", 404);
+      return scopedStoreError(c, err, "Not found", 404);
     }
   });
 
@@ -1286,25 +1350,47 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
   app.post("/api/board/bulk", async (c) => {
     try {
       const body = (await c.req.json()) as Record<string, unknown>;
-      const ids = Array.isArray(body.ids) ? body.ids.map(String) : [];
-      const visibleIds: string[] = [];
+      const ids = Array.isArray(body.ids) ? body.ids.map((id) => String(id).trim()).filter(Boolean) : [];
       for (const id of ids) {
-        const note = await visibleNote(c, id);
-        if (!note) return notFound(c);
-        visibleIds.push(id);
+        if (!(await visibleNote(c, id))) return notFound(c);
       }
-      const notes = await notesStore.bulkUpdate(visibleIds, {
+      const rawVersions =
+        body.expected_versions && typeof body.expected_versions === "object" && !Array.isArray(body.expected_versions)
+          ? (body.expected_versions as Record<string, unknown>)
+          : body.expectedVersions && typeof body.expectedVersions === "object" && !Array.isArray(body.expectedVersions)
+            ? (body.expectedVersions as Record<string, unknown>)
+            : null;
+      if (!rawVersions) return versionRequired(c);
+      const versionById = new Map<string, unknown>();
+      for (const [key, value] of Object.entries(rawVersions)) versionById.set(key.trim(), value);
+      const expectedVersions: Record<string, number> = {};
+      for (const id of ids) {
+        if (!versionById.has(id)) return versionRequired(c);
+        const raw = versionById.get(id);
+        if (raw === undefined || raw === null || raw === "") return versionRequired(c);
+        const version = parseVersionValue(raw);
+        if (version == null) {
+          return c.json({ error: "expected_versions values must be integers from 1 to 2147483647.", code: "invalid_version" }, 400);
+        }
+        expectedVersions[id] = version;
+      }
+      const result = await notesStore.bulkUpdateDetailed(ids, {
         assignedToId: body.assignedToId !== undefined ? String(body.assignedToId ?? "") : body.assigned_to_id !== undefined ? String(body.assigned_to_id ?? "") : undefined,
         status: body.status ? String(body.status) : undefined,
         archive: Boolean(body.archive),
+        expectedVersions,
         actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
         actor: body.actor ? String(body.actor) : undefined,
       });
       const redacted = [];
-      for (const note of notes) redacted.push(await scopedNote(c, note));
-      return c.json({ notes: redacted });
+      for (const note of result.updated) redacted.push(await scopedNote(c, note));
+      const results = [];
+      for (const item of result.results) {
+        results.push(item.current ? { ...item, current: await redactConflictForRequest(c, item.current) } : item);
+      }
+      return c.json({ notes: redacted, results });
     } catch (err) {
-      return routeError(c, err, "Bulk update failed");
+      return scopedStoreError(c, err, "Bulk update failed");
     }
   });
 
@@ -1333,6 +1419,7 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
     try {
       const note = await visibleNote(c, c.req.param("id"));
       if (!note) return notFound(c);
+      setEtag(c, note.version);
       const activity = await notesStore.listActivity(c.req.param("id"));
       return c.json({ activity });
     } catch (err) {
@@ -1345,6 +1432,7 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
     if (!visible) return notFound(c);
     try {
       const listed = await notesStore.listRecordLinks(c.req.param("id"));
+      setEtag(c, listed.record.version);
       const scope = keyScopeOf((c as unknown as { get: (k: string) => unknown }).get("apiKey") as Parameters<typeof keyScopeOf>[0]);
       if (!scope) return c.json(listed);
       const projects = await notesStore.listProjects(true);
@@ -1368,6 +1456,7 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
     try {
       const parent = await visibleNote(c, c.req.param("id"));
       if (!parent) return notFound(c);
+      setEtag(c, parent.version);
       const scope = keyScopeOf((c as unknown as { get: (k: string) => unknown }).get("apiKey") as Parameters<typeof keyScopeOf>[0]);
       const projects = await notesStore.listProjects(true);
       const notes = (await notesStore.listSubtasks(c.req.param("id"))).filter((note) => noteVisible(note, scope, projects));
@@ -1382,18 +1471,22 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       const body = (await c.req.json()) as Record<string, unknown>;
       const toId = String(body.toId ?? body.to_id ?? body.target ?? "");
       if (!(await visibleNote(c, c.req.param("id"))) || !(await visibleNote(c, toId))) return notFound(c);
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
       const link = await notesStore.linkRecords(
         c.req.param("id"),
         String(body.toId ?? body.to_id ?? body.target ?? ""),
         String(body.kind ?? "blocked_by"),
         {
+          expectedVersion,
           actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
           actor: body.actor ? String(body.actor) : undefined,
         },
       );
-      return c.json({ link }, 201);
+      setEtag(c, link.version);
+      return c.json({ link, version: link.version }, 201);
     } catch (err) {
-      return routeError(c, err, "Failed to link records");
+      return scopedStoreError(c, err, "Failed to link records");
     }
   });
 
@@ -1402,18 +1495,22 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       const body = (await c.req.json()) as Record<string, unknown>;
       const toId = String(body.toId ?? body.to_id ?? body.target ?? "");
       if (!(await visibleNote(c, c.req.param("id"))) || !(await visibleNote(c, toId))) return notFound(c);
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
       const result = await notesStore.unlinkRecords(
         c.req.param("id"),
         String(body.toId ?? body.to_id ?? body.target ?? ""),
         String(body.kind ?? "blocked_by"),
         {
+          expectedVersion,
           actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
           actor: body.actor ? String(body.actor) : undefined,
         },
       );
+      setEtag(c, result.version);
       return c.json(result);
     } catch (err) {
-      return routeError(c, err, "Failed to unlink records");
+      return scopedStoreError(c, err, "Failed to unlink records");
     }
   });
 
@@ -1429,6 +1526,7 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
   app.get("/api/board/:id", async (c) => {
     const note = await visibleNote(c, c.req.param("id"));
     if (!note) return c.json({ error: "not_found", code: "not_found" }, 404);
+    setEtag(c, note.version);
     const scope = keyScopeOf((c as unknown as { get: (k: string) => unknown }).get("apiKey") as Parameters<typeof keyScopeOf>[0]);
     if (!scope) return c.json({ note });
     const projects = await notesStore.listProjects(true);
@@ -1441,7 +1539,11 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       const existing = await visibleNote(c, c.req.param("id"));
       if (!existing) return notFound(c);
       const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!(await noteInSpace(c.req.param("id")))) return notFound(c);
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
       const note = await notesStore.updateNote(c.req.param("id"), {
+        expectedVersion,
         status: "open",
         claimedBy: "",
         actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
@@ -1449,7 +1551,7 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       });
       return c.json({ note: await scopedNote(c, note) });
     } catch (err) {
-      return routeError(c, err, "Not found", 404);
+      return scopedStoreError(c, err, "Not found", 404);
     }
   });
 
@@ -1458,13 +1560,17 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       const existing = await visibleNote(c, c.req.param("id"));
       if (!existing) return notFound(c);
       const body = (await c.req.json()) as Record<string, unknown>;
+      if (!(await noteInSpace(c.req.param("id")))) return notFound(c);
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
       const note = await notesStore.appendToNote(c.req.param("id"), String(body.comment ?? body.text ?? ""), {
+        expectedVersion,
         actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
         actor: body.actor ? String(body.actor) : undefined,
       });
       return c.json({ note: await scopedNote(c, note) });
     } catch (err) {
-      return routeError(c, err, "Failed to add comment");
+      return scopedStoreError(c, err, "Failed to add comment");
     }
   });
 
@@ -1475,6 +1581,7 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
     try {
       const body = (await c.req.json()) as Record<string, unknown>;
       notesStore.lastGeneratedSigningSecret = "";
+      const expectedVersion = expectedVersionFrom(c, body);
       const member = await notesStore.createMember({
         name: String(body.name ?? ""),
         handle: body.handle ? String(body.handle) : undefined,
@@ -1491,20 +1598,25 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
             ? body.webhook_events.map(String)
             : undefined,
         upsert: body.upsert !== false,
+        expectedVersion: expectedVersion ?? undefined,
       });
       const signingSecret = notesStore.lastGeneratedSigningSecret || undefined;
       notesStore.lastGeneratedSigningSecret = "";
       return c.json({ member, ...(signingSecret ? { signingSecret } : {}) }, 201);
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Failed to save directory member" }, 400);
+      return scopedStoreError(c, err, "Failed to save directory member");
     }
   });
 
   app.patch("/api/directory/:id", async (c) => {
     try {
       const body = (await c.req.json()) as Record<string, unknown>;
+      if (!(await notesStore.findMember(c.req.param("id")))) return notFound(c);
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
       notesStore.lastGeneratedSigningSecret = "";
       const member = await notesStore.updateMember(c.req.param("id"), {
+        expectedVersion,
         ...(body.name !== undefined ? { name: String(body.name) } : {}),
         ...(body.handle !== undefined ? { handle: String(body.handle) } : {}),
         ...(body.kind !== undefined ? { kind: String(body.kind) } : {}),
@@ -1530,40 +1642,48 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       notesStore.lastGeneratedSigningSecret = "";
       return c.json({ member, ...(signingSecret ? { signingSecret } : {}) });
     } catch (err) {
-      const message = err instanceof Error ? err.message : "Failed to update member";
-      if (/not found/i.test(message)) return c.json({ error: "not_found", code: "not_found" }, 404);
-      return c.json({ error: message }, 400);
+      return scopedStoreError(c, err, "Failed to update directory member");
     }
   });
 
   app.get("/api/directory/:id/delete-preview", async (c) => {
     const preview = await notesStore.previewDeleteMember(c.req.param("id"));
     if (!preview) return c.json({ error: "not_found", code: "not_found" }, 404);
+    setEtag(c, preview.member.version);
     return c.json({ preview });
   });
 
   app.delete("/api/directory/:id", async (c) => {
-    const query = (c.req.query("revoke_keys") ?? "").trim().toLowerCase();
-    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
-    const bodyFlag = body.revoke_keys ?? body.revokeKeys;
-    const revokeKeys = query
-      ? !(query === "false" || query === "0" || query === "no")
-      : bodyFlag === undefined
-        ? true
-        : !(bodyFlag === false || bodyFlag === "false" || bodyFlag === 0 || bodyFlag === "0");
-    const deleted = await notesStore.deleteMember(c.req.param("id"), {
-      revokeKeys,
-      actor: {
-        actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
-        actor: body.actor ? String(body.actor) : undefined,
-      },
-    });
-    if (!deleted) return c.json({ error: "not_found", code: "not_found" }, 404);
-    return c.json({
-      deleted: deleted.member,
-      revokeKeys: deleted.revokeKeys,
-      preview: deleted.preview,
-    });
+    try {
+      const query = (c.req.query("revoke_keys") ?? "").trim().toLowerCase();
+      const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+      const existing = await notesStore.findMember(c.req.param("id"));
+      if (!existing) return notFound(c);
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
+      const bodyFlag = body.revoke_keys ?? body.revokeKeys;
+      const revokeKeys = query
+        ? !(query === "false" || query === "0" || query === "no")
+        : bodyFlag === undefined
+          ? true
+          : !(bodyFlag === false || bodyFlag === "false" || bodyFlag === 0 || bodyFlag === "0");
+      const deleted = await notesStore.deleteMember(c.req.param("id"), {
+        revokeKeys,
+        expectedVersion,
+        actor: {
+          actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
+          actor: body.actor ? String(body.actor) : undefined,
+        },
+      });
+      if (!deleted) return notFound(c);
+      return c.json({
+        deleted: deleted.member,
+        revokeKeys: deleted.revokeKeys,
+        preview: deleted.preview,
+      });
+    } catch (err) {
+      return scopedStoreError(c, err, "Failed to delete directory member", 404);
+    }
   });
 
   app.post("/api/directory/:id/test-webhook", async (c) => {
@@ -1636,6 +1756,7 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
 
   app.patch("/api/groups/:id", async (c) => {
     try {
+      if (!(await notesStore.getGroup(c.req.param("id")))) return notFound(c);
       const body = (await c.req.json()) as {
         name?: string;
         description?: string;
@@ -1644,25 +1765,39 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
         webhookSigningSecret?: string | null;
         generateSigningSecret?: boolean;
         webhookLabels?: string[];
-      };
+      } & Record<string, unknown>;
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
       notesStore.lastGeneratedSigningSecret = "";
-      const group = await notesStore.updateGroup(c.req.param("id"), body);
+      const group = await notesStore.updateGroup(c.req.param("id"), { ...body, expectedVersion });
       const signingSecret = notesStore.lastGeneratedSigningSecret || undefined;
       notesStore.lastGeneratedSigningSecret = "";
       return c.json({ group, ...(signingSecret ? { signingSecret } : {}) });
     } catch (err) {
-      return routeError(c, err, "Failed to update group");
+      return scopedStoreError(c, err, "Failed to update group");
     }
   });
 
   app.delete("/api/groups/:id", async (c) => {
-    const deleted = await notesStore.deleteGroup(c.req.param("id"));
-    if (!deleted) return c.json({ error: "not_found", code: "not_found" }, 404);
-    return c.json({ deleted });
+    try {
+      const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+      const existing = await notesStore.getGroup(c.req.param("id"));
+      if (!existing) return notFound(c);
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
+      const deleted = await notesStore.deleteGroup(c.req.param("id"), expectedVersion);
+      if (!deleted) return notFound(c);
+      return c.json({ deleted });
+    } catch (err) {
+      return scopedStoreError(c, err, "Failed to delete group", 404);
+    }
   });
 
   app.get("/api/groups/:id/members", async (c) => {
     try {
+      const group = await notesStore.getGroup(c.req.param("id"));
+      if (!group) return notFound(c);
+      setEtag(c, group.version);
       const members = await notesStore.listGroupMembers(c.req.param("id"));
       return c.json({ members });
     } catch (err) {
@@ -1672,23 +1807,38 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
 
   app.post("/api/groups/:id/members", async (c) => {
     try {
-      const body = (await c.req.json()) as { member?: string; memberId?: string; member_id?: string };
+      const body = (await c.req.json()) as { member?: string; memberId?: string; member_id?: string } & Record<string, unknown>;
+      if (!(await notesStore.getGroup(c.req.param("id")))) return notFound(c);
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
+      const before = await notesStore.getGroup(c.req.param("id"));
       const members = await notesStore.addGroupMember(
         c.req.param("id"),
         String(body.member ?? body.memberId ?? body.member_id ?? ""),
+        expectedVersion,
       );
-      return c.json({ members }, 201);
+      const after = await notesStore.getGroup(c.req.param("id"));
+      if (!after) return notFound(c);
+      setEtag(c, after.version);
+      return c.json({ members, version: after.version }, after.version === before?.version ? 200 : 201);
     } catch (err) {
-      return routeError(c, err, "Failed to add group member");
+      return scopedStoreError(c, err, "Failed to add group member");
     }
   });
 
   app.delete("/api/groups/:id/members/:memberId", async (c) => {
     try {
-      const members = await notesStore.removeGroupMember(c.req.param("id"), c.req.param("memberId"));
-      return c.json({ members });
+      const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!(await notesStore.getGroup(c.req.param("id")))) return notFound(c);
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
+      const members = await notesStore.removeGroupMember(c.req.param("id"), c.req.param("memberId"), expectedVersion);
+      const group = await notesStore.getGroup(c.req.param("id"));
+      if (!group) return notFound(c);
+      setEtag(c, group.version);
+      return c.json({ members, version: group.version });
     } catch (err) {
-      return routeError(c, err, "Failed to remove group member");
+      return scopedStoreError(c, err, "Failed to remove group member");
     }
   });
 
@@ -1730,21 +1880,33 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
   });
 
   app.post("/api/projects/:id/archive", async (c) => {
-    const project = await notesStore.archiveProject(c.req.param("id"));
-    if (!project) return c.json({ error: "not_found", code: "not_found" }, 404);
-    return c.json({ project });
+    try {
+      const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!(await notesStore.findProject(c.req.param("id")))) return notFound(c);
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
+      const project = await notesStore.archiveProject(c.req.param("id"), expectedVersion);
+      if (!project) return c.json({ error: "not_found", code: "not_found" }, 404);
+      return c.json({ project });
+    } catch (err) {
+      return scopedStoreError(c, err, "Failed to archive project", 404);
+    }
   });
 
   app.patch("/api/projects/:id", async (c) => {
     try {
-      const body = (await c.req.json()) as { name?: string; description?: string };
+      const body = (await c.req.json()) as { name?: string; description?: string } & Record<string, unknown>;
+      if (!(await notesStore.findProject(c.req.param("id")))) return notFound(c);
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
       const project = await notesStore.updateProject(c.req.param("id"), {
+        expectedVersion,
         ...(body.name !== undefined ? { name: String(body.name) } : {}),
         ...(body.description !== undefined ? { description: String(body.description) } : {}),
       });
       return c.json({ project });
     } catch (err) {
-      return routeError(c, err, "Failed to update project");
+      return scopedStoreError(c, err, "Failed to update project");
     }
   });
 
@@ -1910,7 +2072,10 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
         webhookLabels?: string[];
         webhook_labels?: string[];
         environment?: "preview" | "production" | "all";
-      };
+      } & Record<string, unknown>;
+      if (body.id && !(await notesStore.listHooks()).some((hook) => hook.id === body.id)) return notFound(c);
+      const expectedVersion = body.id ? expectedVersionFrom(c, body) : null;
+      if (body.id && expectedVersion == null) return versionRequired(c);
       notesStore.lastGeneratedSigningSecret = "";
       const hook = await notesStore.saveHook({
         id: body.id,
@@ -1925,19 +2090,29 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
             ? body.webhook_labels.map(String)
             : undefined,
         environment: body.environment ?? "all",
+        expectedVersion: expectedVersion ?? undefined,
       });
       const signingSecret = notesStore.lastGeneratedSigningSecret || undefined;
       notesStore.lastGeneratedSigningSecret = "";
       return c.json({ hook, ...(signingSecret ? { signingSecret } : {}) }, 201);
     } catch (err) {
-      return routeError(c, err, "Failed to save webhook");
+      return scopedStoreError(c, err, "Failed to save webhook");
     }
   });
 
   app.delete("/api/hooks/:id", async (c) => {
-    const ok = await notesStore.deleteHook(c.req.param("id"));
-    if (!ok) return c.json({ error: "not_found", code: "not_found" }, 404);
-    return c.json({ ok: true });
+    try {
+      const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+      const existing = (await notesStore.listHooks()).find((hook) => hook.id === c.req.param("id"));
+      if (!existing) return notFound(c);
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
+      const ok = await notesStore.deleteHook(c.req.param("id"), expectedVersion);
+      if (!ok) return notFound(c);
+      return c.json({ ok: true });
+    } catch (err) {
+      return scopedStoreError(c, err, "Failed to delete webhook", 404);
+    }
   });
 
   app.post("/api/hooks/:id/test", async (c) => {
@@ -2003,20 +2178,32 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
 
   app.patch("/api/labels/:name", async (c) => {
     try {
-      const body = (await c.req.json()) as { name?: string };
-      const label = await notesStore.renameLabel(c.req.param("name"), String(body.name ?? ""));
+      const body = (await c.req.json()) as Record<string, unknown>;
+      const labels = await notesStore.listLabels();
+      const name = decodeURIComponent(c.req.param("name")).trim().toLowerCase();
+      if (!labels.some((item) => item.name === name)) return notFound(c);
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
+      const label = await notesStore.renameLabel(name, String(body.name ?? ""), expectedVersion);
+      setEtag(c, label.version);
       return c.json({ label });
     } catch (err) {
-      return routeError(c, err, "Failed to rename label");
+      return scopedStoreError(c, err, "Failed to rename label");
     }
   });
 
   app.delete("/api/labels/:name", async (c) => {
     try {
-      await notesStore.deleteLabel(c.req.param("name"));
+      const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+      const labels = await notesStore.listLabels();
+      const name = decodeURIComponent(c.req.param("name")).trim().toLowerCase();
+      if (!labels.some((item) => item.name === name)) return notFound(c);
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
+      await notesStore.deleteLabel(name, expectedVersion);
       return c.json({ ok: true });
     } catch (err) {
-      return routeError(c, err, "Failed to delete label");
+      return scopedStoreError(c, err, "Failed to delete label");
     }
   });
 

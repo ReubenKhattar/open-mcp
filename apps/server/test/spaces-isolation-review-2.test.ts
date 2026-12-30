@@ -168,9 +168,12 @@ describe("Alfred second isolation review for Spaces", () => {
   }
 
   it("renaming a project in Space A leaves Space B notes with the same project name untouched", async () => {
+    const projects = await rest("/api/projects", { space: DEFAULT_SPACE_ID });
+    const shared = (projects.body.projects as { id: string; version: number }[]).find((row) => row.id === "project-default-shared");
     const renamed = await rest("/api/projects/project-default-shared", {
       space: DEFAULT_SPACE_ID,
       method: "PATCH",
+      headers: { "If-Match": `"${shared?.version ?? 1}"` },
       body: JSON.stringify({ name: "Renamed Default Project" }),
     });
     expect(renamed.res.status).toBe(200);
@@ -246,9 +249,12 @@ describe("Alfred second isolation review for Spaces", () => {
   });
 
   it("deleting a member in A does not clear claimed_by on B notes with the same handle or name", async () => {
+    const members = await rest("/api/directory", { space: DEFAULT_SPACE_ID });
+    const sharedMember = (members.body.members as { id: string; version: number }[]).find((row) => row.id === defaultSharedMemberId);
     const deleted = await rest(`/api/directory/${defaultSharedMemberId}`, {
       space: DEFAULT_SPACE_ID,
       method: "DELETE",
+      headers: { "If-Match": `"${sharedMember?.version ?? 1}"` },
     });
     expect(deleted.res.status).toBe(200);
 

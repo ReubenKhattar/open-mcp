@@ -22,12 +22,20 @@ export interface McpAuthIdentity {
 export interface McpCallContext {
   identity: McpAuthIdentity;
   request?: Request;
+  redactConflictCurrent?: (current: unknown) => Promise<unknown> | unknown;
+}
+
+export interface McpRpcError {
+  code: number;
+  message: string;
+  data?: unknown;
 }
 
 export interface McpToolResult {
   text: string;
   isError?: boolean;
   target?: string;
+  rpcError?: McpRpcError;
   rpcCode?: number;
   rpcData?: Record<string, unknown>;
 }
@@ -118,6 +126,41 @@ export class McpToolRegistry {
         };
       }
       const message = err instanceof Error ? err.message : String(err);
+      const code = err && typeof err === "object" ? String((err as { code?: unknown }).code ?? "") : "";
+      if (code === "version_required") {
+        const requiredMessage = "Version required.";
+        return {
+          text: requiredMessage,
+          isError: true,
+          rpcError: {
+            code: -32602,
+            message: requiredMessage,
+            data: { code: "version_required" },
+          },
+        };
+      }
+      if (code === "version_conflict") {
+        const rawCurrent = (err as { current?: unknown }).current ?? null;
+        const current = ctx.redactConflictCurrent ? await ctx.redactConflictCurrent(rawCurrent) : rawCurrent;
+        const currentVersion = Number(
+          (err as { currentVersion?: unknown }).currentVersion ??
+            (current && typeof current === "object" ? (current as { version?: unknown }).version : 0) ??
+            0,
+        );
+        const conflictMessage = message || `Version conflict: current version is ${currentVersion}. Reload and retry.`;
+        return {
+          text: conflictMessage,
+          isError: true,
+          rpcError: {
+            code: -32009,
+            message: conflictMessage,
+            data: {
+              code: "version_conflict",
+              current,
+            },
+          },
+        };
+      }
       return { text: message || "Tool execution failed", isError: true };
     }
   }

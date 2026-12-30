@@ -16,6 +16,63 @@ export async function startScopeApp(): Promise<OpenMcpAppInstance> {
   });
 }
 
+export async function withVersionHeaders(
+  instance: OpenMcpAppInstance,
+  path: string,
+  init: RequestInit,
+  headers: Record<string, string>,
+): Promise<RequestInit> {
+  const method = (init.method ?? "GET").toUpperCase();
+  if (method === "GET" || method === "HEAD" || headers["If-Match"] || headers["if-match"]) return init;
+  const clean = path.split("?")[0] ?? path;
+  const board = clean.match(/^\/api\/board\/([^/]+)/);
+  if (board && !["bulk", "export", "import", "sweep-overdue"].includes(board[1])) {
+    const note = await instance.notesStore.getNoteById(board[1]);
+    if (note) headers["If-Match"] = `"${note.version}"`;
+  }
+  if (clean === "/api/board/bulk" && init.body) {
+    const payload = JSON.parse(String(init.body)) as { ids?: string[]; expected_versions?: Record<string, number> };
+    if (!payload.expected_versions && Array.isArray(payload.ids)) {
+      const expected_versions: Record<string, number> = {};
+      for (const id of payload.ids) {
+        const note = await instance.notesStore.getNoteById(id);
+        if (note) expected_versions[id] = note.version;
+      }
+      init = { ...init, body: JSON.stringify({ ...payload, expected_versions }) };
+    }
+  }
+  const label = clean.match(/^\/api\/labels\/([^/]+)$/);
+  if (label) {
+    const labels = await instance.notesStore.listLabels();
+    const found = labels.find((item) => item.name === decodeURIComponent(label[1]).toLowerCase());
+    if (found) headers["If-Match"] = `"${found.version}"`;
+  }
+  const member = clean.match(/^\/api\/directory\/([^/]+)$/);
+  if (member) {
+    const found = await instance.notesStore.findMember(member[1]);
+    if (found) headers["If-Match"] = `"${found.version}"`;
+  }
+  const group = clean.match(/^\/api\/groups\/([^/]+)/);
+  if (group) {
+    const groups = await instance.notesStore.listGroups();
+    const found = groups.find((item) => item.id === group[1] || item.slug === group[1]);
+    if (found) headers["If-Match"] = `"${found.version}"`;
+  }
+  const hook = clean.match(/^\/api\/hooks\/([^/]+)$/);
+  if (hook) {
+    const hooks = await instance.notesStore.listHooks();
+    const found = hooks.find((item) => item.id === hook[1]);
+    if (found) headers["If-Match"] = `"${found.version}"`;
+  }
+  const project = clean.match(/^\/api\/projects\/([^/]+)/);
+  if (project) {
+    const projects = await instance.notesStore.listProjects(true);
+    const found = projects.find((item) => item.id === project[1] || item.slug === project[1]);
+    if (found) headers["If-Match"] = `"${found.version}"`;
+  }
+  return init;
+}
+
 export async function adminJson(
   instance: OpenMcpAppInstance,
   path: string,
@@ -27,7 +84,8 @@ export async function adminJson(
     ...(rest.headers as Record<string, string> | undefined),
   };
   if (space) headers["X-Open-MCP-Space"] = space;
-  const res = await instance.app.request(`http://127.0.0.1:3000${path}`, { ...rest, headers });
+  const next = await withVersionHeaders(instance, path, rest, headers);
+  const res = await instance.app.request(`http://127.0.0.1:3000${path}`, { ...next, headers });
   const text = await res.text();
   let body: Record<string, unknown> = {};
   try {
@@ -51,7 +109,8 @@ export async function keyJson(
     ...(rest.headers as Record<string, string> | undefined),
   };
   if (space) headers["X-Open-MCP-Space"] = space;
-  const res = await instance.app.request(`http://127.0.0.1:3000${path}`, { ...rest, headers });
+  const next = await withVersionHeaders(instance, path, rest, headers);
+  const res = await instance.app.request(`http://127.0.0.1:3000${path}`, { ...next, headers });
   const text = await res.text();
   let body: Record<string, unknown> = {};
   try {

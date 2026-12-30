@@ -38,7 +38,7 @@ describe("labels table version column", () => {
     );
     expect(Number(row.rows[0]?.version)).toBe(1);
 
-    await store.renameLabel("alpha", "priority");
+    await store.renameLabel("alpha", "priority", 1);
     const renamed = await client.query<{ name: string; version: number }>(
       "select name, version from labels where id = $1",
       [created.id],

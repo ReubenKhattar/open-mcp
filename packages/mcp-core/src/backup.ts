@@ -307,6 +307,16 @@ async function dropSpaceSchemaForRollback(tx: DbClient): Promise<void> {
     await tx.query(`alter table if exists ${quoteIdent(table)} drop column if exists space_id`);
   }
   await tx.query("alter table if exists board_notes drop column if exists project_id");
+  await tx.query("alter table if exists board_notes drop column if exists version");
+  await tx.query("alter table if exists directory_members drop column if exists version");
+  await tx.query("alter table if exists assignment_groups drop column if exists version");
+  await tx.query("alter table if exists projects drop column if exists version");
+  await tx.query("alter table if exists note_hooks drop column if exists version");
+  await tx.query("alter table if exists labels drop column if exists version");
+  await tx.query("alter table if exists board_notes drop column if exists due_on");
+  await tx.query("alter table if exists board_notes drop column if exists due_date_only");
+  await tx.query("alter table if exists board_notes drop column if exists sla_on");
+  await tx.query("alter table if exists board_notes drop column if exists sla_date_only");
   await tx.query("drop table if exists spaces");
   await tx.query("drop index if exists projects_space_slug_uidx");
   await tx.query("drop index if exists assignment_groups_space_slug_uidx");

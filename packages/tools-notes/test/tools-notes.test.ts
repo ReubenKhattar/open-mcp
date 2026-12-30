@@ -126,7 +126,7 @@ describe("@open-mcp/tools-notes", () => {
 
     const ug = await registry.callTool(
       "update_group",
-      { id: "backend-team", description: "Core services" },
+      { id: "backend-team", description: "Core services", expected_version: (await store.listGroups()).find((group) => group.slug === "backend-team")?.version },
       ctxBotA,
     );
     expect(ug.isError).toBeFalsy();
@@ -162,12 +162,12 @@ describe("@open-mcp/tools-notes", () => {
     const picked = await registry.callTool("pickup", { project: "Platform Core" }, ctxBotB);
     expect(picked.text).toContain("Add health endpoint");
 
-    const claimed = await registry.callTool("claim", { name: noteId }, ctxBotB);
+    const claimed = await registry.callTool("claim", { name: noteId, expected_version: (await store.getNoteById(noteId))?.version }, ctxBotB);
     expect(claimed.text).toContain("Backend Team");
 
     const completed = await registry.callTool(
       "complete",
-      { name: "Add health endpoint", note: "Shipped in commit abc123" },
+      { name: "Add health endpoint", note: "Shipped in commit abc123", expected_version: (await store.getNoteById(noteId))?.version },
       ctxBotB,
     );
     expect(completed.isError).toBeFalsy();
@@ -175,14 +175,14 @@ describe("@open-mcp/tools-notes", () => {
     const pickedAfterDone = await registry.callTool("pickup", { for: "Backend Team" }, ctxBotB);
     expect(pickedAfterDone.text).toContain("No open handoffs");
 
-    const reopened = await registry.callTool("reopen_note", { id: noteId }, ctxBotA);
+    const reopened = await registry.callTool("reopen_note", { id: noteId, expected_version: (await store.getNoteById(noteId))?.version }, ctxBotA);
     expect(reopened.text).toContain("Reopened");
     const afterReopen = await store.getNoteById(noteId);
     expect(afterReopen?.status).toBe("open");
     expect(afterReopen?.claimedBy).toBe("");
 
     // Archive project & delete temporary group
-    const ap = await registry.callTool("archive_project", { id: "Platform Core" }, ctxBotA);
+    const ap = await registry.callTool("archive_project", { id: "Platform Core", expected_version: (await store.listProjects(true)).find((project) => project.name === "Platform Core")?.version }, ctxBotA);
     expect(ap.text).toContain("Archived");
 
     // Leave handoff with no project passed — must succeed and default to Inbox
@@ -202,7 +202,7 @@ describe("@open-mcp/tools-notes", () => {
 
     const tempGroup = await registry.callTool("create_group", { name: "Temp Queue" }, ctxBotA);
     expect(tempGroup.isError).toBeFalsy();
-    const dg = await registry.callTool("delete_group", { id: "Temp Queue" }, ctxBotA);
+    const dg = await registry.callTool("delete_group", { id: "Temp Queue", expected_version: (await store.listGroups()).find((group) => group.name === "Temp Queue")?.version }, ctxBotA);
     expect(dg.text).toContain("Deleted");
   });
 
@@ -215,10 +215,10 @@ describe("@open-mcp/tools-notes", () => {
     const id = created.target!;
     expect((await store.getNoteById(id))?.priority).toBe("high");
 
-    await registry.callTool("append_to_note", { id, text: "Added section 2." }, ctxBotA);
-    await registry.callTool("add_to_named_note", { name: "Architecture Plan", text: "Added section 3." }, ctxBotA);
-    await registry.callTool("set_tags", { id, tags: ["rfc", "v1"] }, ctxBotA);
-    await registry.callTool("set_project", { id, project: "Engineering" }, ctxBotA);
+    await registry.callTool("append_to_note", { id, text: "Added section 2.", expected_version: (await store.getNoteById(id))?.version }, ctxBotA);
+    await registry.callTool("add_to_named_note", { name: "Architecture Plan", text: "Added section 3.", expected_version: (await store.getNoteById(id))?.version }, ctxBotA);
+    await registry.callTool("set_tags", { id, tags: ["rfc", "v1"], expected_version: (await store.getNoteById(id))?.version }, ctxBotA);
+    await registry.callTool("set_project", { id, project: "Engineering", expected_version: (await store.getNoteById(id))?.version }, ctxBotA);
 
     const got = await registry.callTool("get_note", { id }, ctxBotA);
     expect(got.text).toContain("Added section 3.");
@@ -250,10 +250,10 @@ describe("@open-mcp/tools-notes", () => {
     expect(captureRes.isError).toBeFalsy();
 
     // Trash & restore
-    await registry.callTool("delete_note", { id }, ctxBotA);
+    await registry.callTool("delete_note", { id, expected_version: (await store.getNoteById(id))?.version }, ctxBotA);
     const listActive = await registry.callTool("list_notes", { project: "Engineering" }, ctxBotA);
     expect(listActive.text).not.toContain(id);
-    await registry.callTool("restore_note", { id }, ctxBotA);
+    await registry.callTool("restore_note", { id, expected_version: (await store.getNoteById(id))?.version }, ctxBotA);
 
     // Export & Import
     const exported = await registry.callTool("export_board", {}, ctxBotA);

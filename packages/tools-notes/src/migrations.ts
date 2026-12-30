@@ -624,4 +624,20 @@ export const NOTES_MIGRATIONS: DbMigration[] = [
       drop table if exists labels;
     `,
   },
+  {
+    id: "notes_0012_versions_and_dates",
+    sql: `
+      alter table board_notes add column if not exists version integer not null default 1;
+      alter table directory_members add column if not exists version integer not null default 1;
+      alter table assignment_groups add column if not exists version integer not null default 1;
+      alter table projects add column if not exists version integer not null default 1;
+      alter table note_hooks add column if not exists version integer not null default 1;
+      alter table if exists labels add column if not exists version integer not null default 1;
+      alter table if exists spaces add column if not exists version integer not null default 1;
+      alter table board_notes add column if not exists due_on date;
+      alter table board_notes add column if not exists due_date_only boolean not null default false;
+      alter table board_notes add column if not exists sla_on date;
+      alter table board_notes add column if not exists sla_date_only boolean not null default false;
+    `,
+  },
 ];

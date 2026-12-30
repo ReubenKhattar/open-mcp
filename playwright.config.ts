@@ -28,6 +28,26 @@ export default defineConfig({
         defaultBrowserType: "chromium",
       },
     },
+    {
+      name: "iphone-se",
+      testMatch: /versions\.spec\.ts/,
+      grep: /does not adopt a remote version after the drawer's own link/,
+      use: {
+        ...devices["iPhone SE"],
+        browserName: "chromium",
+        defaultBrowserType: "chromium",
+      },
+    },
+    {
+      name: "iphone-15-pro-max",
+      testMatch: /versions\.spec\.ts/,
+      grep: /does not adopt a remote version after the drawer's own link/,
+      use: {
+        ...devices["iPhone 15 Pro Max"],
+        browserName: "chromium",
+        defaultBrowserType: "chromium",
+      },
+    },
   ],
   webServer: {
     command: "node dist/server/index.js",

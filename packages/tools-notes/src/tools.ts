@@ -15,11 +15,13 @@ import { parseLabelFilters } from "./labels.js";
 import { alreadyShipped, namesPerson, normalizeTags, slugify, titleScore } from "./match.js";
 import type { NotesStore } from "./store.js";
 import type { BoardNote, MutationActorInput } from "./types.js";
+import { parseVersionValue, VersionConflictError, VersionRequiredError } from "./versions.js";
 import {
   applyCreateDefaults,
   assertMoveAllowed,
   assertNoteVisible,
   noteVisible,
+  redactConflictPayload,
   redactNoteGraph,
   redactVisibleNotes,
   scopeFromIdentity,
@@ -81,7 +83,7 @@ function lineFor(note: BoardNote): string {
   const watch = note.watchers.length ? `\n  watch_list: ${note.watchers.map((m) => m.handle).join(", ")}` : "";
   const claimed = note.claimedBy ? `\n  claimed_by: ${note.claimedBy}` : "";
   const status = note.kind === "note" && !note.status ? "" : `\n  status: ${note.status || "open"}`;
-  return `- ${titleOf(note)}\n  id: ${note.id}\n  project: ${note.project || "Unsorted"}\n  folder: ${note.folder || "Notes"}\n  source: ${note.source || "Unknown"}${caller ? `\n  caller: ${caller}` : ""}${assigned ? `\n  assigned_to: ${assigned}` : ""}${who}${status}${claimed}${watch}${tags}\n  updated: ${note.updatedAt}\n  preview: ${snippet(note.body) || "Empty"}`;
+  return `- ${titleOf(note)}\n  id: ${note.id}\n  version: ${note.version}\n  project: ${note.project || "Unsorted"}\n  folder: ${note.folder || "Notes"}\n  source: ${note.source || "Unknown"}${caller ? `\n  caller: ${caller}` : ""}${assigned ? `\n  assigned_to: ${assigned}` : ""}${who}${status}${claimed}${watch}${tags}\n  updated: ${note.updatedAt}\n  preview: ${snippet(note.body) || "Empty"}`;
 }
 
 function formatFullNote(note: BoardNote): string {
@@ -110,6 +112,7 @@ function formatFullNote(note: BoardNote): string {
   if (note.relatedTo.length) lines.push(`related_to: ${note.relatedTo.map((item) => item.id).join(", ")}`);
   if (note.subtaskCount) lines.push(`subtasks: ${note.subtaskCount}`);
   if (note.trashedAt) lines.push(`trashed_at: ${note.trashedAt}`);
+  lines.push(`version: ${note.version}`);
   lines.push(`created: ${note.createdAt}`);
   lines.push(`updated: ${note.updatedAt}`);
   lines.push("", note.body || "(empty)");
@@ -229,6 +232,44 @@ function openChecklistLines(notes: BoardNote[]): string[] {
 
 function callerLabel(ctx: McpCallContext): string {
   return ctx.identity.label || ctx.identity.id || "agent";
+}
+
+async function requireVisibleNote(store: NotesStore, id: string, ctx: McpCallContext): Promise<BoardNote> {
+  const note = await store.getNoteById(id);
+  const scope = scopeFromIdentity(ctx.identity);
+  if (!scope) {
+    if (!note) throw new Error(`Note not found: ${id}`);
+    return note;
+  }
+  const projects = await store.listProjects(true);
+  return assertNoteVisible(note, scope, projects);
+}
+
+async function requireNoteVersion(
+  store: NotesStore,
+  note: BoardNote,
+  args: Args,
+  optional = false,
+): Promise<number | undefined> {
+  const expected = parseVersionValue(args.expected_version ?? args.expectedVersion);
+  if (expected == null) {
+    if (optional) return undefined;
+    throw new VersionRequiredError();
+  }
+  if (expected !== note.version) throw new VersionConflictError(note, note.version);
+  return expected;
+}
+
+async function requireEntityVersion<T extends { version: number }>(
+  entity: T | null,
+  args: Args,
+  missing: string,
+): Promise<number> {
+  if (!entity) throw new Error(missing);
+  const expected = parseVersionValue(args.expected_version ?? args.expectedVersion);
+  if (expected == null) throw new VersionRequiredError();
+  if (expected !== entity.version) throw new VersionConflictError(entity, entity.version);
+  return expected;
 }
 
 function actorFrom(args: Args, ctx: McpCallContext): MutationActorInput {
@@ -383,28 +424,33 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     // 3. claim
     {
       name: "claim",
-      description: "Claim an open handoff or task by title or id so another agent does not take it.",
+      description: "Claim an open handoff or task by title or id so another agent does not take it. Claim by id requires expected_version. Claim by title may omit expected_version; the atomic claim still decides the winner. A missing expected_version on claim by id returns JSON-RPC -32602 Version required. A stale expected_version returns JSON-RPC -32009.",
       inputSchema: schema({
         name: str,
         project: str,
         actor: str,
         actor_id: str,
         assigned_to: str,
+        expected_version: { type: "integer", description: "Required when claiming by record id. Optional when claiming by title." },
       }, ["name"]),
       async handler(args, ctx): Promise<McpToolResult> {
         const name = optional(args, "name", 200) || need(args, "id", 120);
         const project = optional(args, "project", 80);
-        const found = await resolveNoteByNameOrId(store, name, project, ctx);
+        const byId = await store.getNoteById(name);
+        const found = byId && !byId.trashedAt
+          ? await resolveNoteByNameOrId(store, byId.id, project, ctx)
+          : await resolveNoteByNameOrId(store, name, project, ctx);
+        const expectedVersion = await requireNoteVersion(store, found, args, !(byId && !byId.trashedAt));
         const actor = actorFrom(args, ctx);
         const claimer = actor.actor || callerLabel(ctx);
-        const updated = await store.updateNote(found.id, {
-          status: "claimed",
+        const updated = await store.claimNote(found.id, {
+          expectedVersion,
           claimedBy: claimer,
           assignedTo: optional(args, "assigned_to", 80) || claimer,
           ...actor,
         });
         return {
-          text: `Claimed "${updated.title}" (id: ${updated.id}) as ${claimer}.`,
+          text: `Claimed "${updated.title}" (id: ${updated.id}, version: ${updated.version}) as ${claimer}.`,
           target: updated.id,
         };
       },
@@ -413,13 +459,14 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     // 4. complete
     {
       name: "complete",
-      description: "Mark a handoff or task as done, optionally appending a short completion note.",
-      inputSchema: schema({ name: str, note: str, project: str, actor: str, actor_id: str }, ["name"]),
+      description: "Mark a handoff or task as done, optionally appending a short completion note. Requires expected_version. A missing expected_version returns JSON-RPC -32602 Version required. A stale expected_version returns JSON-RPC -32009.",
+      inputSchema: schema({ name: str, note: str, project: str, actor: str, actor_id: str, expected_version: { type: "integer" } }, ["name"]),
       async handler(args, ctx): Promise<McpToolResult> {
         const name = optional(args, "name", 200) || need(args, "id", 120);
         const project = optional(args, "project", 80);
         const completionNote = optional(args, "note", 10_000);
         const found = await resolveNoteByNameOrId(store, name, project, ctx);
+        const expectedVersion = await requireNoteVersion(store, found, args);
         const actor = actorFrom(args, ctx);
         const actorName = actor.actor || callerLabel(ctx);
 
@@ -428,6 +475,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
           : found.body;
 
         const updated = await store.updateNote(found.id, {
+          expectedVersion,
           status: "done",
           body,
           comment: completionNote || undefined,
@@ -533,8 +581,8 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     // 7. add_to_named_note
     {
       name: "add_to_named_note",
-      description: "Append text to an existing note matched by title, or create it if no visible match exists. Title matching is limited to records inside the caller's key scope.",
-      inputSchema: schema({ name: str, text: str, project: str, folder: str }, ["name", "text"]),
+      description: "Append text to an existing note matched by title, or create it if no visible match exists. Title matching is limited to records inside the caller's key scope. Appending requires expected_version.",
+      inputSchema: schema({ name: str, text: str, project: str, folder: str, expected_version: { type: "integer" } }, ["name", "text"]),
       async handler(args, ctx): Promise<McpToolResult> {
         const name = need(args, "name", 200);
         const text = need(args, "text", 50_000);
@@ -543,7 +591,8 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
 
         const match = await findScopedNoteByName(store, name, ctx, project || undefined);
         if (match) {
-          const updated = await store.appendToNote(match.id, text, actorFrom(args, ctx));
+          const expectedVersion = await requireNoteVersion(store, match, args);
+          const updated = await store.appendToNote(match.id, text, { ...actorFrom(args, ctx), expectedVersion });
           return {
             text: `Appended to "${updated.title}" (id: ${updated.id}).`,
             target: updated.id,
@@ -712,7 +761,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     // 12. list_projects
     {
       name: "list_projects",
-      description: "List registered projects and project names currently in use on the board.",
+      description: "List registered projects and project names currently in use on the board, including each project's version.",
       inputSchema: schema({
         include_archived: { type: "boolean" },
       }),
@@ -744,7 +793,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
           const count = counts.get(p.slug) ?? 0;
           const archived = p.archivedAt ? " [archived]" : "";
           const desc = p.description ? ` — ${p.description}` : "";
-          return `- ${p.name} (slug: ${p.slug}, notes: ${count})${archived}${desc}`;
+          return `- ${p.name} (slug: ${p.slug}, notes: ${count}, version: ${p.version})${archived}${desc}`;
         });
         return { text: lines.join("\n") || "No active projects." };
       },
@@ -866,7 +915,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     // 16. update_note
     {
       name: "update_note",
-      description: "Update a note, including caller, assigned_to, watch_list, optional assignment group, and status. Pass actor/actor_id so self-actions do not webhook the actor. Status/comment changes notify Caller and Watch List.",
+      description: "Update a note, including caller, assigned_to, watch_list, optional assignment group, and status. Requires expected_version. Pass actor/actor_id so self-actions do not webhook the actor. Status/comment changes notify Caller and Watch List. assigned_to_id \"\" clears Assigned To and claimed_by. Replacing blocked_by or related_to bumps the other-end records. A missing expected_version returns JSON-RPC -32602 Version required. A stale expected_version returns JSON-RPC -32009.",
       inputSchema: schema(
         {
           id: str,
@@ -891,12 +940,17 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
           sla_at: { ...str, description: "ISO-8601 SLA timestamp, or empty string to clear." },
           blocked_by: { type: "array", items: str, description: "Replace blocked_by links with these record ids." },
           related_to: { type: "array", items: str, description: "Replace related_to links with these record ids." },
+          expected_version: { type: "integer", description: "Current record version from get_note or read_note." },
         },
         ["id"],
       ),
       async handler(args, ctx): Promise<McpToolResult> {
         const id = need(args, "id", 120);
+        const existing = await requireVisibleNote(store, id, ctx);
         const ownership = ownershipFrom(args);
+        for (const ref of [ownership.assignedTo, ownership.assignedToId, ownership.caller, ownership.callerId, ...(ownership.watchList ?? [])]) {
+          if (ref && !(await store.findMember(ref))) throw new Error(`Directory member not found: ${ref}`);
+        }
         const scope = scopeFromIdentity(ctx.identity);
         const projects = await store.listProjects(true);
         await assertReferencedNotesVisible(store, ctx, [
@@ -904,7 +958,9 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
           ...(Array.isArray(args.blocked_by) ? args.blocked_by.map(String) : []),
           ...(Array.isArray(args.related_to) ? args.related_to.map(String) : []),
         ]);
+        const expectedVersion = await requireNoteVersion(store, existing, args);
         const updated = await store.updateNote(id, {
+          expectedVersion,
           scopeGuard: scope
             ? (next) => assertMoveAllowed(scope, next, projects)
             : undefined,
@@ -939,12 +995,14 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     // 17. append_to_note
     {
       name: "append_to_note",
-      description: "Append text to a note body by id.",
-      inputSchema: schema({ id: str, text: str }, ["id", "text"]),
+      description: "Append text to a note body by id. Requires expected_version.",
+      inputSchema: schema({ id: str, text: str, expected_version: { type: "integer" } }, ["id", "text"]),
       async handler(args, ctx): Promise<McpToolResult> {
         const id = need(args, "id", 120);
         const text = need(args, "text", 50_000);
-        const updated = await store.appendToNote(id, text, actorFrom(args, ctx));
+        const existing = await requireVisibleNote(store, id, ctx);
+        const expectedVersion = await requireNoteVersion(store, existing, args);
+        const updated = await store.appendToNote(id, text, { ...actorFrom(args, ctx), expectedVersion });
         return {
           text: `Appended to "${updated.title}" (id: ${updated.id}).`,
           target: updated.id,
@@ -955,15 +1013,18 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     // 18. set_project
     {
       name: "set_project",
-      description: "Move a note into a project.",
-      inputSchema: schema({ id: str, project: str }, ["id", "project"]),
+      description: "Move a note into a project. Requires expected_version.",
+      inputSchema: schema({ id: str, project: str, expected_version: { type: "integer" } }, ["id", "project"]),
       async handler(args, ctx): Promise<McpToolResult> {
         const id = need(args, "id", 120);
         const project = need(args, "project", 80);
+        const existing = await requireVisibleNote(store, id, ctx);
+        const expectedVersion = await requireNoteVersion(store, existing, args);
         const scope = scopeFromIdentity(ctx.identity);
         const projects = await store.listProjects(true);
         const updated = await store.updateNote(id, {
           project,
+          expectedVersion,
           scopeGuard: scope ? (next) => assertMoveAllowed(scope, next, projects) : undefined,
         });
         return {
@@ -976,15 +1037,18 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     // 19. set_tags
     {
       name: "set_tags",
-      description: "Replace a note's tags.",
-      inputSchema: schema({ id: str, tags: { type: "array", items: str } }, ["id", "tags"]),
+      description: "Replace a note's tags. Requires expected_version.",
+      inputSchema: schema({ id: str, tags: { type: "array", items: str }, expected_version: { type: "integer" } }, ["id", "tags"]),
       async handler(args, ctx): Promise<McpToolResult> {
         const id = need(args, "id", 120);
         const tags = normalizeTags(args.tags ?? []);
+        const existing = await requireVisibleNote(store, id, ctx);
+        const expectedVersion = await requireNoteVersion(store, existing, args);
         const scope = scopeFromIdentity(ctx.identity);
         const projects = await store.listProjects(true);
         const updated = await store.updateNote(id, {
           tags,
+          expectedVersion,
           scopeGuard: scope ? (next) => assertMoveAllowed(scope, next, projects) : undefined,
         });
         return {
@@ -1016,11 +1080,13 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     // 21. delete_note
     {
       name: "delete_note",
-      description: "Move a note to trash (soft delete).",
-      inputSchema: schema({ id: str, actor: str, actor_id: str }, ["id"]),
+      description: "Move a note to trash (soft delete). Requires expected_version.",
+      inputSchema: schema({ id: str, actor: str, actor_id: str, expected_version: { type: "integer" } }, ["id"]),
       async handler(args, ctx): Promise<McpToolResult> {
         const id = need(args, "id", 120);
-        const trashed = await store.trashNote(id, actorFrom(args, ctx));
+        const existing = await requireVisibleNote(store, id, ctx);
+        const expectedVersion = await requireNoteVersion(store, existing, args);
+        const trashed = await store.trashNote(id, { ...actorFrom(args, ctx), expectedVersion });
         return {
           text: `Moved "${trashed.title}" (id: ${trashed.id}) to trash.`,
           target: trashed.id,
@@ -1031,11 +1097,13 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     // 22. restore_note
     {
       name: "restore_note",
-      description: "Restore a trashed note.",
-      inputSchema: schema({ id: str, actor: str, actor_id: str }, ["id"]),
+      description: "Restore a trashed note. Requires expected_version.",
+      inputSchema: schema({ id: str, actor: str, actor_id: str, expected_version: { type: "integer" } }, ["id"]),
       async handler(args, ctx): Promise<McpToolResult> {
         const id = need(args, "id", 120);
-        const restored = await store.restoreNote(id, actorFrom(args, ctx));
+        const existing = await requireVisibleNote(store, id, ctx);
+        const expectedVersion = await requireNoteVersion(store, existing, args);
+        const restored = await store.restoreNote(id, { ...actorFrom(args, ctx), expectedVersion });
         return {
           text: `Restored "${restored.title}" (id: ${restored.id}).`,
           target: restored.id,
@@ -1058,13 +1126,13 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     {
       name: "import_board",
       description:
-        "Import notes from a board export array. Matches by id; does not delete existing notes; skips notes whose existing updatedAt is newer or equal.",
+        "Import notes from a board export array. Matches by id. Same id and higher incoming version updates the row. Same id and lower incoming version keeps the existing row. Same id, same version, and different content is a conflict and keeps the existing row.",
       inputSchema: schema({ notes: { type: "array", items: { type: "object" } } }, ["notes"]),
       async handler(args): Promise<McpToolResult> {
         const list = Array.isArray(args.notes) ? (args.notes as Record<string, unknown>[]) : [];
         const result = await store.importBoard(list);
         return {
-          text: `Import complete: ${result.imported} imported, ${result.updated} updated, ${result.skipped} skipped.`,
+          text: `Import complete: ${result.imported} imported, ${result.updated} updated, ${result.skipped} skipped, ${result.conflicts.length} conflicts.`,
         };
       },
     },
@@ -1074,13 +1142,16 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     // 25. reopen_note
     {
       name: "reopen_note",
-      description: "Reopen a completed or claimed handoff/task back to open status and clear claimed_by.",
-      inputSchema: schema({ id: str, for: str, assigned_to: str, actor: str, actor_id: str }, ["id"]),
+      description: "Reopen a completed or claimed handoff/task back to open status and clear claimed_by. Requires expected_version.",
+      inputSchema: schema({ id: str, for: str, assigned_to: str, actor: str, actor_id: str, expected_version: { type: "integer" } }, ["id"]),
       async handler(args, ctx): Promise<McpToolResult> {
         const id = need(args, "id", 120);
+        const existing = await requireVisibleNote(store, id, ctx);
+        const expectedVersion = await requireNoteVersion(store, existing, args);
         const nextFor = optional(args, "for", 80);
         const assignedTo = optional(args, "assigned_to", 80);
         const updated = await store.updateNote(id, {
+          expectedVersion,
           status: "open",
           claimedBy: "",
           ...(nextFor ? { audience: nextFor } : {}),
@@ -1097,7 +1168,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     // 26. list_groups
     {
       name: "list_groups",
-      description: "List all registered assignment groups (queues/teams/agents).",
+      description: "List all registered assignment groups (queues/teams/agents), including each group's version.",
       inputSchema: schema({}),
       async handler(): Promise<McpToolResult> {
         const groups = await store.listGroups();
@@ -1108,7 +1179,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
           const hook = g.webhookUrl ? ` | webhook: ${g.webhookUrl}` : "";
           const roster = g.members.length ? ` | members: ${g.members.map((m) => `@${m.handle}`).join(", ")}` : "";
           const desc = g.description ? ` — ${g.description}` : "";
-          return `- ${g.name} (id: ${g.id}, slug: ${g.slug}${hook}${roster})${desc}`;
+          return `- ${g.name} (id: ${g.id}, slug: ${g.slug}, version: ${g.version}${hook}${roster})${desc}`;
         });
         return { text: lines.join("\n") };
       },
@@ -1156,7 +1227,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     // 28. update_group
     {
       name: "update_group",
-      description: "Update an existing assignment group's name, description, or webhook settings.",
+      description: "Update an existing assignment group's name, description, or webhook settings. Requires expected_version.",
       inputSchema: schema(
         {
           id: { ...str, description: "Group id, name, or slug." },
@@ -1167,13 +1238,16 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
           webhook_signing_secret: str,
           generate_signing_secret: { type: "boolean" },
           webhook_labels: { type: "array", items: str },
+          expected_version: { type: "integer" },
         },
         ["id"],
       ),
       async handler(args): Promise<McpToolResult> {
         const id = need(args, "id", 120);
+        const expectedVersion = await requireEntityVersion(await store.getGroup(id), args, `Assignment group not found: ${id}`);
         store.lastGeneratedSigningSecret = "";
         const updated = await store.updateGroup(id, {
+          expectedVersion,
           ...(args.name !== undefined ? { name: cut(args.name, 80) } : {}),
           ...(args.description !== undefined ? { description: cut(args.description, 400) } : {}),
           ...(args.webhook_url !== undefined ? { webhookUrl: cut(args.webhook_url, 500) } : {}),
@@ -1192,11 +1266,12 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     // 29. delete_group
     {
       name: "delete_group",
-      description: "Delete an assignment group by id, name, or slug.",
-      inputSchema: schema({ id: { ...str, description: "Group id, name, or slug." } }, ["id"]),
+      description: "Delete an assignment group by id, name, or slug. Requires expected_version.",
+      inputSchema: schema({ id: { ...str, description: "Group id, name, or slug." }, expected_version: { type: "integer" } }, ["id"]),
       async handler(args): Promise<McpToolResult> {
         const id = need(args, "id", 120);
-        const deleted = await store.deleteGroup(id);
+        const expectedVersion = await requireEntityVersion(await store.getGroup(id), args, `Assignment group not found: ${id}`);
+        const deleted = await store.deleteGroup(id, expectedVersion);
         if (!deleted) throw new Error(`Assignment group not found: ${id}`);
         return {
           text: `Deleted assignment group "${deleted.name}" (id: ${deleted.id}).`,
@@ -1225,11 +1300,15 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     // 31. archive_project
     {
       name: "archive_project",
-      description: "Archive a project by id, name, or slug (notes remain intact).",
-      inputSchema: schema({ id: { ...str, description: "Project id, name, or slug." } }, ["id"]),
+      description: "Archive a project by id, name, or slug (notes remain intact). Requires expected_version.",
+      inputSchema: schema({ id: { ...str, description: "Project id, name, or slug." }, expected_version: { type: "integer" } }, ["id"]),
       async handler(args): Promise<McpToolResult> {
         const id = need(args, "id", 120);
-        const archived = await store.archiveProject(id);
+        const projects = await store.listProjects(true);
+        const needle = id.toLowerCase();
+        const current = projects.find((project) => project.id === id || project.slug === needle || project.name.toLowerCase() === needle) ?? null;
+        const expectedVersion = await requireEntityVersion(current, args, `Active project not found: ${id}`);
+        const archived = await store.archiveProject(id, expectedVersion);
         if (!archived) throw new Error(`Active project not found: ${id}`);
         return {
           text: `Archived project "${archived.name}" (id: ${archived.id}).`,
@@ -1242,7 +1321,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     {
       name: "list_directory",
       description:
-        "List Directory users and bots with handle, role, webhook status, and label subscriptions. Secrets are never returned; has_webhook_secret and has_webhook_signing_secret indicate stored credentials.",
+        "List Directory users and bots with handle, role, webhook status, label subscriptions, and version. Secrets are never returned; has_webhook_secret and has_webhook_signing_secret indicate stored credentials.",
       inputSchema: schema({
         kind: { ...str, description: "Optional filter: user or bot." },
       }),
@@ -1260,7 +1339,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
               const labels = m.webhookLabels.length ? ` | labels: ${m.webhookLabels.join(",")}` : "";
               const grandfathered = m.lanHttpGrandfathered ? " | lan_http_grandfathered: true" : "";
               const role = m.role ? ` | ${m.role}` : "";
-              return `- ${m.name} (@${m.handle}) [${m.kind}]${role} | ${hook} | ${secret} | ${signing}${labels}${grandfathered} | id: ${m.id}`;
+              return `- ${m.name} (@${m.handle}) [${m.kind}]${role} | ${hook} | ${secret} | ${signing}${labels}${grandfathered} | version: ${m.version} | id: ${m.id}`;
             })
             .join("\n"),
         };
@@ -1271,7 +1350,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     {
       name: "create_directory_member",
       description:
-        "Onboard a Directory user or bot in one step: name, handle, kind, role, webhook URL, Bearer secret, optional HMAC signing secret, label subscriptions, and event preferences. Upserts when the handle already exists. Secrets are encrypted at rest and never returned except a generated signing secret shown once.",
+        "Onboard a Directory user or bot in one step: name, handle, kind, role, webhook URL, Bearer secret, optional HMAC signing secret, label subscriptions, and event preferences. Creating a new handle needs no version. Upserting an existing handle requires expected_version. Secrets are encrypted at rest and never returned except a generated signing secret shown once.",
       inputSchema: schema(
         {
           name: str,
@@ -1285,14 +1364,23 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
           webhook_labels: { type: "array", items: str, description: "Record labels this member should receive, e.g. for:local-agent. Prefix with - to exclude a label, e.g. -watchdog. Excludes win over includes." },
           webhook_events: { type: "array", items: str },
           upsert: { type: "boolean" },
+          expected_version: { type: "integer", description: "Required when upserting an existing Directory member." },
         },
         ["name"],
       ),
       async handler(args): Promise<McpToolResult> {
         store.lastGeneratedSigningSecret = "";
+        const name = need(args, "name", 80);
+        const handle = optional(args, "handle", 64) || undefined;
+        const upsert = args.upsert !== false;
+        let expectedVersion: number | undefined;
+        if (upsert) {
+          const existing = await store.findMember(handle || name);
+          if (existing) expectedVersion = await requireEntityVersion(existing, args, `Directory member not found: ${handle || name}`);
+        }
         const member = await store.createMember({
-          name: need(args, "name", 80),
-          handle: optional(args, "handle", 64) || undefined,
+          name,
+          handle,
           kind: optional(args, "kind", 12) || "user",
           role: optional(args, "role", 80),
           webhookUrl: optional(args, "webhook_url", 500) || undefined,
@@ -1301,7 +1389,8 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
           generateSigningSecret: args.generate_signing_secret === true,
           webhookLabels: args.webhook_labels !== undefined ? parseLabelFilters(args.webhook_labels, { strict: true }).entries : undefined,
           webhookEvents: args.webhook_events !== undefined ? parseWebhookEvents(args.webhook_events) : undefined,
-          upsert: args.upsert !== false,
+          upsert,
+          expectedVersion,
         });
         const shown = store.lastGeneratedSigningSecret
           ? ` signing_secret (shown once): ${store.lastGeneratedSigningSecret}`
@@ -1317,7 +1406,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     // 34. update_directory_member
     {
       name: "update_directory_member",
-      description: "Update a Directory member's name, handle, kind, role, webhook URL, Bearer secret, signing secret, label subscriptions, or event preferences. Secrets are never returned except a generated signing secret shown once.",
+      description: "Update a Directory member's name, handle, kind, role, webhook URL, Bearer secret, signing secret, label subscriptions, or event preferences. Requires expected_version. Secrets are never returned except a generated signing secret shown once.",
       inputSchema: schema(
         {
           id: { ...str, description: "Member id, handle, or name." },
@@ -1331,12 +1420,16 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
           generate_signing_secret: { type: "boolean" },
           webhook_labels: { type: "array", items: str },
           webhook_events: { type: "array", items: str },
+          expected_version: { type: "integer" },
         },
         ["id"],
       ),
       async handler(args): Promise<McpToolResult> {
+        const id = need(args, "id", 120);
+        const expectedVersion = await requireEntityVersion(await store.findMember(id), args, `Directory member not found: ${id}`);
         store.lastGeneratedSigningSecret = "";
-        const updated = await store.updateMember(need(args, "id", 120), {
+        const updated = await store.updateMember(id, {
+          expectedVersion,
           ...(args.name !== undefined ? { name: cut(args.name, 80) } : {}),
           ...(args.handle !== undefined ? { handle: cut(args.handle, 64) } : {}),
           ...(args.kind !== undefined ? { kind: cut(args.kind, 12) } : {}),
@@ -1398,7 +1491,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     {
       name: "delete_directory_member",
       description:
-        "Destructive: permanently remove a Directory user or bot by id, handle, or name. Deletes webhook URL, Bearer secret, HMAC signing secret, and label subscriptions. Bound API keys are revoked by default (revoke_keys=false unbinds them so the actor falls back to the key label). Pending or retrying deliveries become dead with reason member_deleted. Assigned records are unassigned, Watch List entries are removed, caller references stay and display as a deleted member, and Assignment Group roster rows are removed. Records themselves are kept.",
+        "Destructive: permanently remove a Directory user or bot by id, handle, or name. Requires expected_version. Deletes webhook URL, Bearer secret, HMAC signing secret, and label subscriptions. Bound API keys are revoked by default (revoke_keys=false unbinds them so the actor falls back to the key label). Pending or retrying deliveries become dead with reason member_deleted. Assigned records are unassigned, Watch List entries are removed, caller references stay and display as a deleted member, and Assignment Group roster rows are removed. Records themselves are kept.",
       inputSchema: schema(
         {
           id: { ...str, description: "Member id, handle, or name." },
@@ -1406,16 +1499,18 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
           revoke_keys: { type: "boolean", description: "Revoke bound API keys. Default true. False unbinds keys instead." },
           actor: str,
           actor_id: str,
+          expected_version: { type: "integer" },
         },
       ),
       async handler(args, ctx): Promise<McpToolResult> {
         const key = optional(args, "id", 120) || optional(args, "handle", 80);
         if (!key) throw new Error("id or handle is required");
+        const expectedVersion = await requireEntityVersion(await store.findMember(key), args, `Directory member not found: ${cut(key, 120)}`);
         const revokeRaw = args.revoke_keys ?? args.revokeKeys;
         const revokeKeys = revokeRaw === undefined
           ? true
           : !(revokeRaw === false || revokeRaw === "false" || revokeRaw === 0 || revokeRaw === "0");
-        const deleted = await store.deleteMember(key, { revokeKeys, actor: actorFrom(args, ctx) });
+        const deleted = await store.deleteMember(key, { revokeKeys, expectedVersion, actor: actorFrom(args, ctx) });
         if (!deleted) throw new Error(`Directory member not found: ${cut(key, 120)}`);
         return {
           text: `Deleted Directory member ${deleted.member.name} (@${deleted.member.handle}). revoke_keys=${deleted.revokeKeys}; assigned_records=${deleted.preview.assignedRecords}; bound_keys=${deleted.preview.boundKeys}; pending_deliveries=${deleted.preview.pendingDeliveries}.`,
@@ -1567,7 +1662,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
 
     {
       name: "add_comment",
-      description: "Add a comment or work note to a record. Caller and Watch List are notified unless the actor is the recipient.",
+      description: "Add a comment or work note to a record. Requires expected_version. Caller and Watch List are notified unless the actor is the recipient.",
       inputSchema: schema(
         {
           id: { ...str, description: "Record id or title." },
@@ -1575,14 +1670,16 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
           body: str,
           actor: str,
           actor_id: str,
+          expected_version: { type: "integer" },
         },
         ["id"],
       ),
       async handler(args, ctx): Promise<McpToolResult> {
         const found = await resolveNoteByNameOrId(store, need(args, "id", 200), undefined, ctx);
+        const expectedVersion = await requireNoteVersion(store, found, args);
         const text = optional(args, "comment", 10_000) || optional(args, "body", 10_000);
         if (!text) throw new Error("comment is required");
-        const updated = await store.appendToNote(found.id, text, actorFrom(args, ctx));
+        const updated = await store.appendToNote(found.id, text, { ...actorFrom(args, ctx), expectedVersion });
         return { text: `Comment added to "${updated.title}" (id: ${updated.id}).`, target: updated.id };
       },
     },
@@ -1620,49 +1717,64 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
 
     {
       name: "add_group_member",
-      description: "Add a Directory member to an assignment group roster.",
+      description: "Add a Directory member to an assignment group roster. Requires expected_version for the group.",
       inputSchema: schema(
         {
           id: { ...str, description: "Group id, name, or slug." },
           member: { ...str, description: "Directory member id, handle, or name." },
+          expected_version: { type: "integer" },
         },
         ["id", "member"],
       ),
       async handler(args): Promise<McpToolResult> {
-        const members = await store.addGroupMember(need(args, "id", 120), need(args, "member", 120));
-        return { text: `Group roster now has ${members.length} member(s):\n${members.map((m) => `- ${m.name} (@${m.handle})`).join("\n")}` };
+        const id = need(args, "id", 120);
+        const expectedVersion = await requireEntityVersion(await store.getGroup(id), args, `Assignment group not found: ${id}`);
+        const members = await store.addGroupMember(id, need(args, "member", 120), expectedVersion);
+        const group = await store.getGroup(id);
+        return { text: `Group roster now has ${members.length} member(s). version: ${group?.version ?? ""}\n${members.map((m) => `- ${m.name} (@${m.handle})`).join("\n")}` };
       },
     },
 
     {
       name: "remove_group_member",
-      description: "Remove a Directory member from an assignment group roster.",
+      description: "Remove a Directory member from an assignment group roster. Requires expected_version for the group.",
       inputSchema: schema(
         {
           id: { ...str, description: "Group id, name, or slug." },
           member: { ...str, description: "Directory member id, handle, or name." },
+          expected_version: { type: "integer" },
         },
         ["id", "member"],
       ),
       async handler(args): Promise<McpToolResult> {
-        const members = await store.removeGroupMember(need(args, "id", 120), need(args, "member", 120));
-        return { text: `Group roster now has ${members.length} member(s).` };
+        const id = need(args, "id", 120);
+        const expectedVersion = await requireEntityVersion(await store.getGroup(id), args, `Assignment group not found: ${id}`);
+        const members = await store.removeGroupMember(id, need(args, "member", 120), expectedVersion);
+        const group = await store.getGroup(id);
+        return { text: `Group roster now has ${members.length} member(s). version: ${group?.version ?? ""}` };
       },
     },
 
     {
       name: "update_project",
-      description: "Rename a project and/or edit its description by id, name, or slug.",
+      description: "Rename a project and/or edit its description by id, name, or slug. Requires expected_version. A rename bumps the version of every record in that project.",
       inputSchema: schema(
         {
           id: { ...str, description: "Project id, name, or slug." },
           name: str,
           description: str,
+          expected_version: { type: "integer" },
         },
         ["id"],
       ),
       async handler(args): Promise<McpToolResult> {
-        const updated = await store.updateProject(need(args, "id", 120), {
+        const id = need(args, "id", 120);
+        const projects = await store.listProjects(true);
+        const needle = id.toLowerCase();
+        const current = projects.find((project) => project.id === id || project.slug === needle || project.name.toLowerCase() === needle) ?? null;
+        const expectedVersion = await requireEntityVersion(current, args, `Project not found: ${id}`);
+        const updated = await store.updateProject(id, {
+          expectedVersion,
           ...(args.name !== undefined ? { name: cut(args.name, 80) } : {}),
           ...(args.description !== undefined ? { description: cut(args.description, 400) } : {}),
         });
@@ -1675,19 +1787,23 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
 
     {
       name: "add_watcher",
-      description: "Add a Directory member to a record Watch List without replacing the existing watchers.",
+      description: "Add a Directory member to a record Watch List without replacing the existing watchers. Requires expected_version.",
       inputSchema: schema(
         {
           id: { ...str, description: "Record id or title." },
           member: { ...str, description: "Directory member id, handle, or name." },
           actor: str,
           actor_id: str,
+          expected_version: { type: "integer" },
         },
         ["id", "member"],
       ),
       async handler(args, ctx): Promise<McpToolResult> {
         const found = await resolveNoteByNameOrId(store, need(args, "id", 200), undefined, ctx);
-        const updated = await store.addWatcher(found.id, need(args, "member", 120), actorFrom(args, ctx));
+        const member = need(args, "member", 120);
+        if (!(await store.findMember(member))) throw new Error(`Directory member not found: ${member}`);
+        const expectedVersion = await requireNoteVersion(store, found, args);
+        const updated = await store.addWatcher(found.id, member, { ...actorFrom(args, ctx), expectedVersion });
         return {
           text: `Watch List for "${updated.title}": ${updated.watchers.map((m) => `@${m.handle}`).join(", ") || "(empty)"}`,
           target: updated.id,
@@ -1697,19 +1813,23 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
 
     {
       name: "remove_watcher",
-      description: "Remove a Directory member from a record Watch List without replacing the remaining watchers.",
+      description: "Remove a Directory member from a record Watch List without replacing the remaining watchers. Requires expected_version.",
       inputSchema: schema(
         {
           id: { ...str, description: "Record id or title." },
           member: { ...str, description: "Directory member id, handle, or name." },
           actor: str,
           actor_id: str,
+          expected_version: { type: "integer" },
         },
         ["id", "member"],
       ),
       async handler(args, ctx): Promise<McpToolResult> {
         const found = await resolveNoteByNameOrId(store, need(args, "id", 200), undefined, ctx);
-        const updated = await store.removeWatcher(found.id, need(args, "member", 120), actorFrom(args, ctx));
+        const member = need(args, "member", 120);
+        if (!(await store.findMember(member))) throw new Error(`Directory member not found: ${member}`);
+        const expectedVersion = await requireNoteVersion(store, found, args);
+        const updated = await store.removeWatcher(found.id, member, { ...actorFrom(args, ctx), expectedVersion });
         return {
           text: `Watch List for "${updated.title}": ${updated.watchers.map((m) => `@${m.handle}`).join(", ") || "(empty)"}`,
           target: updated.id,
@@ -1738,14 +1858,14 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
 
     {
       name: "list_global_webhooks",
-      description: "List optional global firehose webhooks and their label filters. Empty filters fire for every record. Includes such as for:alfred limit the hook; excludes such as -watchdog skip matching records and win over includes. Bearer secrets are never returned; has_bearer indicates whether a secret is stored.",
+      description: "List optional global firehose webhooks, their label filters, and version. Empty filters fire for every record. Includes such as for:alfred limit the hook; excludes such as -watchdog skip matching records and win over includes. Bearer secrets are never returned; has_bearer indicates whether a secret is stored.",
       inputSchema: schema({}),
       async handler(): Promise<McpToolResult> {
         const hooks = await store.listHooks();
         if (hooks.length === 0) return { text: "No global firehose webhooks configured." };
         return {
           text: hooks
-            .map((h) => `- ${h.name} (${h.environment}) ${h.url} | has_bearer: ${h.hasBearer} | has_signing_secret: ${h.hasSigningSecret} | label_filters: ${h.webhookLabels.join(",") || "none"} | id: ${h.id}`)
+            .map((h) => `- ${h.name} (${h.environment}) ${h.url} | has_bearer: ${h.hasBearer} | has_signing_secret: ${h.hasSigningSecret} | label_filters: ${h.webhookLabels.join(",") || "none"} | version: ${h.version} | id: ${h.id}`)
             .join("\n"),
         };
       },
@@ -1753,7 +1873,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
 
     {
       name: "create_global_webhook",
-      description: "Create or update a global firehose webhook. webhook_labels accepts include labels such as for:alfred and exclude labels such as -watchdog. Empty filters fire for every record. Excludes win over includes. Secrets are encrypted at rest and never returned.",
+      description: "Create or update a global firehose webhook. Updating an existing hook requires expected_version. webhook_labels accepts include labels such as for:alfred and exclude labels such as -watchdog. Empty filters fire for every record. Excludes win over includes. Secrets are encrypted at rest and never returned.",
       inputSchema: schema(
         {
           name: str,
@@ -1764,15 +1884,23 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
           webhook_labels: { type: "array", items: str, description: "Include labels, or excludes prefixed with -, e.g. for:alfred or -watchdog." },
           environment: { ...str, description: "all, preview, or production." },
           id: str,
+          expected_version: { type: "integer" },
         },
         ["name", "url"],
       ),
       async handler(args): Promise<McpToolResult> {
         const envRaw = optional(args, "environment", 20);
         const environment = envRaw === "preview" || envRaw === "production" ? envRaw : "all";
+        const hookId = optional(args, "id", 120) || undefined;
+        let expectedVersion: number | undefined;
+        if (hookId) {
+          const hooks = await store.listHooks();
+          expectedVersion = await requireEntityVersion(hooks.find((hook) => hook.id === hookId) ?? null, args, "Webhook not found");
+        }
         store.lastGeneratedSigningSecret = "";
         const hook = await store.saveHook({
-          id: optional(args, "id", 120) || undefined,
+          id: hookId,
+          expectedVersion,
           name: need(args, "name", 80),
           url: need(args, "url", 500),
           bearer: optional(args, "bearer", 500) || undefined,
@@ -1794,10 +1922,13 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
 
     {
       name: "delete_global_webhook",
-      description: "Delete a global firehose webhook by id.",
-      inputSchema: schema({ id: str }, ["id"]),
+      description: "Delete a global firehose webhook by id. Requires expected_version.",
+      inputSchema: schema({ id: str, expected_version: { type: "integer" } }, ["id"]),
       async handler(args): Promise<McpToolResult> {
-        const ok = await store.deleteHook(need(args, "id", 120));
+        const id = need(args, "id", 120);
+        const hooks = await store.listHooks();
+        const expectedVersion = await requireEntityVersion(hooks.find((hook) => hook.id === id) ?? null, args, "Webhook not found");
+        const ok = await store.deleteHook(id, expectedVersion);
         if (!ok) throw new Error("Webhook not found");
         return { text: `Deleted global webhook ${cut(args.id, 120)}.` };
       },
@@ -1817,7 +1948,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     {
       name: "link_records",
       description:
-        "Link two Board records. kind is blocked_by (from is blocked by to) or related_to. Self-links and blocked_by cycles are rejected.",
+        "Link two Board records. kind is blocked_by (from is blocked by to) or related_to. Self-links and blocked_by cycles are rejected. Requires expected_version for the from record. A successful link bumps both records and commits with the version check.",
       inputSchema: schema(
         {
           from_id: str,
@@ -1825,6 +1956,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
           kind: { ...str, description: "blocked_by or related_to" },
           actor: str,
           actor_id: str,
+          expected_version: { type: "integer" },
         },
         ["from_id", "to_id", "kind"],
       ),
@@ -1832,14 +1964,17 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
         const fromId = need(args, "from_id", 120);
         const toId = need(args, "to_id", 120);
         const kind = need(args, "kind", 20);
-        const link = await store.linkRecords(fromId, toId, kind, actorFrom(args, ctx));
-        return { text: `Linked ${link.fromId} ${link.kind} ${link.toId}`, target: link.fromId };
+        const from = await store.getNoteById(fromId) ? await requireVisibleNote(store, fromId, ctx) : await resolveNoteByNameOrId(store, fromId, undefined, ctx);
+        const to = await store.getNoteById(toId) ? await requireVisibleNote(store, toId, ctx) : await resolveNoteByNameOrId(store, toId, undefined, ctx);
+        const expectedVersion = await requireNoteVersion(store, from, args);
+        const link = await store.linkRecords(from.id, to.id, kind, { ...actorFrom(args, ctx), expectedVersion });
+        return { text: `Linked ${link.fromId} ${link.kind} ${link.toId}. version: ${link.version}`, target: link.fromId };
       },
     },
 
     {
       name: "unlink_records",
-      description: "Remove a blocked_by or related_to link between two Board records.",
+      description: "Remove a blocked_by or related_to link between two Board records. Requires expected_version for the from record. A successful unlink bumps the version of both records.",
       inputSchema: schema(
         {
           from_id: str,
@@ -1847,6 +1982,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
           kind: { ...str, description: "blocked_by or related_to" },
           actor: str,
           actor_id: str,
+          expected_version: { type: "integer" },
         },
         ["from_id", "to_id", "kind"],
       ),
@@ -1854,8 +1990,11 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
         const fromId = need(args, "from_id", 120);
         const toId = need(args, "to_id", 120);
         const kind = need(args, "kind", 20);
-        const result = await store.unlinkRecords(fromId, toId, kind, actorFrom(args, ctx));
-        return { text: result.removed ? `Unlinked ${fromId} ${kind} ${toId}` : "No matching link found.", target: fromId };
+        const from = await store.getNoteById(fromId) ? await requireVisibleNote(store, fromId, ctx) : await resolveNoteByNameOrId(store, fromId, undefined, ctx);
+        const to = await store.getNoteById(toId) ? await requireVisibleNote(store, toId, ctx) : await resolveNoteByNameOrId(store, toId, undefined, ctx);
+        const expectedVersion = await requireNoteVersion(store, from, args);
+        const result = await store.unlinkRecords(from.id, to.id, kind, { ...actorFrom(args, ctx), expectedVersion });
+        return { text: result.removed ? `Unlinked ${fromId} ${kind} ${toId}. version: ${result.version}` : "No matching link found.", target: fromId };
       },
     },
 
@@ -1966,20 +2105,28 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     },
     {
       name: "rename_label",
-      description: "Rename a label. Key restrictions that used the old name are updated.",
-      inputSchema: schema({ name: str, new_name: str }, ["name", "new_name"]),
+      description: "Rename a label. Requires expected_version. Key restrictions that used the old name are updated. Affected records bump once.",
+      inputSchema: schema({ name: str, new_name: str, expected_version: { type: "integer" } }, ["name", "new_name"]),
       async handler(args): Promise<McpToolResult> {
-        const renamed = await store.renameLabel(need(args, "name", 48), need(args, "new_name", 48));
-        return { text: `Renamed label to ${renamed.name}.` };
+        const name = need(args, "name", 48).trim().toLowerCase();
+        const labels = await store.listLabels();
+        const current = labels.find((item) => item.name === name) ?? null;
+        const expectedVersion = await requireEntityVersion(current, args, `Label not found: ${name}`);
+        const renamed = await store.renameLabel(name, need(args, "new_name", 48), expectedVersion);
+        return { text: `Renamed label to ${renamed.name}. version: ${renamed.version}` };
       },
     },
     {
       name: "delete_label",
-      description: "Delete a label. Restricted keys that lose their last label stay restricted and match nothing.",
-      inputSchema: schema({ name: str }, ["name"]),
+      description: "Delete a label. Requires expected_version. Restricted keys that lose their last label stay restricted and match nothing.",
+      inputSchema: schema({ name: str, expected_version: { type: "integer" } }, ["name"]),
       async handler(args): Promise<McpToolResult> {
-        await store.deleteLabel(need(args, "name", 48));
-        return { text: `Deleted label ${need(args, "name", 48)}.` };
+        const name = need(args, "name", 48).trim().toLowerCase();
+        const labels = await store.listLabels();
+        const current = labels.find((item) => item.name === name) ?? null;
+        const expectedVersion = await requireEntityVersion(current, args, `Label not found: ${name}`);
+        await store.deleteLabel(name, expectedVersion);
+        return { text: `Deleted label ${name}.` };
       },
     },
     {
@@ -2034,6 +2181,10 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     tool.handler = async (args, ctx) => {
       const scope = scopeFromIdentity(ctx.identity);
       const projects = await store.listProjects(true);
+      ctx.redactConflictCurrent = async (current) => {
+        const all = await store.listAllNotes(true);
+        return redactConflictPayload(current, scope, projects, all);
+      };
       if (tool.name === "create_note" || tool.name === "capture" || tool.name === "leave_handoff" || tool.name === "open_daily_note" || tool.name === "add_to_named_note") {
         const defaults = applyCreateDefaults(
           scope,

@@ -37,8 +37,8 @@ function rpcResult(id: JsonRpcId, result: unknown) {
   return { jsonrpc: "2.0", id, result };
 }
 
-function rpcError(id: JsonRpcId, code: number, message: string, data?: Record<string, unknown>) {
-  return { jsonrpc: "2.0", id, error: { code, message, ...(data ? { data } : {}) } };
+function rpcError(id: JsonRpcId, code: number, message: string, data?: unknown) {
+  return { jsonrpc: "2.0", id, error: data === undefined ? { code, message } : { code, message, data } };
 }
 
 function spaceArgMatches(boundSpace: string, spaceArg: string): boolean {
@@ -272,6 +272,10 @@ export function createMcpHttpHandler(options: McpHandlerOptions) {
               spaceId: boundSpace,
             }),
           ).catch(() => undefined);
+        }
+
+        if (result.rpcError) {
+          return rpcError(id, result.rpcError.code, result.rpcError.message, result.rpcError.data);
         }
 
         return rpcResult(id, {

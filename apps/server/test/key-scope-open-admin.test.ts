@@ -4,7 +4,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createDbClient, mcpScopeFor, restScopeFor } from "@open-mcp/core";
 import { createOpenMcpApp, type OpenMcpAppInstance } from "../src/server/app.js";
 import { TEST_ADMIN_PASSWORD, TEST_ORIGIN } from "./admin-auth.js";
-import { fillRoute, keyJson, mcpCall } from "./key-scope-helpers.js";
+import { fillRoute, keyJson, mcpCall, withVersionHeaders } from "./key-scope-helpers.js";
 
 const HIDDEN_TITLE = "payroll secret zebra";
 const HOOK = "unit-test-secret-encryption-key-2026";
@@ -88,13 +88,15 @@ async function openAdminJson(
   path: string,
   init: RequestInit = {},
 ) {
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    origin: TEST_ORIGIN,
+    ...(init.headers as Record<string, string> | undefined),
+  };
+  const next = await withVersionHeaders(instance, path, init, headers);
   const res = await instance.app.request(`http://127.0.0.1:3000${path}`, {
-    ...init,
-    headers: {
-      "content-type": "application/json",
-      origin: TEST_ORIGIN,
-      ...(init.headers as Record<string, string> | undefined),
-    },
+    ...next,
+    headers,
   });
   const text = await res.text();
   let body: Record<string, unknown> = {};
@@ -111,13 +113,15 @@ async function passwordAdminJson(
   path: string,
   init: RequestInit = {},
 ) {
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    authorization: `Bearer ${TEST_ADMIN_PASSWORD}`,
+    ...(init.headers as Record<string, string> | undefined),
+  };
+  const next = await withVersionHeaders(instance, path, init, headers);
   const res = await instance.app.request(`http://127.0.0.1:3000${path}`, {
-    ...init,
-    headers: {
-      "content-type": "application/json",
-      authorization: `Bearer ${TEST_ADMIN_PASSWORD}`,
-      ...(init.headers as Record<string, string> | undefined),
-    },
+    ...next,
+    headers,
   });
   const text = await res.text();
   let body: Record<string, unknown> = {};
