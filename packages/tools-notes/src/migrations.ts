@@ -436,6 +436,70 @@ export const NOTES_MIGRATIONS: DbMigration[] = [
         ) n
        where trim(tag) <> ''
       on conflict do nothing;
+
+      create or replace function board_space_ref_guard() returns trigger as $$
+      begin
+        if tg_table_name = 'board_notes' then
+          if coalesce(new.assigned_to_id, '') <> '' and not exists (
+            select 1 from directory_members m where m.id = new.assigned_to_id and m.space_id = new.space_id
+          ) then
+            raise exception 'cross-space assignee';
+          end if;
+          if coalesce(new.group_id, '') <> '' and not exists (
+            select 1 from assignment_groups g where g.id = new.group_id and g.space_id = new.space_id
+          ) then
+            raise exception 'cross-space group';
+          end if;
+          if coalesce(new.project_id, '') <> '' and not exists (
+            select 1 from projects p where p.id = new.project_id and p.space_id = new.space_id
+          ) then
+            raise exception 'cross-space project';
+          end if;
+          if coalesce(new.parent_id, '') <> '' and not exists (
+            select 1 from board_notes p where p.id = new.parent_id and p.space_id = new.space_id
+          ) then
+            raise exception 'cross-space parent';
+          end if;
+        elsif tg_table_name = 'record_links' then
+          if not exists (select 1 from board_notes n where n.id = new.from_id and n.space_id = new.space_id)
+             or not exists (select 1 from board_notes n where n.id = new.to_id and n.space_id = new.space_id) then
+            raise exception 'cross-space link';
+          end if;
+        elsif tg_table_name = 'record_watchers' then
+          if not exists (select 1 from board_notes n where n.id = new.record_id and n.space_id = new.space_id)
+             or not exists (select 1 from directory_members m where m.id = new.member_id and m.space_id = new.space_id) then
+            raise exception 'cross-space watcher';
+          end if;
+        elsif tg_table_name = 'mcp_keys' then
+          if coalesce(new.member_id, '') <> '' and not exists (
+            select 1 from directory_members m where m.id = new.member_id and m.space_id = new.space_id
+          ) then
+            raise exception 'cross-space key member';
+          end if;
+        end if;
+        return new;
+      end;
+      $$ language plpgsql;
+
+      drop trigger if exists board_notes_space_ref_guard on board_notes;
+      create trigger board_notes_space_ref_guard
+        before insert or update on board_notes
+        for each row execute function board_space_ref_guard();
+
+      drop trigger if exists record_links_space_ref_guard on record_links;
+      create trigger record_links_space_ref_guard
+        before insert or update on record_links
+        for each row execute function board_space_ref_guard();
+
+      drop trigger if exists record_watchers_space_ref_guard on record_watchers;
+      create trigger record_watchers_space_ref_guard
+        before insert or update on record_watchers
+        for each row execute function board_space_ref_guard();
+
+      drop trigger if exists mcp_keys_space_ref_guard on mcp_keys;
+      create trigger mcp_keys_space_ref_guard
+        before insert or update on mcp_keys
+        for each row execute function board_space_ref_guard();
     `,
   },
 ];

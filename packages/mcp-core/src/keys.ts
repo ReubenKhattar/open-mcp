@@ -39,6 +39,15 @@ export interface CreatedApiKey {
   token: string;
 }
 
+export class KeyDeleteError extends Error {
+  readonly reason: "active" | "not_found";
+  constructor(reason: "active" | "not_found", message: string) {
+    super(message);
+    this.name = "KeyDeleteError";
+    this.reason = reason;
+  }
+}
+
 export interface KeyAuditEvent {
   id: string;
   keyId: string;
@@ -199,8 +208,8 @@ export class ApiKeyStore {
   async revokeKey(id: string, actor = "admin"): Promise<ApiKeyRecord | null> {
     if (this.revocation) {
       const existing = await this.db.query<{ id: string; token_hash: string }>(
-        "select id, token_hash from mcp_keys where id = $1 and status = 'active'",
-        [id],
+        "select id, token_hash from mcp_keys where id = $1 and status = 'active' and space_id = $2",
+        [id, currentSpaceId()],
       );
       const row = existing.rows[0];
       if (!row) return null;
@@ -210,9 +219,9 @@ export class ApiKeyStore {
     const res = await this.db.query<KeyRow>(
       `update mcp_keys
        set status = 'revoked', revoked_at = now()
-       where id = $1 and status = 'active'
+       where id = $1 and status = 'active' and space_id = $2
        returning ${KEY_COLUMNS}`,
-      [id],
+      [id, currentSpaceId()],
     );
     const row = res.rows[0];
     if (!row) return null;
@@ -251,8 +260,8 @@ export class ApiKeyStore {
     actor = "admin",
   ): Promise<ApiKeyRecord | null> {
     const existing = await this.db.query<KeyRow>(
-      `select ${KEY_COLUMNS} from mcp_keys where id = $1 limit 1`,
-      [id],
+      `select ${KEY_COLUMNS} from mcp_keys where id = $1 and space_id = $2 limit 1`,
+      [id, currentSpaceId()],
     );
     const row = existing.rows[0];
     if (!row) return null;
@@ -290,8 +299,8 @@ export class ApiKeyStore {
 
   async rotateKey(id: string, actor = "admin"): Promise<CreatedApiKey | null> {
     const existing = await this.db.query<KeyRow>(
-      `select ${KEY_COLUMNS} from mcp_keys where id = $1 limit 1`,
-      [id],
+      `select ${KEY_COLUMNS} from mcp_keys where id = $1 and space_id = $2 limit 1`,
+      [id, currentSpaceId()],
     );
     const row = existing.rows[0];
     if (!row || row.status !== "active") return null;
@@ -309,15 +318,47 @@ export class ApiKeyStore {
     });
   }
 
-  async deleteRevokedKey(id: string): Promise<ApiKeyRecord | null> {
+  async getKey(id: string): Promise<ApiKeyRecord | null> {
     const existing = await this.db.query<KeyRow>(
-      `select ${KEY_COLUMNS} from mcp_keys where id = $1 limit 1`,
-      [id],
+      `select ${KEY_COLUMNS} from mcp_keys where id = $1 and space_id = $2 limit 1`,
+      [id, currentSpaceId()],
+    );
+    return existing.rows[0] ? toKeyRecord(existing.rows[0]) : null;
+  }
+
+  async deleteRevokedKey(id: string, actor = "admin"): Promise<ApiKeyRecord> {
+    const existing = await this.db.query<KeyRow & { token_hash: string }>(
+      `select ${KEY_COLUMNS} from mcp_keys where id = $1 and space_id = $2 limit 1`,
+      [id, currentSpaceId()],
     );
     const row = existing.rows[0];
-    if (!row || row.status !== "revoked") return null;
-    await this.db.query("delete from mcp_keys where id = $1 and status = 'revoked'", [id]);
-    return toKeyRecord(row);
+    if (!row) {
+      throw new KeyDeleteError("not_found", "API key not found");
+    }
+    if (row.status !== "revoked") {
+      throw new KeyDeleteError("active", "Revoke this key before deleting it.");
+    }
+    if (this.revocation) {
+      const { appendRevocations } = await import("./denylist.js");
+      appendRevocations(this.revocation, [{ id: row.id, tokenHash: row.token_hash }]);
+    }
+    const deleted = await this.db.query(
+      "delete from mcp_keys where id = $1 and space_id = $2 and status = 'revoked'",
+      [id, currentSpaceId()],
+    );
+    if (!deleted.rowCount) {
+      throw new KeyDeleteError("not_found", "API key not found");
+    }
+    const key = toKeyRecord(row);
+    await this.logEvent({
+      keyId: key.id,
+      keyLabel: key.label,
+      kind: "deleted",
+      actor,
+      ok: true,
+      target: key.tokenPrefix,
+    });
+    return key;
   }
 
   async renameRestrictedLabel(spaceId: string, from: string, to: string): Promise<void> {

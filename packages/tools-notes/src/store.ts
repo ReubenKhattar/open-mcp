@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { currentSpaceId, type DbClient } from "@open-mcp/core";
+import { currentSpaceId, NOT_FOUND, ScopeError, type DbClient } from "@open-mcp/core";
 import {
   deriveHandleFromName,
   memberMatchesQuery,
@@ -137,6 +137,7 @@ type GroupRow = {
   webhook_bearer_enc: string;
   webhook_signing_secret_enc?: string;
   webhook_labels?: string;
+  space_id?: string;
   created_at: string | Date;
   updated_at: string | Date;
 };
@@ -535,6 +536,7 @@ export interface NoteWriteInput extends MutationActorInput {
   slaAt?: string | null;
   blockedBy?: string[];
   relatedTo?: string[];
+  scopeGuard?: (next: { project: string; tags: string[]; audience: string }) => void;
 }
 
 export interface NotePatchInput extends MutationActorInput {
@@ -561,6 +563,7 @@ export interface NotePatchInput extends MutationActorInput {
   slaAt?: string | null;
   blockedBy?: string[];
   relatedTo?: string[];
+  scopeGuard?: (next: { project: string; tags: string[]; audience: string }) => void;
 }
 
 export class NotesStore {
@@ -711,9 +714,10 @@ export class NotesStore {
   private async attachGraph(notes: BoardNote[]): Promise<BoardNote[]> {
     if (notes.length === 0) return notes;
     const [links, children] = await Promise.all([
-      this.db.query<LinkRow>("select * from record_links"),
+      this.db.query<LinkRow>("select * from record_links where space_id = $1", [currentSpaceId()]),
       this.db.query<{ parent_id: string; count: string | number }>(
-        "select parent_id, count(*) as count from board_notes where parent_id is not null and parent_id <> '' and trashed_at is null group by parent_id",
+        "select parent_id, count(*) as count from board_notes where space_id = $1 and parent_id is not null and parent_id <> '' and trashed_at is null group by parent_id",
+        [currentSpaceId()],
       ),
     ]);
     const byId = new Map(notes.map((note) => [note.id, note]));
@@ -724,8 +728,8 @@ export class NotesStore {
     }
     if (missingIds.size > 0) {
       const extra = await this.db.query<NoteRow>(
-        `select * from board_notes where id in (${[...missingIds].map((_, i) => `$${i + 1}`).join(", ")})`,
-        [...missingIds],
+        `select * from board_notes where space_id = $${missingIds.size + 1} and id in (${[...missingIds].map((_, i) => `$${i + 1}`).join(", ")})`,
+        [...missingIds, currentSpaceId()],
       );
       const members = await this.memberMap();
       for (const row of extra.rows) byId.set(row.id, toNote(row, members));
@@ -776,9 +780,9 @@ export class NotesStore {
     const handle = normalizeHandle(trimmed);
     const res = await this.db.query<MemberRow>(
       `select * from directory_members
-       where id = $1 or lower(handle) = lower($2) or lower(name) = lower($1)
+       where space_id = $3 and (id = $1 or lower(handle) = lower($2) or lower(name) = lower($1))
        limit 1`,
-      [trimmed, handle || trimmed],
+      [trimmed, handle || trimmed, currentSpaceId()],
     );
     if (res.rows[0]) return this.flagMember(toMember(res.rows[0]));
     const members = await this.listMembers();
@@ -887,9 +891,9 @@ export class NotesStore {
   ): Promise<DirectoryMember> {
     const existingRow = await this.db.query<MemberRow>(
       `select * from directory_members
-       where id = $1 or lower(handle) = lower($2) or lower(name) = lower($1)
+       where space_id = $3 and (id = $1 or lower(handle) = lower($2) or lower(name) = lower($1))
        limit 1`,
-      [idOrHandle.trim(), normalizeHandle(idOrHandle)],
+      [idOrHandle.trim(), normalizeHandle(idOrHandle), currentSpaceId()],
     );
     const existing = existingRow.rows[0];
     if (!existing) throw new Error(`Directory member not found: ${idOrHandle}`);
@@ -1327,8 +1331,8 @@ export class NotesStore {
     if (!trimmed) throw new Error("Project id is required");
     const slug = slugify(trimmed);
     const existingRes = await this.db.query<ProjectRow>(
-      "select * from projects where id = $1 or slug = $2 or lower(name) = lower($1) limit 1",
-      [trimmed, slug],
+      "select * from projects where space_id = $3 and (id = $1 or slug = $2 or lower(name) = lower($1)) limit 1",
+      [trimmed, slug, currentSpaceId()],
     );
     const existing = existingRes.rows[0];
     if (!existing) throw new Error(`Project not found: ${idOrName}`);
@@ -1370,9 +1374,9 @@ export class NotesStore {
     const res = await this.db.query<ProjectRow>(
       `update projects
        set archived_at = now(), updated_at = now()
-       where (id = $1 or slug = $2 or lower(name) = lower($1)) and archived_at is null
+       where space_id = $3 and (id = $1 or slug = $2 or lower(name) = lower($1)) and archived_at is null
        returning *`,
-      [trimmed, slug],
+      [trimmed, slug, currentSpaceId()],
     );
     const project = res.rows[0] ? toProject(res.rows[0]) : null;
     if (project) this.emitChange("projects", project.id);
@@ -1384,6 +1388,11 @@ export class NotesStore {
     if (!name) return this.defaultProject;
     const existing = await this.findProject(name);
     if (existing) return existing.name;
+    const foreign = await this.db.query<{ id: string }>(
+      "select id from projects where id = $1 or slug = $2 or lower(name) = lower($3) limit 1",
+      [name, slugify(name), name],
+    );
+    if (foreign.rows[0]) throw new ScopeError(NOT_FOUND, 404, -32004);
     const created = await this.createProject({ name });
     return created.name;
   }
@@ -1410,7 +1419,7 @@ export class NotesStore {
 
   async listGroupMembers(idOrName: string): Promise<MemberSummary[]> {
     const group = await this.findGroup(idOrName);
-    if (!group) throw new Error(`Assignment group not found: ${idOrName}`);
+    if (!group) throw new ScopeError(NOT_FOUND, 404, -32004);
     const memberMap = await this.memberMap();
     const res = await this.db.query<GroupMemberRow>(
       "select * from group_members where group_id = $1 order by created_at asc",
@@ -1423,9 +1432,9 @@ export class NotesStore {
 
   async addGroupMember(idOrName: string, memberIdOrHandle: string): Promise<MemberSummary[]> {
     const group = await this.findGroup(idOrName);
-    if (!group) throw new Error(`Assignment group not found: ${idOrName}`);
+    if (!group) throw new ScopeError(NOT_FOUND, 404, -32004);
     const member = await this.findMember(memberIdOrHandle);
-    if (!member) throw new Error(`Directory member not found: ${memberIdOrHandle}`);
+    if (!member) throw new ScopeError(NOT_FOUND, 404, -32004);
     await this.db.query(
       `insert into group_members (id, group_id, member_id)
        values ($1, $2, $3)
@@ -1438,9 +1447,9 @@ export class NotesStore {
 
   async removeGroupMember(idOrName: string, memberIdOrHandle: string): Promise<MemberSummary[]> {
     const group = await this.findGroup(idOrName);
-    if (!group) throw new Error(`Assignment group not found: ${idOrName}`);
+    if (!group) throw new ScopeError(NOT_FOUND, 404, -32004);
     const member = await this.findMember(memberIdOrHandle);
-    if (!member) throw new Error(`Directory member not found: ${memberIdOrHandle}`);
+    if (!member) throw new ScopeError(NOT_FOUND, 404, -32004);
     await this.db.query("delete from group_members where group_id = $1 and member_id = $2", [group.id, member.id]);
     this.emitChange("groups", group.id);
     return this.listGroupMembers(group.id);
@@ -1506,8 +1515,8 @@ export class NotesStore {
     if (!trimmed) return null;
     const slug = slugify(trimmed);
     const res = await this.db.query<GroupRow>(
-      "select * from assignment_groups where id = $1 or slug = $2 or lower(name) = lower($1) limit 1",
-      [trimmed, slug],
+      "select * from assignment_groups where space_id = $3 and (id = $1 or slug = $2 or lower(name) = lower($1)) limit 1",
+      [trimmed, slug, currentSpaceId()],
     );
     return res.rows[0] ?? null;
   }
@@ -1646,7 +1655,8 @@ export class NotesStore {
   async resolveOptionalGroup(raw?: string | null, groupId?: string | null): Promise<{ name: string; id: string }> {
     if (groupId?.trim()) {
       const byId = await this.findGroup(groupId.trim());
-      if (byId) return { name: byId.name, id: byId.id };
+      if (byId && (byId.space_id ?? currentSpaceId()) === currentSpaceId()) return { name: byId.name, id: byId.id };
+      throw new ScopeError(NOT_FOUND, 404, -32004);
     }
     const name = (raw ?? "").trim();
     if (!name) return { name: "", id: "" };
@@ -1724,12 +1734,12 @@ export class NotesStore {
   }
 
   async deleteHook(id: string): Promise<boolean> {
-    const res = await this.db.query("delete from note_hooks where id = $1", [id]);
+    const res = await this.db.query("delete from note_hooks where id = $1 and space_id = $2", [id, currentSpaceId()]);
     return res.rowCount > 0;
   }
 
   async getDecryptedHook(id: string): Promise<{ url: string; bearer: string; signingSecret: string } | null> {
-    const res = await this.db.query<HookRow>("select * from note_hooks where id = $1 limit 1", [id]);
+    const res = await this.db.query<HookRow>("select * from note_hooks where id = $1 and space_id = $2 limit 1", [id, currentSpaceId()]);
     const row = res.rows[0];
     if (!row) return null;
     return {
@@ -2016,6 +2026,9 @@ export class NotesStore {
     if (input.claimedBy !== undefined) claimedBy = (input.claimedBy ?? "").trim().slice(0, 80);
     if (assignedToId) {
       const member = await this.getMemberById(assignedToId);
+      if (!member && (input.assignedToId !== undefined || input.assignedTo !== undefined)) {
+        throw new ScopeError(NOT_FOUND, 404, -32004);
+      }
       if (member && !claimedBy) claimedBy = member.name;
       if (member && input.assignedToId !== undefined) claimedBy = member.name;
       if (member && input.assignedTo !== undefined) claimedBy = member.name;
@@ -2086,6 +2099,7 @@ export class NotesStore {
 
     const id = input.id?.trim() || randomUUID();
     const parentId = await this.resolveParentId(id, input.parentId);
+    input.scopeGuard?.({ project, tags, audience });
     const callerSnap = await this.callerSnapshot(ownership.callerId);
     const res = await this.db.query<NoteRow>(
       `insert into board_notes
@@ -2155,7 +2169,7 @@ export class NotesStore {
 
   async updateNote(id: string, patch: NotePatchInput): Promise<BoardNote> {
     const existing = await this.getNoteById(id);
-    if (!existing) throw new Error(`Note not found: ${id}`);
+    if (!existing) throw new ScopeError(NOT_FOUND, 404, -32004);
     const actor = await this.resolveActor(patch);
 
     const title = patch.title !== undefined ? patch.title.trim().slice(0, 200) : existing.title;
@@ -2207,45 +2221,48 @@ export class NotesStore {
     const slaChanged = (slaAt || "") !== (existing.slaAt || "");
 
     const callerSnap = await this.callerSnapshot(ownership.callerId);
-    const res = await this.db.query<NoteRow>(
-      `update board_notes
-       set title = $2, body = $3, project = $4, folder = $5, tags = $6,
-           audience = $7, kind = $8, status = $9, priority = $10, claimed_by = $11, pinned = $12,
-           caller_id = $13, caller_name = $14, caller_handle = $15, caller_kind = $16,
-           assigned_to_id = $17, watch_list = $18, group_id = $19,
-           parent_id = $20, due_at = $21, sla_at = $22,
-           due_escalated_at = case when $23 then null else due_escalated_at end,
-           sla_escalated_at = case when $24 then null else sla_escalated_at end,
-           updated_at = now()
-       where id = $1
-       returning *`,
-      [
-        id,
-        title,
-        body,
-        project,
-        folder,
-        tags.join(","),
-        audience,
-        kind,
-        status,
-        priority,
-        ownership.claimedBy,
-        pinned,
-        ownership.callerId,
-        callerSnap.name,
-        callerSnap.handle,
-        callerSnap.kind,
-        ownership.assignedToId,
-        serializeWatchList(watchList),
-        groupId,
-        parentId || null,
-        dueAt,
-        slaAt,
-        dueChanged,
-        slaChanged,
-      ],
-    );
+    const res = await this.db.withTransaction(async (tx) => {
+      patch.scopeGuard?.({ project, tags, audience });
+      return tx.query<NoteRow>(
+        `update board_notes
+         set title = $2, body = $3, project = $4, folder = $5, tags = $6,
+             audience = $7, kind = $8, status = $9, priority = $10, claimed_by = $11, pinned = $12,
+             caller_id = $13, caller_name = $14, caller_handle = $15, caller_kind = $16,
+             assigned_to_id = $17, watch_list = $18, group_id = $19,
+             parent_id = $20, due_at = $21, sla_at = $22,
+             due_escalated_at = case when $23 then null else due_escalated_at end,
+             sla_escalated_at = case when $24 then null else sla_escalated_at end,
+             updated_at = now()
+         where id = $1
+         returning *`,
+        [
+          id,
+          title,
+          body,
+          project,
+          folder,
+          tags.join(","),
+          audience,
+          kind,
+          status,
+          priority,
+          ownership.claimedBy,
+          pinned,
+          ownership.callerId,
+          callerSnap.name,
+          callerSnap.handle,
+          callerSnap.kind,
+          ownership.assignedToId,
+          serializeWatchList(watchList),
+          groupId,
+          parentId || null,
+          dueAt,
+          slaAt,
+          dueChanged,
+          slaChanged,
+        ],
+      );
+    });
     let note = await this.hydrate(res.rows[0]);
 
     const assignedChanged = note.assignedToId !== existing.assignedToId;
@@ -2348,7 +2365,7 @@ export class NotesStore {
 
   async appendToNote(id: string, text: string, actor?: MutationActorInput): Promise<BoardNote> {
     const existing = await this.getNoteById(id);
-    if (!existing) throw new Error(`Note not found: ${id}`);
+    if (!existing) throw new ScopeError(NOT_FOUND, 404, -32004);
     const addition = text.trim();
     if (!addition) throw new Error("Text to append is required");
     return this.updateNote(id, { comment: addition, ...actor });
@@ -2378,10 +2395,10 @@ export class NotesStore {
 
   async trashNote(id: string, actorInput?: MutationActorInput): Promise<BoardNote> {
     const res = await this.db.query<NoteRow>(
-      "update board_notes set trashed_at = now(), updated_at = now() where id = $1 returning *",
-      [id],
+      "update board_notes set trashed_at = now(), updated_at = now() where id = $1 and space_id = $2 returning *",
+      [id, currentSpaceId()],
     );
-    if (!res.rows[0]) throw new Error(`Note not found: ${id}`);
+    if (!res.rows[0]) throw new ScopeError(NOT_FOUND, 404, -32004);
     const note = await this.hydrate(res.rows[0]);
     const actor = actorInput ? await this.resolveActor(actorInput) : null;
     await this.recordActivity({
@@ -2398,10 +2415,10 @@ export class NotesStore {
 
   async restoreNote(id: string, actorInput?: MutationActorInput): Promise<BoardNote> {
     const res = await this.db.query<NoteRow>(
-      "update board_notes set trashed_at = null, updated_at = now() where id = $1 returning *",
-      [id],
+      "update board_notes set trashed_at = null, updated_at = now() where id = $1 and space_id = $2 returning *",
+      [id, currentSpaceId()],
     );
-    if (!res.rows[0]) throw new Error(`Note not found: ${id}`);
+    if (!res.rows[0]) throw new ScopeError(NOT_FOUND, 404, -32004);
     const note = await this.hydrate(res.rows[0]);
     const actor = actorInput ? await this.resolveActor(actorInput) : null;
     await this.recordActivity({
@@ -2418,16 +2435,16 @@ export class NotesStore {
 
   async addWatcher(id: string, memberIdOrHandle: string, actor?: MutationActorInput): Promise<BoardNote> {
     const existing = await this.getNoteById(id);
-    if (!existing) throw new Error(`Note not found: ${id}`);
+    if (!existing) throw new ScopeError(NOT_FOUND, 404, -32004);
     const member = await this.findMember(memberIdOrHandle);
-    if (!member) throw new Error(`Directory member not found: ${memberIdOrHandle}`);
+    if (!member) throw new ScopeError(NOT_FOUND, 404, -32004);
     if (existing.watchList.includes(member.id)) return existing;
     return this.updateNote(id, { watchList: [...existing.watchList, member.id], ...actor });
   }
 
   async removeWatcher(id: string, memberIdOrHandle: string, actor?: MutationActorInput): Promise<BoardNote> {
     const existing = await this.getNoteById(id);
-    if (!existing) throw new Error(`Note not found: ${id}`);
+    if (!existing) throw new ScopeError(NOT_FOUND, 404, -32004);
     const member = await this.findMember(memberIdOrHandle);
     const targetId = member?.id ?? memberIdOrHandle.trim();
     return this.updateNote(id, {
@@ -2448,7 +2465,7 @@ export class NotesStore {
 
   async listActivity(recordId: string): Promise<RecordActivity[]> {
     const note = await this.getNoteById(recordId);
-    if (!note) throw new Error(`Note not found: ${recordId}`);
+    if (!note) throw new ScopeError(NOT_FOUND, 404, -32004);
     const res = await this.db.query<ActivityRow>(
       "select * from record_activities where record_id = $1 order by created_at asc, id asc",
       [recordId],
@@ -2519,7 +2536,7 @@ export class NotesStore {
   }
 
   async getDelivery(id: string): Promise<WebhookDelivery | null> {
-    const res = await this.db.query<DeliveryRow>("select * from webhook_deliveries where id = $1 limit 1", [id]);
+    const res = await this.db.query<DeliveryRow>("select * from webhook_deliveries where id = $1 and space_id = $2 limit 1", [id, currentSpaceId()]);
     return res.rows[0] ? this.flagDelivery(toDelivery(res.rows[0])) : null;
   }
 
@@ -3246,7 +3263,7 @@ export class NotesStore {
 
   async listSubtasks(parentId: string): Promise<BoardNote[]> {
     const parent = await this.getNoteById(parentId);
-    if (!parent) throw new Error(`Note not found: ${parentId}`);
+    if (!parent) throw new ScopeError(NOT_FOUND, 404, -32004);
     const res = await this.db.query<NoteRow>(
       "select * from board_notes where parent_id = $1 and trashed_at is null order by updated_at desc",
       [parentId],
@@ -3268,7 +3285,7 @@ export class NotesStore {
     links: RecordLink[];
   }> {
     const record = await this.getNoteById(recordId);
-    if (!record) throw new Error(`Note not found: ${recordId}`);
+    if (!record) throw new ScopeError(NOT_FOUND, 404, -32004);
     const parent = record.parentId ? await this.getNoteById(record.parentId) : null;
     const subtasks = await this.listSubtasks(recordId);
     const links = await this.db.query<LinkRow>(
@@ -3454,7 +3471,7 @@ export class NotesStore {
     if (byId && !byId.trashedAt) return byId;
     const notes = await this.listAllNotes(false);
     const match = notes.find((note) => note.title.toLowerCase() === idOrName.trim().toLowerCase());
-    if (!match) throw new Error(`Note not found: ${idOrName}`);
+    if (!match) throw new ScopeError(NOT_FOUND, 404, -32004);
     return match;
   }
 
@@ -3463,7 +3480,7 @@ export class NotesStore {
     if (!raw) return "";
     if (raw === recordId) throw new Error("A record cannot be its own parent");
     const parent = await this.getNoteById(raw);
-    if (!parent || parent.trashedAt) throw new Error(`Parent record not found: ${raw}`);
+    if (!parent || parent.trashedAt) throw new ScopeError(NOT_FOUND, 404, -32004);
     let cursor = parent.parentId;
     const seen = new Set<string>([recordId, parent.id]);
     while (cursor) {
@@ -3638,7 +3655,7 @@ export class NotesStore {
 
   async purgeNote(id: string): Promise<void> {
     const existing = await this.getNoteById(id);
-    if (!existing) throw new Error(`Note not found: ${id}`);
+    if (!existing) throw new ScopeError(NOT_FOUND, 404, -32004);
     await this.db.query("delete from record_activities where record_id = $1", [id]);
     await this.db.query("delete from record_links where from_id = $1 or to_id = $1", [id]);
     await this.db.query("delete from board_change_log where record_id = $1", [id]);

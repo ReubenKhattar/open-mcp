@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Copy, KeyRound, ShieldOff } from "lucide-react";
+import { Copy, KeyRound, ShieldOff, Trash2 } from "lucide-react";
 import { apiFetch, type ApiKeyRecord, type DirectoryMember, type KeyAuditEvent } from "../api";
 
 type ClientKind = "generic" | "cursor" | "claude";
@@ -68,6 +68,20 @@ export function KeysConnectTab({ mcpUrl, serverName, members, refreshToken = 0 }
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to revoke key");
+    }
+  }
+
+  async function handleDelete(id: string, label: string) {
+    const confirmed = window.confirm(
+      `Delete revoked key ${label}? The audit history keeps the label and prefix. The key cannot be restored.`,
+    );
+    if (!confirmed) return;
+    setError("");
+    try {
+      await apiFetch(`/api/keys/${id}`, { method: "DELETE" });
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to delete key");
     }
   }
 
@@ -239,9 +253,13 @@ export function KeysConnectTab({ mcpUrl, serverName, members, refreshToken = 0 }
                   <td><span className={`pill ${k.status === "active" ? "ok" : "danger"}`}>{k.status}</span></td>
                   <td className="muted">{k.lastUsedAt ? new Date(k.lastUsedAt).toLocaleString() : "Never"}</td>
                   <td>
-                    {k.status === "active" && (
+                    {k.status === "active" ? (
                       <button type="button" className="danger sm" onClick={() => void handleRevoke(k.id)}>
                         <ShieldOff size={12} /> Revoke
+                      </button>
+                    ) : (
+                      <button type="button" className="danger sm" onClick={() => void handleDelete(k.id, k.label)}>
+                        <Trash2 size={12} /> Delete
                       </button>
                     )}
                   </td>

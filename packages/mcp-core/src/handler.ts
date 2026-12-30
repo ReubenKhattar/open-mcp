@@ -200,7 +200,8 @@ export function createMcpHttpHandler(options: McpHandlerOptions) {
             ? (params.arguments as Record<string, unknown>)
             : {};
 
-        const required = mcpScopeFor(toolName);
+        const listed = mcpScopeFor(toolName);
+        const required = listed ?? (options.registry.hasTool(toolName) ? null : "admin");
         if (required) {
           try {
             authorizeScope({
@@ -238,6 +239,9 @@ export function createMcpHttpHandler(options: McpHandlerOptions) {
           options.registry.callTool(toolName, args, { identity, request }),
         );
         if (result.rpcCode) {
+          if (result.rpcCode === MCP_NOT_FOUND) {
+            return rpcError(id, MCP_NOT_FOUND, "Not found.");
+          }
           return rpcError(id, result.rpcCode, result.text, result.rpcData);
         }
 

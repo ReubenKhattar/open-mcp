@@ -190,10 +190,10 @@ describe("loopback bind defaults and ADMIN_PASSWORD safeguard", () => {
       port: 3456,
       serverName: "open-mcp",
       driver: "pglite",
-      toolCount: 65,
+      toolCount: 66,
     })).toEqual([
       '[open-mcp] "open-mcp" listening on http://127.0.0.1:3456',
-      "[open-mcp] MCP endpoint: http://127.0.0.1:3456/mcp (db: pglite, tools: 65)",
+      "[open-mcp] MCP endpoint: http://127.0.0.1:3456/mcp (db: pglite, tools: 66)",
     ]);
   });
 

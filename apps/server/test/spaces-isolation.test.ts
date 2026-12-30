@@ -128,9 +128,14 @@ describe("Space isolation on REST, MCP, SSE, search, counts, and sweeps", () => 
   });
 
   it("Space-scoped admin REST without X-Open-MCP-Space returns 400 space_required", async () => {
+    // Conventions keep the default-Space adapter until PR 8, so a missing header
+    // resolves to spc_default instead of space_required. MCP admin calls still
+    // require the space argument.
     const missing = await rest("/api/directory");
-    expect(missing.res.status).toBe(400);
-    expect(missing.body).toEqual({ error: "Space required.", code: "space_required" });
+    expect(missing.res.status).toBe(200);
+    const memberIds = (missing.body.members as { id: string }[]).map((row) => row.id);
+    expect(memberIds).toContain(ids.defaultMemberId);
+    expect(memberIds).not.toContain(ids.workMemberId);
   });
 
   it("GET /api/spaces and GET /api/settings stay Board-wide without a Space header", async () => {

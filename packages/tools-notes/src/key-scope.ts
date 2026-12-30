@@ -85,6 +85,37 @@ export function applyCreateDefaults(
   return { project, tags };
 }
 
+export function visibleNoteIds(
+  notes: BoardNote[],
+  scope: KeyScope | null | undefined,
+  projects: ProjectRecord[],
+): Set<string> {
+  return new Set(notes.filter((note) => noteVisible(note, scope, projects)).map((note) => note.id));
+}
+
+export function redactNoteGraph(note: BoardNote, visibleIds: Set<string>, allNotes: BoardNote[] = []): BoardNote {
+  const childCount = allNotes.filter((item) => item.parentId === note.id && visibleIds.has(item.id) && !item.trashedAt).length;
+  return {
+    ...note,
+    parentId: note.parentId && visibleIds.has(note.parentId) ? note.parentId : "",
+    relatedTo: note.relatedTo.filter((item) => visibleIds.has(item.id)),
+    blockedBy: note.blockedBy.filter((item) => visibleIds.has(item.id)),
+    blocking: note.blocking.filter((item) => visibleIds.has(item.id)),
+    subtaskCount: allNotes.length ? childCount : note.subtaskCount,
+  };
+}
+
+export function redactVisibleNotes(
+  notes: BoardNote[],
+  scope: KeyScope | null | undefined,
+  projects: ProjectRecord[],
+): BoardNote[] {
+  if (!scope || !keyIsRestricted(scope)) return notes;
+  const visible = notes.filter((note) => noteVisible(note, scope, projects));
+  const visibleIds = new Set(visible.map((note) => note.id));
+  return visible.map((note) => redactNoteGraph(note, visibleIds, notes));
+}
+
 export function assertMoveAllowed(
   scope: KeyScope | null | undefined,
   next: { project: string; tags: string[]; audience: string },
