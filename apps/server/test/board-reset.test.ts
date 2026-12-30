@@ -50,9 +50,9 @@ describe("POST /api/board/reset", () => {
     });
     expect(noOrigin.status).toBe(403);
 
-    const anonymous = await instance.app.request("http://127.0.0.1:3000/api/board/reset", {
+    const anonymous = await instance.app.request("http://127.0.0.1/api/board/reset", {
       method: "POST",
-      headers: browserHeaders(),
+      headers: browserHeaders({ origin: "http://127.0.0.1", "x-open-mcp-space": "spc_default" }),
       body: JSON.stringify({ scope: "space", confirm: "Default" }),
     });
     expect(anonymous.status).toBe(401);
@@ -87,7 +87,7 @@ describe("POST /api/board/reset", () => {
     const instance = await start();
     const login = await instance.app.request("http://127.0.0.1/api/auth/login", {
       method: "POST",
-      headers: browserHeaders(),
+      headers: browserHeaders({ origin: "http://127.0.0.1" }),
       body: JSON.stringify({ password: TEST_ADMIN_PASSWORD }),
     });
     const cookie = (login.headers.get("set-cookie") ?? "").split(";")[0] ?? "";

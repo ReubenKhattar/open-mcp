@@ -69,7 +69,7 @@ async function jsonRequest(
 ) {
   const res = await instance.app.request(`http://127.0.0.1:3000${path}`, {
     method: init.method ?? "GET",
-    headers: init.headers,
+    headers: { "X-Open-MCP-Space": "spc_default", ...(init.headers ?? {}) },
     body: init.body === undefined ? undefined : JSON.stringify(init.body),
   });
   const text = await res.text();
@@ -611,7 +611,7 @@ describe("adversarial admin CSRF, hosts, sessions, setup code, and recovery", ()
       headers: browserHeaders({ cookie: cookieA }),
     });
     expect(revoked.status).toBe(200);
-    const afterOne = await secured.app.request("http://127.0.0.1:3000/api/directory", { headers: { cookie: cookieB } });
+    const afterOne = await secured.app.request("http://127.0.0.1:3000/api/directory", { headers: { cookie: cookieB, "X-Open-MCP-Space": "spc_default" } });
     expect(afterOne.status).toBe(401);
     const stillA = await secured.app.request("http://127.0.0.1:3000/api/directory", { headers: { cookie: cookieA, "X-Open-MCP-Space": "spc_default" } });
     expect(stillA.status).toBe(200);
@@ -621,7 +621,7 @@ describe("adversarial admin CSRF, hosts, sessions, setup code, and recovery", ()
       headers: browserHeaders({ cookie: cookieA }),
     });
     expect(logoutAll.status).toBe(200);
-    const afterAll = await secured.app.request("http://127.0.0.1:3000/api/directory", { headers: { cookie: cookieA } });
+    const afterAll = await secured.app.request("http://127.0.0.1:3000/api/directory", { headers: { cookie: cookieA, "X-Open-MCP-Space": "spc_default" } });
     expect(afterAll.status).toBe(401);
   });
 
@@ -633,7 +633,7 @@ describe("adversarial admin CSRF, hosts, sessions, setup code, and recovery", ()
     });
     const cookie = `omcp_admin=${cookieValue(login.res.headers.get("set-cookie"), "omcp_admin")}`;
     await secured.db.query("update admin_sessions set expires_at = now() - interval '1 minute'");
-    const listed = await secured.app.request("http://127.0.0.1:3000/api/directory", { headers: { cookie } });
+    const listed = await secured.app.request("http://127.0.0.1:3000/api/directory", { headers: { cookie, "X-Open-MCP-Space": "spc_default" } });
     expect(listed.status).toBe(401);
   });
 

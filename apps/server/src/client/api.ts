@@ -330,11 +330,11 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> 
     credentials: "same-origin",
     headers,
   });
-  if (res.status === 401) {
-    onUnauthorized?.();
-  }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
+    if (res.status === 401 && !path.startsWith("/api/auth/") && path !== "/api/config") {
+      onUnauthorized?.();
+    }
     const payload = data as { error?: string; text?: string; code?: string };
     throw new ApiError(
       payload.error || payload.text || `Request failed (${res.status})`,
