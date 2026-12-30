@@ -575,6 +575,15 @@ export async function restoreBackup(options: {
       );
       if (projects.rows.length) await restorePr1UniqueConstraints(tx);
     }
+    if (currentInstallKind || openAdminWasDisabled) {
+      await tx.query(`
+        create table if not exists board_settings (
+          key text primary key,
+          value text not null default '',
+          updated_at timestamptz not null default now()
+        )
+      `);
+    }
     const settingsRemain = await tableExists(tx, "board_settings");
     if (settingsRemain && currentInstallKind) {
       await tx.query(

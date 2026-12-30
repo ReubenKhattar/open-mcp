@@ -289,6 +289,14 @@ export async function createOpenMcpApp(
     return bearer || (c.req.header("x-admin-token") ?? "");
   }
 
+  function presentedApiKeyToken(c: AdminContext): string {
+    const presented = machineCredential(c);
+    if (presented.startsWith("omcp_")) return presented;
+    const headerKey = (c.req.header("x-api-key") ?? "").trim();
+    if (headerKey.startsWith("omcp_")) return headerKey;
+    return "";
+  }
+
   function machineAuthorized(c: AdminContext): boolean {
     const presented = machineCredential(c);
     if (!presented) return false;
@@ -322,11 +330,13 @@ export async function createOpenMcpApp(
 
   async function isAdminAuthorized(c: AdminContext): Promise<boolean> {
     await refreshAdminState();
-    if (insecureOpenAdminActive()) return true;
+    // A presented MCP key is never an admin credential, including when open admin is on.
+    if (presentedApiKeyToken(c)) return false;
     if (machineCredential(c)) {
       // A presented machine credential must be valid. Do not fall through to the cookie.
       return machineAuthorized(c);
     }
+    if (insecureOpenAdminActive()) return true;
     return Boolean(await sessionFromRequest(c));
   }
 
@@ -560,7 +570,7 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
         });
         return c.text("Unauthorized", 401);
       }
-    } else if (!(await isAdminAuthorized(c)) && !insecureOpenAdminActive()) {
+    } else if (presentedApiKeyToken(c) || (!(await isAdminAuthorized(c)) && !insecureOpenAdminActive())) {
       return c.text("Unauthorized", 401);
     }
 
@@ -815,14 +825,15 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       await next();
       return;
     }
-    const presented = (c.req.header("authorization") ?? "").replace(/^Bearer\s+/i, "").trim();
-    if (presented.startsWith("omcp_")) {
+    const presented = presentedApiKeyToken(c);
+    if (presented) {
       const key = await keyStore.verifyToken(presented);
       if (key) {
         (c as unknown as { set: (k: string, v: unknown) => void }).set("apiKey", key);
         await next();
         return;
       }
+      return c.json({ error: "Unauthorized" }, 401);
     }
     if (!adminLockedNow() && presentedAdminCredential(c)) {
       const ip = clientIp(c);

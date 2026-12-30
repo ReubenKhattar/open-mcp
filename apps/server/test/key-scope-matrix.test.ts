@@ -42,7 +42,6 @@ const READ_MCP = [
   "list_record_links",
   "list_subtasks",
   "list_changes",
-  "get_settings",
 ];
 
 const WRITE_MCP = [
@@ -101,6 +100,7 @@ const ADMIN_MCP = [
   "retry_webhook_delivery",
   "replay_failed_webhook_deliveries",
   "revoke_grandfathered_lan_http",
+  "get_settings",
   "update_settings",
   "create_api_key",
   "update_api_key",
