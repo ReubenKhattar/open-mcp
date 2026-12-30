@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { randomToken, sha256Hex } from "./crypto.js";
 import type { DbClient } from "./db.js";
-import { currentSpaceId, DEFAULT_SPACE_ID } from "./space.js";
 
 export interface ApiKeyRecord {
   id: string;
@@ -14,7 +13,6 @@ export interface ApiKeyRecord {
   lastUsedAt: string | null;
   revokedAt: string | null;
   memberId: string | null;
-  spaceId: string;
 }
 
 export interface CreatedApiKey {
@@ -46,7 +44,6 @@ type KeyRow = {
   last_used_at: string | Date | null;
   revoked_at: string | Date | null;
   member_id?: string | null;
-  space_id?: string | null;
 };
 
 type EventRow = {
@@ -79,11 +76,11 @@ function toKeyRecord(row: KeyRow): ApiKeyRecord {
     lastUsedAt: row.last_used_at ? iso(row.last_used_at) : null,
     revokedAt: row.revoked_at ? iso(row.revoked_at) : null,
     memberId: row.member_id?.trim() ? row.member_id : null,
-    spaceId: row.space_id?.trim() || DEFAULT_SPACE_ID,
   };
 }
 
-const KEY_COLUMNS = "*";
+const KEY_COLUMNS =
+  "id, label, note, token_prefix, status, created_by, created_at, last_used_at, revoked_at, member_id";
 
 function toEventRecord(row: EventRow): KeyAuditEvent {
   return {

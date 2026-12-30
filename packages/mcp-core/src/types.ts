@@ -11,8 +11,6 @@ export interface McpAuthIdentity {
   label: string;
   /** Directory member bound to this API key, when configured. */
   memberId?: string;
-  /** Space this credential is bound to. */
-  spaceId?: string;
 }
 
 export interface McpCallContext {

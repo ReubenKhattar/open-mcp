@@ -41,4 +41,4 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @open-mcp/core --filter @open-mcp/tools-notes build
-      - run: pnpm exec vitest run packages/mcp-core/test/denylist.test.ts packages/mcp-core/test/backup.test.ts packages/mcp-core/test/transactions.test.ts packages/mcp-core/test/spaces.test.ts packages/tools-notes/test/spaces-migration.test.ts packages/tools-notes/test/spaces-restore.test.ts packages/tools-notes/test/restore-sequence.test.ts scripts/restore.cli.test.mjs
+      - run: pnpm exec vitest run packages/mcp-core/test/denylist.test.ts packages/mcp-core/test/backup.test.ts packages/mcp-core/test/transactions.test.ts scripts/restore.cli.test.mjs
