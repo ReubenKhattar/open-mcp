@@ -429,9 +429,11 @@ export function RecordDrawer({
               <button type="button" className="secondary sm" onClick={() => { baselineUpdatedAt.current = note.updatedAt; baseVersion.current = note.version ?? Date.parse(note.updatedAt); setEditing(true); }}>Edit</button>
             ) : (
               <div className="row">
-                <button id="record-save" type="button" className="sm record-save" onClick={() => void saveEdits()} disabled={saving}>
-                  <Save size={13} /> Save
-                </button>
+                {!inline && (
+                  <button id="record-save" type="button" className="sm record-save" onClick={() => void saveEdits()} disabled={saving}>
+                    <Save size={13} /> Save
+                  </button>
+                )}
                 <button type="button" className="secondary sm" onClick={() => { setEditing(false); setTitle(note.title); setBody(note.body); }}>
                   Cancel
                 </button>

@@ -248,6 +248,7 @@ export function WorkScreen({
         <Sheet title={strings.manage} onClose={() => { setLocalManage(false); onCloseManage?.(); }}>
           <ManagePanel
             projects={projects}
+            embedded
             onClose={() => { setLocalManage(false); onCloseManage?.(); }}
             onReload={async () => { await onReload?.(); }}
           />

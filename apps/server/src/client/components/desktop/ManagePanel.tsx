@@ -12,10 +12,12 @@ export function ManagePanel({
   projects,
   onClose,
   onReload,
+  embedded = false,
 }: {
   projects: ProjectRecord[];
   onClose: () => void;
   onReload: () => Promise<void>;
+  embedded?: boolean;
 }) {
   const [labels, setLabels] = useState<LabelRecord[]>([]);
   const [projectName, setProjectName] = useState("");
@@ -41,10 +43,12 @@ export function ManagePanel({
 
   return (
     <div className="manage-panel card" role="dialog" aria-modal="true" aria-labelledby="manage-title">
-      <div className="row space-between">
-        <h2 id="manage-title">{strings.manage}</h2>
-        <button type="button" className="secondary sm" onClick={onClose}>Close</button>
-      </div>
+      {!embedded && (
+        <div className="row space-between">
+          <h2 id="manage-title">{strings.manage}</h2>
+          <button type="button" className="secondary sm" onClick={onClose}>Close</button>
+        </div>
+      )}
       {error && <div className="error-banner">{error}<button type="button" className="secondary sm" onClick={() => void loadLabels()}>{strings.retry}</button></div>}
       <h3>Projects</h3>
       <form
@@ -59,7 +63,7 @@ export function ManagePanel({
             .catch((err) => setError(errorMessage(err, "Failed to create project")));
         }}
       >
-        <input value={projectName} onChange={(e) => setProjectName(e.target.value)} aria-label="Project Name" required />
+        <input value={projectName} onChange={(e) => setProjectName(e.target.value)} aria-label="Project Name" placeholder="Project name" required />
         <button type="submit">Create Project</button>
       </form>
       <ul className="plain-list">
@@ -103,7 +107,7 @@ export function ManagePanel({
             .catch((err) => setError(errorMessage(err, "Failed to create label")));
         }}
       >
-        <input value={labelName} onChange={(e) => setLabelName(e.target.value)} aria-label="Label" />
+        <input value={labelName} onChange={(e) => setLabelName(e.target.value)} aria-label="Label" placeholder="Label" />
         <button type="submit">Create label</button>
       </form>
     </div>

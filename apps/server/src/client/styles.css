@@ -707,20 +707,35 @@ table.data-table td.title-cell {
   touch-action: manipulation;
 }
 
+.sheet-body:has(.record-drawer.inline) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 0;
+}
+
 .record-drawer.inline {
   position: static;
   width: 100%;
-  height: auto;
+  height: 100%;
   max-height: none;
+  min-height: 0;
   border: 0;
   box-shadow: none;
   z-index: auto;
 }
 
+.record-drawer.inline .drawer-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
 .record-drawer.inline .drawer-actions {
-  position: sticky;
-  bottom: 0;
+  position: static;
+  flex-shrink: 0;
   background: var(--surface);
+  padding-bottom: calc(0.75rem + env(safe-area-inset-bottom));
 }
 
 .record-drawer,
