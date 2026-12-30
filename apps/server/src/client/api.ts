@@ -10,6 +10,14 @@ export interface AppConfig {
   authenticated: boolean;
   adminLocked?: boolean;
   insecureOpenAdmin?: boolean;
+  hasUiPassword?: boolean;
+  passwordConfigured?: boolean;
+  openAdminDisabled?: boolean;
+  localRequest?: boolean;
+  setupCodeRequired?: boolean;
+  canSetPassword?: boolean;
+  hostAllowlistPending?: boolean;
+  hostAllowlistWarning?: string;
   defaultProject: string;
   toolCount: number;
   modules: { name: string; version: string; description: string; toolCount: number }[];
@@ -296,6 +304,8 @@ const BOARD_WIDE_PREFIXES = [
   "/api/config",
   "/api/sessions",
   "/api/first-run",
+  "/api/allowed-hosts",
+  "/api/public-url",
   "/api/health",
   "/api/auth/login",
   "/api/auth/logout",

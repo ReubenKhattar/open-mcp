@@ -3,9 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  AdminStore,
   ApiKeyStore,
   CORE_MIGRATIONS,
   createDbClient,
+  decryptBackup,
   ensureDenylist,
   prepareDatabase,
   previewRestore,
@@ -81,6 +83,31 @@ describe("encrypted backups", () => {
     expect(restoredFirst?.label).toBe("one");
     expect(restoredFirst?.status).toBe("active");
     expect(restoredSecond?.status).toBe("revoked");
+  });
+
+  it("excludes admin password, sessions, and setup tables and keeps current admin rows on restore", async () => {
+    const { db, stateDir, backupDir } = await openDb();
+    opened.push(db);
+    const store = new AdminStore(db);
+    await store.saveFirstPassword({ password: "twelve-chars!" });
+    const oldSession = await store.createSession({ userAgent: "BackupPhone" });
+    const created = await store.createSetupCode();
+    await store.consumeSetupCode(created.code);
+    const file = await writeBackup({ db, stateDir, backupDir, hookKey: HOOK, reason: "manual" });
+    const snapshot = decryptBackup(readBackupFile(file), HOOK);
+    expect(snapshot.tables.admin_password).toBeUndefined();
+    expect(snapshot.tables.admin_sessions).toBeUndefined();
+    expect(snapshot.tables.admin_setup_codes).toBeUndefined();
+    expect(snapshot.tables.admin_setup_grants).toBeUndefined();
+
+    await store.changePassword({ currentSessionId: oldSession.id, newPassword: "current-password!" });
+    const current = await store.createSession({ userAgent: "CurrentPhone" });
+    await restoreBackup({ db, stateDir, backupPath: file, hookKey: HOOK });
+    expect(await store.verifyUiPassword("current-password!")).toBe(true);
+    expect(await store.verifyUiPassword("twelve-chars!")).toBe(false);
+    expect(await store.findValidSession(current.token)).toBeTruthy();
+    const sessions = await store.listSessions();
+    expect(sessions.some((row) => row.userAgent === "CurrentPhone")).toBe(true);
   });
 
   it("restores on the same install when the mirror is offline", async () => {

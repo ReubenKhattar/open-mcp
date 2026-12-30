@@ -2,20 +2,45 @@ import { expect, test } from "@playwright/test";
 import { adminJson as json, loginAdmin } from "./admin";
 import { isPhoneProject, openArea, signInBoard, startServer } from "./helpers";
 
-test.describe("Board v2 journeys", () => {
-  test("upgrade install skips the first-run wizard", async ({ page, baseURL }) => {
-    const firstRun = await fetch(`${baseURL}/api/first-run`, {
-      headers: { cookie: await loginAdmin(baseURL!) },
-    });
-    expect(firstRun.status, "GET /api/first-run").toBe(200);
-    expect(firstRun.headers.get("content-type") ?? "", "GET /api/first-run content-type").toMatch(/json/);
-    const body = await firstRun.json() as { status?: string; installKind?: string; install_kind?: string };
-    expect(body.installKind ?? body.install_kind).toBe("upgrade");
-    expect(["done", "skipped"]).toContain(body.status);
 
-    await signInBoard(page, baseURL!);
-    await expect(page.getByRole("heading", { name: "Work" }).first()).toBeVisible();
-    await expect(page.getByRole("heading", { name: "First run" })).toHaveCount(0);
+test.describe("Board v2 journeys", () => {
+  test("upgrade install skips the first-run wizard", async ({ page }, testInfo) => {
+    const port = testInfo.project.name === "desktop" ? 3484 : testInfo.project.name === "iphone-se" ? 3485 : 3486;
+    const password = "upgrade-admin-password";
+    const dataDir = `/tmp/open-mcp-e2e-upgrade-${port}`;
+    const first = await startServer(port, { ADMIN_PASSWORD: password, PGLITE_DATA_DIR: dataDir });
+    first.kill("SIGTERM");
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    const { createRequire } = await import("node:module");
+    const require = createRequire(new URL("../../../packages/mcp-core/package.json", import.meta.url));
+    const { PGlite } = require("@electric-sql/pglite") as { PGlite: new (path: string) => { query: (sql: string) => Promise<unknown>; close: () => Promise<void> } };
+    const db = new PGlite(dataDir);
+    await db.query("delete from board_settings where key in ('install_kind', 'first_run')");
+    await db.close();
+    const server = await startServer(port, { ADMIN_PASSWORD: password, PGLITE_DATA_DIR: dataDir, OPEN_MCP_E2E_KEEP_DATA: "1" });
+    const origin = `http://127.0.0.1:${port}`;
+    try {
+      const login = await fetch(`${origin}/api/auth/login`, {
+        method: "POST",
+        headers: { "content-type": "application/json", origin },
+        body: JSON.stringify({ password }),
+      });
+      const cookie = (login.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+      const firstRun = await fetch(`${origin}/api/first-run`, { headers: { cookie } });
+      expect(firstRun.status, "GET /api/first-run").toBe(200);
+      expect(firstRun.headers.get("content-type") ?? "", "GET /api/first-run content-type").toMatch(/json/);
+      const body = await firstRun.json() as { status?: string; installKind?: string; install_kind?: string };
+      expect(body.installKind ?? body.install_kind).toBe("upgrade");
+      expect(["done", "skipped"]).toContain(body.status);
+
+      await page.goto(origin);
+      await page.getByLabel("Admin Password").fill(password);
+      await page.getByRole("button", { name: "Sign In" }).click();
+      await expect(page.getByRole("heading", { name: "Work" }).first()).toBeVisible();
+      await expect(page.getByRole("heading", { name: "First run" })).toHaveCount(0);
+    } finally {
+      server.kill("SIGTERM");
+    }
   });
 
   test("fresh install opens first run, sets a password, and can skip after that", async ({ page }, testInfo) => {

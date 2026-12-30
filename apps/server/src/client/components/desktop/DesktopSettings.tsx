@@ -134,7 +134,7 @@ export function DesktopSettings({
 
       {(!section || section === "spaces") && <SpacesSection spaces={spaces} detailId={spaceDetailId} onChanged={onSpacesChanged} onError={setError} />}
       {(!section || section === "timezone") && <TimezoneSection settings={settings} onSave={patchSettings} />}
-      {(!section || section === "public-url") && <PublicUrlSection settings={settings} config={config} onSave={patchSettings} />}
+      {(!section || section === "public-url") && <PublicUrlSection settings={settings} config={config} onSaved={() => load()} />}
       {(!section || section === "security") && <SecuritySection config={config} settings={settings} onError={setError} onNotice={setNotice} />}
       {(!section || section === "network") && <NetworkSection settings={settings} onSave={patchSettings} onError={setError} />}
       {(!section || section === "delivery") && <DeliverySection settings={settings} onSave={patchSettings} />}
@@ -221,18 +221,38 @@ function TimezoneSection({ settings, onSave }: { settings: BoardSettings | null;
 function PublicUrlSection({
   settings,
   config,
-  onSave,
+  onSaved,
 }: {
   settings: BoardSettings | null;
   config: AppConfig;
-  onSave: (body: Record<string, unknown>) => Promise<void>;
+  onSaved: () => Promise<void>;
 }) {
   const [value, setValue] = useState(settings?.publicUrl ?? "");
+  const [host, setHost] = useState("");
+  const [hosts, setHosts] = useState<{ host: string; https: boolean }[]>([]);
+  const [pending, setPending] = useState(Boolean(config.hostAllowlistPending));
+  const [warning, setWarning] = useState(config.hostAllowlistWarning ?? "");
+  const [error, setError] = useState("");
   useEffect(() => { setValue(settings?.publicUrl ?? ""); }, [settings?.publicUrl]);
+  useEffect(() => {
+    void apiFetch<{ hosts: { host: string; https: boolean }[]; hostAllowlistPending?: boolean; hostAllowlistWarning?: string }>("/api/allowed-hosts")
+      .then((data) => {
+        setHosts(data.hosts ?? []);
+        setPending(Boolean(data.hostAllowlistPending));
+        setWarning(data.hostAllowlistWarning ?? "");
+      })
+      .catch(() => undefined);
+  }, []);
   return (
     <section className="card" id="settings-public-url">
       <h2>{strings.publicUrl}</h2>
-      <p className="muted">Current reachable URL: {config.publicUrl || "unset"}. Changing Public URL can leave an installed phone app on the old origin until it is reinstalled.</p>
+      {pending && (
+        <div className="error-banner" role="alert">
+          {warning || "No public or tailnet host is registered. Host checks stay off until you register one."}
+        </div>
+      )}
+      <p className="muted">Current reachable URL: {config.publicUrl || "unset"}. Changing Public URL can leave an installed phone app on the old origin until it is reinstalled. A wrong host can lock out browser sessions.</p>
+      {error && <div className="error-banner">{error}</div>}
       <div className="field">
         <label htmlFor="public-url">{strings.publicUrl}</label>
         <input id="public-url" type="url" inputMode="url" enterKeyHint="done" autoCapitalize="off" autoCorrect="off" spellCheck={false} autoComplete="url" value={value} onChange={(e) => setValue(e.target.value)} />
@@ -240,12 +260,48 @@ function PublicUrlSection({
       <button
         type="button"
         onClick={() => {
-          const currentHost = config.publicUrl || window.location.host;
-          if (!window.confirm(`Change Public URL from ${currentHost} to ${value || "the environment value"}?`)) return;
-          void onSave({ publicUrl: value, public_url: value, confirmPublicUrl: true });
+          const currentHost = settings?.publicUrl || config.publicUrl || window.location.host;
+          const next = value || "the environment value";
+          if (!window.confirm(`Change Public URL from ${currentHost} to ${next}? A wrong host can lock out browser sessions.`)) return;
+          setError("");
+          void apiFetch("/api/public-url", {
+            method: "PATCH",
+            body: JSON.stringify({ publicUrl: value, public_url: value, confirmPublicUrl: true }),
+          }).then(() => onSaved()).catch((err) => setError(err instanceof Error ? err.message : "Could not save Public URL"));
         }}
       >
         {strings.save}
+      </button>
+      <h3>Allowed hosts</h3>
+      {hosts.length === 0 ? <p className="muted">No extra hosts are registered yet.</p> : (
+        <ul className="plain-list">
+          {hosts.map((item) => <li key={item.host}>{item.host}{item.https ? " · https" : ""}</li>)}
+        </ul>
+      )}
+      <div className="field">
+        <label htmlFor="allowed-host">Host to register</label>
+        <input id="allowed-host" type="text" inputMode="url" enterKeyHint="done" autoCapitalize="off" autoCorrect="off" spellCheck={false} autoComplete="off" value={host} onChange={(e) => setHost(e.target.value)} placeholder="board.tailnet.ts.net" />
+      </div>
+      <button
+        type="button"
+        className="secondary"
+        onClick={() => {
+          const next = host.trim();
+          if (!next) return;
+          if (!window.confirm(`Register host ${next}? Browser sessions must use a registered host.`)) return;
+          setError("");
+          void apiFetch<{ hosts: { host: string; https: boolean }[]; hostAllowlistPending?: boolean }>("/api/allowed-hosts", {
+            method: "POST",
+            body: JSON.stringify({ host: next, confirm: true }),
+          }).then((data) => {
+            setHosts(data.hosts ?? []);
+            setPending(Boolean(data.hostAllowlistPending));
+            setHost("");
+            return onSaved();
+          }).catch((err) => setError(err instanceof Error ? err.message : "Could not register host"));
+        }}
+      >
+        Register host
       </button>
     </section>
   );
@@ -315,7 +371,19 @@ function SecuritySection({
           {sessions.map((session) => (
             <li key={session.id} className="row space-between">
               <span>{session.userAgent || session.id}{session.current ? " (this device)" : ""}</span>
-              <button type="button" className="secondary sm" onClick={() => void apiFetch(`/api/sessions/${session.id}`, { method: "DELETE" }).then(() => setSessions((rows) => rows.filter((row) => row.id !== session.id)))}>{strings.signOut}</button>
+              <button
+                type="button"
+                className="secondary sm"
+                onClick={() => void apiFetch(`/api/sessions/${session.id}`, { method: "DELETE" }).then(() => {
+                  if (session.current) {
+                    window.location.reload();
+                    return;
+                  }
+                  setSessions((rows) => rows.filter((row) => row.id !== session.id));
+                })}
+              >
+                {strings.signOut}
+              </button>
             </li>
           ))}
         </ul>

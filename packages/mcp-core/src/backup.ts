@@ -34,7 +34,12 @@ export interface BackupSnapshot {
   tables: Record<string, Record<string, unknown>[]>;
 }
 
-const SKIP_TABLES = new Set<string>();
+const SKIP_TABLES = new Set([
+  "admin_password",
+  "admin_sessions",
+  "admin_setup_codes",
+  "admin_setup_grants",
+]);
 
 function deriveKey(hookKey: string): Buffer {
   return Buffer.from(hkdfSync("sha256", hookKey, Buffer.alloc(0), "open-mcp-backup-v1", 32));
@@ -307,7 +312,7 @@ export async function restoreBackup(options: {
   const installId = local?.installId || snapshot.installId;
 
   await options.db.withTransaction(async (tx) => {
-    const tables = Object.keys(snapshot.tables);
+    const tables = Object.keys(snapshot.tables).filter((table) => !SKIP_TABLES.has(table));
     for (const table of tables) {
       await tx.query(`delete from ${quoteIdent(table)}`);
     }

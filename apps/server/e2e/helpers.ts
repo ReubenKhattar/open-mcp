@@ -190,8 +190,10 @@ export async function waitForHealth(url: string) {
 
 export async function startServer(port: number, env: Record<string, string> = {}): Promise<ChildProcess> {
   const dataDir = env.PGLITE_DATA_DIR || `/tmp/open-mcp-e2e-pr8-${port}`;
-  rmSync(dataDir, { recursive: true, force: true });
-  mkdirSync(dataDir, { recursive: true });
+  if (env.OPEN_MCP_E2E_KEEP_DATA !== "1") {
+    rmSync(dataDir, { recursive: true, force: true });
+    mkdirSync(dataDir, { recursive: true });
+  }
   const child = spawn("node", ["dist/server/index.js"], {
     cwd: "apps/server",
     env: {

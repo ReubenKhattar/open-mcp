@@ -26,28 +26,28 @@ async function start(options: { password?: string; insecure?: boolean }) {
 }
 
 describe("first-run state", () => {
-  it("marks a password-protected boot as an upgrade and skips the wizard", async () => {
+  it("marks an empty password-protected boot as a fresh install", async () => {
     const instance = await start({ password: "upgrade-admin-password" });
     const res = await instance.app.request("http://127.0.0.1/api/first-run", {
       headers: { authorization: "Bearer upgrade-admin-password" },
     });
     expect(res.status).toBe(200);
     const body = await res.json() as { status: string; installKind: string };
-    expect(body.installKind).toBe("upgrade");
-    expect(body.status).toBe("done");
+    expect(body.installKind).toBe("fresh");
+    expect(body.status).toBe("in_progress");
   });
 
   it("keeps a skipped first run skipped when a later step patch arrives", async () => {
     const instance = await start({ insecure: true });
     const skipped = await instance.app.request("http://127.0.0.1/api/first-run", {
       method: "PATCH",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", origin: "http://127.0.0.1" },
       body: JSON.stringify({ status: "skipped", step: "done" }),
     });
     expect(skipped.status).toBe(200);
     const stale = await instance.app.request("http://127.0.0.1/api/first-run", {
       method: "PATCH",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", origin: "http://127.0.0.1" },
       body: JSON.stringify({ status: "in_progress", step: "spaces" }),
     });
     expect(stale.status).toBe(200);

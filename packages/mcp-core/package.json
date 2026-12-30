@@ -16,6 +16,7 @@
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.3.4",
+    "hash-wasm": "^4.13.0",
     "pg": "^8.14.1"
   },
   "devDependencies": {
