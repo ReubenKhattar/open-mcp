@@ -62,8 +62,10 @@ function backupAad(header: Pick<BackupHeader, "format" | "version" | "key_id" | 
     created_at: header.created_at,
     reason: header.reason,
   };
-  if (header.scope) payload.scope = header.scope;
-  if (header.space_id) payload.space_id = header.space_id;
+  if (header.scope) {
+    payload.scope = header.scope;
+    payload.space_id = header.space_id ?? "";
+  }
   return Buffer.from(JSON.stringify(payload), "utf8");
 }
 

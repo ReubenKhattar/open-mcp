@@ -1,6 +1,8 @@
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, statSync, writeFileSync } from "node:fs";
+import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { serve } from "@hono/node-server";
 import { afterEach, describe, expect, it } from "vitest";
 import { BACKUP_UPLOAD_MAX_BYTES } from "@open-mcp/core";
 import { createOpenMcpApp, type OpenMcpAppInstance } from "../src/server/app.js";
@@ -192,5 +194,81 @@ describe("backup upload, preview, and restore API", () => {
     expect(restored.status).toBe(400);
     const body = await restored.json() as { error: string };
     expect(body.error).toContain("confirm=true");
+  });
+
+  it("rejects a chunked upload with no Content-Length once the stream exceeds the cap", async () => {
+    const instance = await start(mkdtempSync(join(tmpdir(), "omcp-chunk-")));
+    const server = serve({ fetch: instance.app.fetch, port: 0, hostname: "127.0.0.1" });
+    await new Promise<void>((resolve) => server.once("listening", () => resolve()));
+    const address = server.address();
+    const port = typeof address === "object" && address ? address.port : 0;
+    try {
+      const status = await new Promise<number>((resolve, reject) => {
+        const outgoing = request({
+          hostname: "127.0.0.1",
+          port,
+          path: "/api/backups/upload",
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${TEST_ADMIN_PASSWORD}`,
+            "content-type": "application/json",
+            "transfer-encoding": "chunked",
+          },
+        }, (res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        });
+        outgoing.on("error", reject);
+        const chunk = Buffer.alloc(1024 * 1024, 97);
+        let sent = 0;
+        const writeMore = () => {
+          while (sent <= BACKUP_UPLOAD_MAX_BYTES) {
+            sent += chunk.length;
+            if (!outgoing.write(chunk)) {
+              outgoing.once("drain", writeMore);
+              return;
+            }
+          }
+          outgoing.end();
+        };
+        writeMore();
+      });
+      expect(status).toBe(413);
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((err) => err ? reject(err) : resolve()));
+    }
+  });
+
+  it("fails when the generated upload filename already exists with different content", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "omcp-collide-"));
+    const instance = await start(dataDir);
+    const created = await instance.app.request("http://127.0.0.1:3000/api/backups", {
+      method: "POST",
+      headers: adminHeaders(),
+      body: "{}",
+    });
+    const backup = await created.json() as { backup: { id: string; filename: string; scope: string; spaceId: string } };
+    expect(backup.backup.scope).toBe("board");
+    expect(backup.backup.spaceId).toBe("");
+    const download = await instance.app.request(`http://127.0.0.1:3000/api/backups/${backup.backup.id}/download`, {
+      headers: adminHeaders(),
+    });
+    const bytes = Buffer.from(await download.arrayBuffer());
+    const header = JSON.parse(bytes.toString("utf8")) as { scope?: string; space_id?: string };
+    expect(header.scope).toBe("board");
+    expect(header.space_id).toBe("");
+    const dest = join(dataDir, "backups", backup.backup.filename);
+    if (process.platform !== "win32") {
+      expect(statSync(dest).mode & 0o777).toBe(0o600);
+    }
+    writeFileSync(dest, Buffer.concat([bytes, Buffer.from("\n")]));
+    const collided = await instance.app.request("http://127.0.0.1:3000/api/backups/upload", {
+      method: "POST",
+      headers: adminHeaders(),
+      body: bytes,
+    });
+    expect(collided.status).toBe(400);
+    const body = await collided.json() as { error: string };
+    expect(body.error).toContain("different backup");
   });
 });

@@ -61,6 +61,15 @@ describe("encrypted backups", () => {
     expect(header.key_id).toMatch(/^[0-9a-f]{8}$/);
     expect(header.install_id).toMatch(/^[0-9a-f]{32}$/);
     expect(header.ciphertext.length).toBeGreaterThan(20);
+    expect(header.scope).toBe("board");
+    expect(header.space_id).toBe("");
+  });
+
+  it("rejects backup paths with Windows separators or ADS colons", async () => {
+    const { resolveBackupPath } = await import("../src/index.js");
+    expect(() => resolveBackupPath("/tmp/backups", "..\\escape.json")).toThrow("unsafe");
+    expect(() => resolveBackupPath("/tmp/backups", "backup.json:ads")).toThrow("unsafe");
+    expect(() => resolveBackupPath("/tmp/backups", "nested/backup.json")).toThrow("unsafe");
   });
 
   it("restores key hashes and keeps a key revoked after the backup", async () => {

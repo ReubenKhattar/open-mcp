@@ -134,6 +134,38 @@ describe("backup scheduler and retention", () => {
     expect(listed.backups.find((row) => row.id === created.id)?.mirrorWarning).toBe("");
   });
 
+  it("lists a mirror-only backup and clears failure rows after a later success", async () => {
+    const mirrorDir = mkdtempSync(join(tmpdir(), "omcp-mirror-only-"));
+    const { db, manager, backupDir, stateDir } = await openManager(mirrorDir);
+    opened.push(db);
+    const created = await manager.create("manual");
+    const local = join(backupDir, created.filename);
+    const mirrored = join(mirrorDir, created.filename);
+    const { copyFileSync, unlinkSync } = await import("node:fs");
+    copyFileSync(local, mirrored);
+    unlinkSync(local);
+    const listed = await manager.list();
+    expect(listed.backups.some((row) => row.id === created.id && row.mirrored)).toBe(true);
+    expect(await manager.filePath(created.id)).toContain(created.filename);
+
+    await expect(manager.create("manual")).resolves.toBeTruthy();
+    await db.query("update mcp_keys set label = label");
+    const failing = new BackupManager({
+      db,
+      stateDir,
+      backupDir,
+      hookKey: "open-mcp-local-dev-hook-encryption-key",
+      mirrorDir,
+    });
+    await expect(failing.create("manual")).rejects.toThrow("OPEN_MCP_HOOK_KEY");
+    const failedList = await failing.list();
+    expect(failedList.lastFailure).toBeTruthy();
+    await manager.create("manual");
+    const recovered = await manager.list();
+    expect(recovered.lastFailure).toBeNull();
+    expect(recovered.backups.some((row) => row.status === "failed")).toBe(false);
+  });
+
   it("keeps the local backup and records a mirror warning when the mirror write fails", async () => {
     const blocked = join(mkdtempSync(join(tmpdir(), "omcp-mirror-block-")), "not-a-dir");
     writeFileSync(blocked, "nope");

@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { basename, join } from "node:path";
-import { stat } from "node:fs/promises";
+import { basename, join, resolve } from "node:path";
+import { readdir, stat } from "node:fs/promises";
 import {
   backupFilename,
   decryptBackup,
@@ -112,6 +112,38 @@ function asIso(value: string | Date): string {
 
 function asBool(value: boolean | string | number | undefined): boolean {
   return value === true || value === "t" || value === "true" || value === 1 || value === "1";
+}
+
+async function withTimeout<T>(work: Promise<T>, timeoutMs = MIRROR_TIMEOUT_MS): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<T>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("timeout")), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function listBackupFilesAsync(backupDir: string, timeoutMs = MIRROR_TIMEOUT_MS): Promise<string[]> {
+  try {
+    const info = await withTimeout(stat(backupDir), timeoutMs);
+    if (!info.isDirectory()) return [];
+    const names = await withTimeout(readdir(backupDir), timeoutMs);
+    const files: string[] = [];
+    for (const name of names) {
+      if (!name.endsWith(".json") || name === "backup-index.json") continue;
+      const path = join(backupDir, name);
+      const fileInfo = await withTimeout(stat(path), timeoutMs);
+      if (fileInfo.isFile()) files.push(path);
+    }
+    return files;
+  } catch {
+    return [];
+  }
 }
 
 async function pathExists(path: string, timeoutMs = MIRROR_TIMEOUT_MS): Promise<boolean> {
@@ -358,9 +390,11 @@ export class BackupManager {
     mkdirSync(this.options.backupDir, { recursive: true });
     await this.retryMirrorCopies();
     const live = new Set<string>();
-    const dirs = [this.options.backupDir, this.mirrorDir()].filter(Boolean);
-    for (const dir of dirs) {
-      for (const path of listBackupFiles(dir)) {
+    const localFiles = listBackupFiles(this.options.backupDir);
+    const mirrorFiles = this.mirrorDir() ? await listBackupFilesAsync(this.mirrorDir()) : [];
+    for (const path of [...localFiles, ...mirrorFiles]) {
+      const dir = resolve(path).startsWith(resolve(this.options.backupDir)) ? this.options.backupDir : this.mirrorDir();
+      {
         try {
           const header = readBackupFile(path);
           const filename = basename(path);
@@ -396,6 +430,11 @@ export class BackupManager {
 
   async list(): Promise<BackupListPayload> {
     await this.syncFromDisk();
+    await this.options.db.query(
+      `delete from backup_catalog
+        where status = 'failed'
+          and created_at < coalesce((select max(created_at) from backup_catalog where status = 'ok'), created_at)`,
+    );
     const rows = await this.options.db.query<CatalogRow>(
       "select * from backup_catalog order by created_at desc",
     );
@@ -637,7 +676,7 @@ export class BackupManager {
       try {
         if (existsSync(dest)) {
           const existing = readFileSync(dest);
-          if (!existing.equals(bytes) && existing.toString("utf8").trim() !== bytes.toString("utf8").trim()) {
+          if (!existing.equals(bytes)) {
             throw new Error("A different backup already uses this filename.");
           }
         } else {
