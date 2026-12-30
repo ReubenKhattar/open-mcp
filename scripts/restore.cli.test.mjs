@@ -204,7 +204,9 @@ describe("scripts/restore.mjs", () => {
       expect(after.tables).not.toContain("record_watchers");
       expect(after.columns).toEqual(before.columns);
       expect(after.columns.some((column) =>
-        column.table_name !== "backup_catalog" && column.table_name !== "admin_audit_log" && (column.column_name === "space_id" || column.column_name === "project_id"),
+        (column.column_name === "space_id" || column.column_name === "project_id")
+        && column.table_name !== "backup_catalog"
+        && !String(column.table_name).startsWith("admin_"),
       )).toBe(false);
       expect(after.constraints).toEqual(before.constraints);
       expect(after.constraints.some((row) => /space/i.test(row.conname) || /space/i.test(row.def))).toBe(false);

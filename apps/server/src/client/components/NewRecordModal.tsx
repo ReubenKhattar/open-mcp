@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
 import type { AssignmentGroup, DirectoryMember, NoteKind, NotePriority, ProjectRecord } from "../api";
 import { fromDatetimeLocal } from "../lib/display";
@@ -53,6 +53,33 @@ export function NewRecordModal({
   const [parentId, setParentId] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const submitRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    const viewport = window.visualViewport;
+    const apply = () => {
+      if (!panelRef.current || !viewport) return;
+      const phone = window.matchMedia("(max-width: 820px)").matches;
+      panelRef.current.style.height = `${Math.min(viewport.height, window.innerHeight)}px`;
+      panelRef.current.style.maxHeight = `${viewport.height}px`;
+      if (phone) {
+        panelRef.current.style.top = `${viewport.offsetTop}px`;
+        panelRef.current.style.left = "0";
+        panelRef.current.style.right = "0";
+        panelRef.current.style.width = "100%";
+        panelRef.current.style.transform = "none";
+      }
+      submitRef.current?.scrollIntoView({ block: "nearest" });
+    };
+    apply();
+    viewport?.addEventListener("resize", apply);
+    viewport?.addEventListener("scroll", apply);
+    return () => {
+      viewport?.removeEventListener("resize", apply);
+      viewport?.removeEventListener("scroll", apply);
+    };
+  }, []);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -86,7 +113,7 @@ export function NewRecordModal({
   return (
     <>
       <div className="drawer-backdrop" onClick={onClose} />
-      <div className="modal-panel" role="dialog" aria-labelledby="new-record-title">
+      <div ref={panelRef} className="modal-panel" role="dialog" aria-labelledby="new-record-title">
         <div className="modal-head">
           <div>
             <h2 id="new-record-title">New Record</h2>
@@ -100,7 +127,20 @@ export function NewRecordModal({
           {error && <div className="error-banner">{error}</div>}
           <div className="field">
             <label htmlFor="new-record-title-input">Title</label>
-            <input id="new-record-title-input" value={title} onChange={(e) => setTitle(e.target.value)} required placeholder="Short descriptive title" />
+            <input
+              id="new-record-title-input"
+              type="text"
+              inputMode="text"
+              enterKeyHint="next"
+              autoCapitalize="sentences"
+              autoCorrect="on"
+              spellCheck={true}
+              autoComplete="off"
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              required
+              placeholder="Short descriptive title"
+            />
           </div>
           <div className="row">
             <div className="field">
@@ -160,7 +200,7 @@ export function NewRecordModal({
           <div className="row">
             <div className="field">
               <label htmlFor="new-record-due">Due Date</label>
-              <input id="new-record-due" type="datetime-local" value={dueLocal} onChange={(e) => setDueLocal(e.target.value)} />
+              <input id="new-record-due" type="datetime-local" inputMode="none" enterKeyHint="done" autoCapitalize="off" autoCorrect="off" spellCheck={false} autoComplete="off" value={dueLocal} onChange={(e) => setDueLocal(e.target.value)} />
             </div>
             <div className="field">
               <label htmlFor="new-record-sla">SLA</label>
@@ -183,6 +223,12 @@ export function NewRecordModal({
           <div className="field">
             <label>Body (Markdown, checklists supported)</label>
             <textarea
+              inputMode="text"
+              enterKeyHint="enter"
+              autoCapitalize="sentences"
+              autoCorrect="on"
+              spellCheck={true}
+              autoComplete="off"
               value={body}
               onChange={(e) => setBody(e.target.value)}
               placeholder={"Context and next steps...\n- [ ] First checklist item"}
@@ -190,11 +236,11 @@ export function NewRecordModal({
           </div>
           <div className="field">
             <label>Tags</label>
-            <input value={tagsText} onChange={(e) => setTagsText(e.target.value)} placeholder="comma, separated, tags" />
+            <input type="text" inputMode="text" enterKeyHint="done" autoCapitalize="off" autoCorrect="off" spellCheck={false} autoComplete="off" value={tagsText} onChange={(e) => setTagsText(e.target.value)} placeholder="comma, separated, tags" />
           </div>
           <div className="row space-between">
             <button type="button" className="secondary" onClick={onClose}>Cancel</button>
-            <button type="submit" disabled={saving || (kind === "handoff" && !assignedToId && !audience)}>{saving ? "Creating…" : "Create Record"}</button>
+            <button ref={submitRef} type="submit" disabled={saving || (kind === "handoff" && !assignedToId && !audience)}>{saving ? "Creating…" : "Create Record"}</button>
           </div>
         </form>
       </div>

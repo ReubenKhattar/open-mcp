@@ -437,11 +437,11 @@ async function main() {
       console.log(`Install kind    : ${installKind}`);
       console.log("Bind default    : HOST=127.0.0.1 (set HOST=0.0.0.0 for LAN/Docker).");
       console.log("Admin UI        : set a UI password from a local request. Phone setup uses pnpm run admin:setup-code. Recovery is pnpm run admin:recover. Setup does not write ADMIN_PASSWORD. Agents use the omcp_ API key on /mcp.");
-      console.log("Spaces          : existing data lives in the default Space (spc_default). Add Space stays disabled until the v2 screens land.");
       if (openAdmin) {
         console.log("Open admin      : OPEN_MCP_INSECURE_OPEN_ADMIN is set. First run can set the password. Setup does not mint a key unless --label is passed.");
       }
       console.log(`Allowed host    : registered ${effectiveBaseUrl} for Board, plus loopback and host.docker.internal.`);
+      console.log("Spaces          : existing data lives in the default Space (spc_default). The v2 screens can add more Spaces.");
       console.log("Trust proxy     : set OPEN_MCP_TRUST_PROXY=1 for Tailscale Serve. Forwarded client headers are trusted only when that flag is on and the socket peer is loopback.");
       if (key) {
         console.log(`API key label   : ${key.label}`);

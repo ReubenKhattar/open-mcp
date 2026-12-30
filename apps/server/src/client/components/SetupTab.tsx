@@ -161,7 +161,7 @@ export function SetupTab({
         <div className="row space-between">
           <div>
             <h2>Welcome to {config.serverName} · {config.appName}</h2>
-            <p className="muted" style={{ margin: "0 0 0.75rem", maxWidth: 720 }}>
+            <p className="muted muted-lead">
               This workspace uses a Directory of users and bots. Records default to Caller, Assigned To, and Watch List. When work is assigned or updated, the matching member webhook fires automatically. Label subscriptions and changed-since polling cover local runtimes that are offline for stretches. Assignment Groups remain optional for shared queues.
             </p>
             <div className="row">
@@ -187,11 +187,11 @@ export function SetupTab({
               <h3>1. Verify Your MCP Endpoint</h3>
               <span className="pill ok">Ready</span>
             </div>
-            <p className="muted" style={{ marginTop: 0 }}>
+            <p className="muted mt-0">
               Supports Streamable HTTP JSON-RPC, Bearer API keys, and OAuth 2.1 + PKCE discovery. Agents authenticate to <code>/mcp</code> with an <code>omcp_</code> API key. The admin password unlocks this Web UI only.
             </p>
             <div className="row">
-              <code style={{ padding: "0.45rem 0.7rem", wordBreak: "break-all" }}>{config.mcpUrl}</code>
+              <code className="code-block">{config.mcpUrl}</code>
               <button type="button" className="secondary sm" onClick={() => copy(config.mcpUrl, "url")}>
                 {copied === "url" ? "Copied!" : "Copy URL"}
               </button>
@@ -209,7 +209,7 @@ export function SetupTab({
                 <h3>2. Confirm the Directory Owner</h3>
                 {hasOwner && <span className="pill ok">{members.filter((m) => m.kind === "user").length} users</span>}
               </div>
-              <p className="muted" style={{ marginTop: 0 }}>
+              <p className="muted mt-0">
                 First-run setup seeds a human owner. Confirm or rename that owner here so Acting as, Caller, and Opened by Me have a real person.
               </p>
               <form onSubmit={handleOwner}>
@@ -231,7 +231,7 @@ export function SetupTab({
                 <h3>3. Onboard a Bot</h3>
                 {members.some((m) => m.kind === "bot") && <span className="pill ok">{members.filter((m) => m.kind === "bot").length} bots</span>}
               </div>
-              <p className="muted" style={{ marginTop: 0 }}>
+              <p className="muted mt-0">
                 One form captures name, handle, role, webhook URL, and Bearer secret. After onboarding, add an HMAC signing secret and label subscriptions such as <code>for:local-agent</code> in Directory. A global firehose can filter with includes such as <code>for:alfred</code> or excludes such as <code>-watchdog</code>. LAN HTTP stays off until you enable it in Directory settings. That setting only governs plain HTTP; HTTPS to private or loopback addresses is allowed. Already-stored LAN HTTP targets remain grandfathered until you revoke them.
               </p>
               <form onSubmit={handleBot}>
@@ -291,7 +291,7 @@ export function SetupTab({
               <h3>4. Generate an API Key</h3>
               {hasKeys && <span className="pill ok">{keys.length} active</span>}
             </div>
-            <p className="muted" style={{ marginTop: 0 }}>
+            <p className="muted mt-0">
               Create one labeled <code>omcp_</code> key per bot or editor. Bind the key to a Directory member (or match the label to a handle) so MCP mutations attribute <code>actor_id</code> and webhook loop guards work automatically.
             </p>
             <form onSubmit={handleQuickKey}>
@@ -302,7 +302,7 @@ export function SetupTab({
               <button type="submit">Generate omcp_ Key</button>
             </form>
             {createdToken && (
-              <div className="success-banner" style={{ marginTop: "0.85rem", marginBottom: 0 }}>
+              <div className="success-banner success-inline">
                 <strong>Copy this key now (shown once):</strong>
                 <pre className="code-block">{createdToken}</pre>
                 <button type="button" className="secondary sm" onClick={() => copy(createdToken, "token")}>
@@ -318,13 +318,13 @@ export function SetupTab({
         <div className="step-card">
           <span className="step-badge">5</span>
           <div className="step-content">
-            <div className="row space-between" style={{ marginBottom: "0.4rem" }}>
-              <h3 style={{ margin: 0 }}>5. Connect Your MCP Client</h3>
+            <div className="row space-between mb-8">
+              <h3 className="m-0">5. Connect Your MCP Client</h3>
               <button type="button" className="secondary sm" onClick={() => copy(snippets[clientKind], "snippet")}>
                 {copied === "snippet" ? "Copied!" : "Copy JSON"}
               </button>
             </div>
-            <p className="muted" style={{ marginTop: 0 }}>
+            <p className="muted mt-0">
               Paste this config into your MCP client. After connecting, call <code>list_directory</code>, then <code>leave_handoff</code> with <code>assigned_to</code>. Assignment Groups are optional.
             </p>
             <div className="sub-tabs">

@@ -199,12 +199,10 @@ describe("backup upload, preview, and restore API", () => {
       body: "{}",
     });
     expect(restored.status).toBe(400);
-    const body = await restored.json() as { error: string; code: string; message: string };
-    expect(body).toEqual({
-      error: "restore_confirm_required",
-      code: "restore_confirm_required",
-      message: "Restore requires confirm=true.",
-    });
+    const body = await restored.json() as { error: string; code: string; message?: string };
+    expect(body.code).toBe("restore_confirm_required");
+    expect(body.error).toBe("restore_confirm_required");
+    expect(body.message).toBe("Restore requires confirm=true.");
   });
 
   it("rejects restore confirm values other than boolean true", async () => {
@@ -222,7 +220,7 @@ describe("backup upload, preview, and restore API", () => {
         body: JSON.stringify({ confirm }),
       });
       expect(restored.status).toBe(400);
-      const body = await restored.json() as { error: string; code: string; message: string };
+      const body = await restored.json() as { error: string; code: string; message?: string };
       expect(body.code).toBe("restore_confirm_required");
       expect(body.error).toBe("restore_confirm_required");
       expect(body.message).toBe("Restore requires confirm=true.");
@@ -311,7 +309,8 @@ describe("backup upload, preview, and restore API", () => {
     });
     expect(collided.status).toBe(400);
     const body = await collided.json() as { error: string };
-    expect(body.error).toContain("different backup");
+    expect(body.error).toBe("upload_failed");
+    expect((body as { code?: string }).code).toBe("upload_failed");
   });
 
   it("re-uploads the original download after the stored copy was rewritten", async () => {

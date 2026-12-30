@@ -1,29 +1,55 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ACTING_AS_KEY, apiFetch, setUnauthorizedHandler, versionHeaders, type AppConfig, type BoardNote, type BoardPayload, type DirectoryMember } from "./api";
-import { BoardWorkspace, EMPTY_FILTERS, type BoardFilters } from "./components/BoardWorkspace";
-import { DirectoryTab } from "./components/DirectoryTab";
-import { GroupsProjectsTab } from "./components/GroupsProjectsTab";
+import {
+  ACTING_AS_KEY,
+  apiFetch,
+  setApiSpaceId,
+  setUnauthorizedHandler,
+  versionHeaders,
+  type AppConfig,
+  type BoardNote,
+  type BoardPayload,
+  type DirectoryMember,
+} from "./api";
+import { EMPTY_FILTERS, applyBoardFilters, type BoardFilters } from "./components/BoardWorkspace";
 import { HeaderBar } from "./components/HeaderBar";
-import { KeysConnectTab } from "./components/KeysConnectTab";
 import { NewRecordModal } from "./components/NewRecordModal";
 import { RecordDrawer } from "./components/RecordDrawer";
-import { SetupTab } from "./components/SetupTab";
-import { Sidebar, type ViewId } from "./components/Sidebar";
-import { isQueueItem } from "./lib/display";
+import { BottomTabBar } from "./components/shell/BottomTabBar";
+import { BulkBar } from "./components/shell/BulkBar";
+import { DesktopSidebar } from "./components/shell/DesktopSidebar";
+import { InsecureBanner } from "./components/shell/InsecureBanner";
+import { UpdateReadyPrompt } from "./components/shell/UpdateReadyPrompt";
+import { PhoneHeader } from "./components/shell/PhoneHeader";
+import { Sheet } from "./components/shell/Sheet";
+import { isOverdue, isQueueItem } from "./lib/display";
+import { openEventStream } from "./lib/events";
+import { usePhoneLayout } from "./lib/phone";
+import {
+  DEFAULT_ROUTE,
+  MOVED_NOTE_KEY,
+  applyHashRedirect,
+  parseRoute,
+  writeRoute,
+  type AppRoute,
+  type AreaId,
+  type WorkView,
+} from "./lib/routes";
+import { confirmDiscardUnsaved } from "./lib/dirty-close";
+import { clearClientSession } from "./lib/session-cleanup";
+import {
+  DEFAULT_SPACE_ID,
+  fallbackSpaces,
+  readStoredSpaceId,
+  writeStoredSpaceId,
+  type SpaceRecord,
+} from "./lib/space";
 import { applyTheme, readThemePreference, type ThemePreference } from "./lib/theme";
-
-const VALID_VIEWS: ViewId[] = ["setup", "board", "queue", "assigned", "opened", "unassigned", "mygroups", "directory", "groups", "keys", "webhooks"];
-
-function viewFromHash(): ViewId | null {
-  const hash = window.location.hash.replace(/^#/, "").toLowerCase();
-  if (hash === "webhooks") return "directory";
-  return VALID_VIEWS.includes(hash as ViewId) ? (hash as ViewId) : null;
-}
-
-function sliceForView(view: ViewId): BoardFilters["slice"] {
-  if (view === "assigned" || view === "opened" || view === "unassigned" || view === "mygroups") return view;
-  return "";
-}
+import { ConnectScreen } from "./screens/ConnectScreen";
+import { FirstRunScreen } from "./screens/FirstRunScreen";
+import { MembersScreen } from "./screens/MembersScreen";
+import { SettingsScreen } from "./screens/SettingsScreen";
+import { WorkScreen } from "./screens/WorkScreen";
+import { strings } from "./strings";
 
 function isTypingTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -31,10 +57,18 @@ function isTypingTarget(target: EventTarget | null): boolean {
   return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
 }
 
+function titleForRoute(route: AppRoute): string {
+  if (route.area === "members") return strings.members;
+  if (route.area === "connect") return strings.connect;
+  if (route.area === "settings") return strings.settings;
+  if (route.area === "first-run") return strings.firstRun;
+  return strings.work;
+}
+
 export function App() {
+  const phone = usePhoneLayout();
   const [config, setConfig] = useState<AppConfig | null>(null);
-  const [view, setView] = useState<ViewId>(viewFromHash() ?? "setup");
-  const [landed, setLanded] = useState(Boolean(viewFromHash()));
+  const [route, setRoute] = useState<AppRoute>(() => parseRoute(window.location.hash || "#/work"));
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [currentPassword, setCurrentPassword] = useState("");
@@ -45,36 +79,74 @@ export function App() {
   const [live, setLive] = useState(false);
   const [theme, setTheme] = useState<ThemePreference>(() => readThemePreference());
   const [collapsed, setCollapsed] = useState(false);
-  const [mobileOpen, setMobileOpen] = useState(false);
   const [notes, setNotes] = useState<BoardNote[]>([]);
   const [projects, setProjects] = useState<BoardPayload["projects"]>([]);
   const [groups, setGroups] = useState<BoardPayload["groups"]>([]);
   const [members, setMembers] = useState<DirectoryMember[]>([]);
+  const [spaces, setSpaces] = useState<SpaceRecord[]>(fallbackSpaces());
+  const [spaceId, setSpaceId] = useState(() => readStoredSpaceId());
   const [actingAsId, setActingAsId] = useState(() => localStorage.getItem(ACTING_AS_KEY) ?? "");
-  const [keyCount, setKeyCount] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [denylistWarning, setDenylistWarning] = useState("");
-  const landedRef = useRef(Boolean(viewFromHash()));
-  const [filters, setFilters] = useState<BoardFilters>({ ...EMPTY_FILTERS, slice: sliceForView(viewFromHash() ?? "board") });
+  const [filters, setFilters] = useState<BoardFilters>({ ...EMPTY_FILTERS });
   const [viewMode, setViewMode] = useState<"table" | "kanban">("table");
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [openedRecord, setOpenedRecord] = useState<BoardNote | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [selectMode, setSelectMode] = useState(false);
   const [selectedVersions, setSelectedVersions] = useState<Record<string, number>>({});
   const [showNew, setShowNew] = useState(false);
   const [refreshToken, setRefreshToken] = useState(0);
+  const [stale, setStale] = useState(false);
+  const [offline, setOffline] = useState(() => (typeof navigator === "undefined" ? false : !navigator.onLine));
+  const [movedNote, setMovedNote] = useState(false);
+  const [spaceSheet, setSpaceSheet] = useState(false);
+  const [recordDirty, setRecordDirty] = useState(false);
+  const recordDirtyRef = useRef(false);
+  const routeRef = useRef<AppRoute | null>(null);
+  const [passwordSheet, setPasswordSheet] = useState(false);
+  const [firstRunIncomplete, setFirstRunIncomplete] = useState(false);
+  const [firstRunReady, setFirstRunReady] = useState(false);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const workspaceLoadId = useRef(0);
+  const spaceLookup = useRef("");
+  const firstRunIncompleteRef = useRef(false);
+  const firstRunEpoch = useRef(0);
 
-  const appTitle = config ? `${config.serverName} · ${config.appName}` : "open-mcp · Board";
+  const appTitle = config ? `${config.serverName} · ${config.appName}` : strings.appFallback;
+  const currentSpace = spaces.find((space) => space.id === spaceId || space.slug === spaceId) ?? spaces[0];
+  const showSwitcher = spaces.length > 1;
+  const selected = notes.find((note) => note.id === route.recordId) ?? (openedRecord?.id === route.recordId ? openedRecord : null);
+  routeRef.current = route;
 
-  function selectView(next: ViewId) {
-    const resolved = next === "webhooks" ? "directory" : next;
-    setView(resolved);
-    setFilters((prev) => ({ ...prev, slice: sliceForView(resolved) }));
-    if (window.location.hash !== `#${resolved}`) {
-      window.history.replaceState(null, "", `#${resolved}`);
-    }
+  function markRecordDirty(dirty: boolean) {
+    recordDirtyRef.current = dirty;
+    setRecordDirty(dirty);
+  }
+
+  function allowLeavingRecord(nextRecordId: string | null): boolean {
+    const currentId = routeRef.current?.recordId ?? null;
+    if (!currentId || nextRecordId === currentId) return true;
+    if (!confirmDiscardUnsaved(recordDirtyRef.current)) return false;
+    recordDirtyRef.current = false;
+    setRecordDirty(false);
+    return true;
+  }
+
+  function navigate(next: AppRoute, mode: "push" | "replace" = "push") {
+    if (!allowLeavingRecord(next.recordId)) return;
+    routeRef.current = next;
+    setRoute(next);
+    writeRoute(next, mode);
+  }
+
+  function selectArea(area: AreaId) {
+    navigate({
+      ...DEFAULT_ROUTE,
+      area,
+      spaceSlug: currentSpace?.slug ?? null,
+      workView: "all",
+    });
   }
 
   function setActingAs(id: string) {
@@ -88,41 +160,87 @@ export function App() {
     applyTheme(next);
   }
 
+  function switchSpace(id: string) {
+    setSpaceId(id);
+    setApiSpaceId(id);
+    writeStoredSpaceId(id);
+    const space = spaces.find((item) => item.id === id);
+    navigate({ ...route, spaceSlug: space?.slug ?? null, recordId: null }, "replace");
+    setSpaceSheet(false);
+  }
+
   async function loadConfig() {
     const data = await apiFetch<AppConfig>("/api/config");
     setConfig(data);
     document.title = `${data.serverName} · ${data.appName}`;
   }
 
-  async function loadWorkspace(includeTrashed = filters.includeTrashed, silent = false) {
+  async function loadSpaces() {
+    try {
+      const data = await apiFetch<{ spaces: SpaceRecord[] }>("/api/spaces");
+      if (data.spaces?.length) setSpaces(data.spaces);
+    } catch {
+      setSpaces(fallbackSpaces());
+    }
+  }
+
+  async function loadFirstRun() {
+    const epoch = firstRunEpoch.current;
+    try {
+      const data = await apiFetch<{ status?: string; installKind?: string; install_kind?: string }>("/api/first-run");
+      if (epoch !== firstRunEpoch.current) return firstRunIncompleteRef.current;
+      const status = data.status ?? "done";
+      const incomplete = status !== "done" && status !== "skipped";
+      firstRunIncompleteRef.current = incomplete;
+      setFirstRunIncomplete(incomplete);
+      return incomplete;
+    } catch {
+      if (epoch !== firstRunEpoch.current) return firstRunIncompleteRef.current;
+      firstRunIncompleteRef.current = false;
+      setFirstRunIncomplete(false);
+      return false;
+    }
+  }
+
+  async function finishFirstRun(status: "skipped" | "done") {
+    firstRunEpoch.current += 1;
+    firstRunIncompleteRef.current = false;
+    setFirstRunIncomplete(false);
+    try {
+      await apiFetch("/api/first-run", {
+        method: "PATCH",
+        body: JSON.stringify(status === "done" ? { status, step: "done" } : { status }),
+      });
+    } catch (err) {
+      firstRunIncompleteRef.current = true;
+      setFirstRunIncomplete(true);
+      throw err;
+    }
+    navigate({ ...DEFAULT_ROUTE, area: "work" }, "replace");
+  }
+
+  async function loadWorkspace(includeTrashed = true, silent = false) {
     const loadId = ++workspaceLoadId.current;
     if (!silent) {
       setLoading(true);
       setError("");
     }
     try {
-      const [board, keys, health] = await Promise.all([
+      const [board, health] = await Promise.all([
         apiFetch<BoardPayload>(`/api/board?includeTrashed=${includeTrashed}`),
-        apiFetch<{ keys: { status: string }[] }>("/api/keys"),
         apiFetch<{ ok: boolean }>("/api/health"),
       ]);
-      if (loadId !== workspaceLoadId.current) return { board, keys };
+      if (loadId !== workspaceLoadId.current) return { board };
       setNotes(board.notes);
       setProjects(board.projects);
       setGroups(board.groups.map((g) => ({ ...g, members: g.members ?? [] })));
       setMembers(board.members ?? []);
-      setKeyCount(keys.keys.filter((k) => k.status === "active").length);
       setHealthy(Boolean(health.ok));
+      setStale(false);
       setRefreshToken((n) => n + 1);
       void apiFetch<{ denylistWarning?: string | null }>("/api/settings")
         .then((data) => setDenylistWarning(data.denylistWarning || ""))
         .catch(() => undefined);
-      if (!landedRef.current && !viewFromHash()) {
-        const setupDone = (board.members?.length ?? 0) > 0 || keys.keys.some((k) => k.status === "active");
-        selectView(setupDone ? "board" : "setup");
-        landedRef.current = true;
-        setLanded(true);
-      }
       if (!actingAsId && board.members?.[0]) {
         const stored = localStorage.getItem(ACTING_AS_KEY);
         const next = stored && board.members.some((m) => m.id === stored)
@@ -132,16 +250,60 @@ export function App() {
             ?? board.members[0].id;
         setActingAs(next);
       }
-      return { board, keys };
+      return { board };
     } catch (err) {
       if (loadId !== workspaceLoadId.current) return null;
       setHealthy(false);
+      setStale(notes.length > 0);
       if (!silent) setError(err instanceof Error ? err.message : "Failed to load workspace");
       return null;
     } finally {
       if (loadId === workspaceLoadId.current) setLoading(false);
     }
   }
+
+  async function clearSessionUi() {
+    setNotes([]);
+    setProjects([]);
+    setGroups([]);
+    setMembers([]);
+    setSelectedIds([]);
+    setLive(false);
+    await clearClientSession({ spaceId, dropDrafts: true });
+    await loadConfig();
+  }
+
+  useEffect(() => {
+    setApiSpaceId(spaceId);
+  }, [spaceId]);
+
+  useEffect(() => {
+    const requested = route.spaceSlug;
+    if (!requested) return;
+    const match = spaces.find((space) => space.slug === requested || space.id === requested);
+    if (!match) {
+      if (spaces.length > 0 && spaceLookup.current !== requested) {
+        spaceLookup.current = requested;
+        void loadSpaces();
+      }
+      return;
+    }
+    if (match.id === spaceId) return;
+    setSpaceId(match.id);
+    setApiSpaceId(match.id);
+    writeStoredSpaceId(match.id);
+  }, [route.spaceSlug, spaces, spaceId]);
+
+  useEffect(() => {
+    const onOnline = () => setOffline(false);
+    const onOffline = () => setOffline(true);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+    };
+  }, []);
 
   useEffect(() => {
     applyTheme(theme);
@@ -154,18 +316,22 @@ export function App() {
   }, [theme]);
 
   useEffect(() => {
-    void loadConfig();
     const dropToLogin = () => {
-      setNotes([]);
-      setSelectedId(null);
-      setSessions([]);
-      void loadConfig();
+      void clearSessionUi();
     };
     setUnauthorizedHandler(dropToLogin);
+    void loadConfig();
     const onHash = () => {
-      const next = viewFromHash();
-      if (next) selectView(next);
+      const applied = applyHashRedirect(firstRunIncompleteRef.current);
+      if (!allowLeavingRecord(applied.route.recordId)) {
+        if (routeRef.current) writeRoute(routeRef.current, "replace");
+        return;
+      }
+      routeRef.current = applied.route;
+      setRoute(applied.route);
+      if (applied.movedNote && localStorage.getItem(MOVED_NOTE_KEY) !== "1") setMovedNote(true);
     };
+    onHash();
     const onFocus = () => {
       void loadConfig();
     };
@@ -184,6 +350,30 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    if (!config || (config.authRequired && !config.authenticated)) {
+      setFirstRunReady(false);
+      return;
+    }
+    void (async () => {
+      await loadFirstRun();
+      await loadSpaces();
+      await loadWorkspace();
+      const incoming = window.location.hash;
+      const incomplete = firstRunIncompleteRef.current;
+      const applied = applyHashRedirect(incomplete);
+      if (!incoming || incoming === "#" || incoming === "#/") {
+        navigate(incomplete ? { ...DEFAULT_ROUTE, area: "first-run" } : { ...DEFAULT_ROUTE, spaceSlug: currentSpace?.slug ?? "default" }, "replace");
+      } else {
+        setRoute(applied.route);
+      }
+      if (firstRunIncompleteRef.current && (!incoming || incoming === "#" || incoming === "#/" || applied.route.area === "first-run")) {
+        navigate({ ...DEFAULT_ROUTE, area: "first-run" }, "replace");
+      }
+      setFirstRunReady(true);
+    })();
+  }, [config?.authenticated]);
+
+  useEffect(() => {
     if (!config?.authenticated) return;
     const timer = window.setInterval(() => {
       void loadConfig();
@@ -192,73 +382,54 @@ export function App() {
   }, [config?.authenticated]);
 
   useEffect(() => {
-    if (!config || (config.authRequired && !config.authenticated)) return;
-    void (async () => {
-      const loaded = await loadWorkspace();
-      if (!loaded || landedRef.current) return;
-      if (viewFromHash()) {
-        landedRef.current = true;
-        setLanded(true);
-        return;
-      }
-      const setupDone = (loaded.board.members?.length ?? 0) > 0 || loaded.keys.keys.some((k) => k.status === "active");
-      selectView(setupDone ? "board" : "setup");
-      landedRef.current = true;
-      setLanded(true);
-    })();
-  }, [config?.authenticated, filters.includeTrashed]);
+    if (!route.recordId) {
+      setOpenedRecord(null);
+      return;
+    }
+    if (notes.some((note) => note.id === route.recordId)) {
+      setOpenedRecord(null);
+      return;
+    }
+    let cancelled = false;
+    void apiFetch<{ note: BoardNote }>(`/api/board/${route.recordId}`)
+      .then((data) => {
+        if (!cancelled) setOpenedRecord(data.note);
+      })
+      .catch(() => {
+        if (!cancelled) setOpenedRecord(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [route.recordId, notes]);
 
   useEffect(() => {
     if (!config || (config.authRequired && !config.authenticated)) return;
-    let source: EventSource | null = null;
-    let retry = 1000;
-    let timer: number | undefined;
-    let closed = false;
-
-    const connect = () => {
-      if (closed) return;
-      source = new EventSource("/api/events");
-      source.onopen = () => {
-        retry = 1000;
+    return openEventStream({
+      spaceId,
+      onOpen: () => {
         setLive(true);
-        // Catch mutations that landed while the stream was still connecting.
-        void loadWorkspace(filters.includeTrashed, true);
-      };
-      source.onerror = () => {
+        void loadWorkspace(true, true);
+      },
+      onClose: () => {
         setLive(false);
-        source?.close();
         void loadConfig();
-        timer = window.setTimeout(connect, retry);
-        retry = Math.min(retry * 2, 15000);
-      };
-      const refresh = () => {
-        void loadWorkspace(filters.includeTrashed, true);
-      };
-      for (const type of ["board", "directory", "groups", "projects", "deliveries", "keys", "record_updated"]) {
-        source.addEventListener(type, refresh);
-      }
-    };
-    connect();
-    return () => {
-      closed = true;
-      if (timer) window.clearTimeout(timer);
-      source?.close();
-    };
-  }, [config?.authenticated, filters.includeTrashed]);
+      },
+      onEvent: () => {
+        void loadWorkspace(true, true);
+      },
+    });
+  }, [config?.authenticated, spaceId]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
-        if (mobileOpen) {
-          setMobileOpen(false);
-          return;
-        }
         if (showNew) {
           setShowNew(false);
           return;
         }
-        if (selectedId) {
-          setSelectedId(null);
+        if (route.recordId) {
+          navigate({ ...route, recordId: null });
           return;
         }
         if (selectedIds.length) setSelectedIds([]);
@@ -268,6 +439,7 @@ export function App() {
       if (event.key === "n" || event.key === "N") {
         event.preventDefault();
         setShowNew(true);
+        if (route.area !== "work") selectArea("work");
       }
       if (event.key === "/") {
         event.preventDefault();
@@ -276,7 +448,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [mobileOpen, showNew, selectedId, selectedIds.length]);
+  }, [showNew, route, selectedIds.length]);
 
   async function handleLogin(e: React.FormEvent) {
     e.preventDefault();
@@ -295,7 +467,7 @@ export function App() {
 
   async function handleLogout() {
     await apiFetch("/api/auth/logout", { method: "POST" });
-    await loadConfig();
+    await clearSessionUi();
   }
 
   async function handleSetPassword(e: React.FormEvent) {
@@ -355,10 +527,11 @@ export function App() {
 
   async function patchNote(id: string, patch: Record<string, unknown>, version?: number) {
     const current = notes.find((note) => note.id === id);
+    const expected = version ?? (typeof patch.version === "number" ? patch.version : current?.version);
     try {
       await apiFetch(`/api/board/${id}`, {
         method: "PATCH",
-        headers: versionHeaders(version ?? current?.version),
+        headers: versionHeaders(expected),
         body: JSON.stringify({ ...patch, actor_id: actingAsId || undefined }),
       });
       await loadWorkspace();
@@ -368,12 +541,13 @@ export function App() {
   }
 
   async function trashNote(note: BoardNote) {
+    const latest = await apiFetch<{ note: BoardNote }>(`/api/board/${note.id}`);
     await apiFetch(`/api/board/${note.id}/trash`, {
       method: "POST",
-      headers: versionHeaders(note.version),
+      headers: versionHeaders(latest.note.version ?? note.version),
       body: JSON.stringify({ actor_id: actingAsId || undefined }),
     });
-    setSelectedId(null);
+    navigate({ ...route, recordId: null });
     await loadWorkspace();
   }
 
@@ -386,46 +560,59 @@ export function App() {
     await loadWorkspace();
   }
 
-  const selected = notes.find((n) => n.id === selectedId) ?? null;
-  const activeNotes = notes.filter((n) => !n.trashedAt);
   const myGroupIds = useMemo(
     () => (actingAsId ? groups.filter((g) => (g.members ?? []).some((m) => m.id === actingAsId)).map((g) => g.id) : []),
     [groups, actingAsId],
   );
-  const counts = useMemo(() => ({
-    board: activeNotes.length,
-    queue: notes.filter(isQueueItem).length,
-    assigned: actingAsId ? activeNotes.filter((n) => n.assignedToId === actingAsId).length : 0,
-    opened: actingAsId ? activeNotes.filter((n) => n.callerId === actingAsId).length : 0,
-    unassigned: activeNotes.filter((n) => !n.assignedToId && !n.claimedBy).length,
-    mygroups: myGroupIds.length ? activeNotes.filter((n) => n.groupId && myGroupIds.includes(n.groupId)).length : 0,
-    directory: members.length,
-    groups: groups.length,
-    keys: keyCount,
-  }), [notes, members.length, groups.length, keyCount, actingAsId, activeNotes.length, myGroupIds]);
 
-  const boardView = view === "board" || view === "queue" || view === "assigned" || view === "opened" || view === "unassigned" || view === "mygroups";
-  const boardTitle =
-    view === "queue" ? "Queue / Handoffs"
-      : view === "assigned" ? "Assigned to Me"
-        : view === "opened" ? "Opened by Me"
-          : view === "mygroups" ? "My Groups' Work"
-            : view === "unassigned" ? "Unassigned"
-              : "Board";
-  const boardSubtitle =
-    view === "queue" ? "Open and in-progress handoffs waiting for a Directory member or optional group."
-      : view === "assigned" ? "Records whose Assigned To matches the current Acting as member."
-        : view === "opened" ? "Records whose Caller matches the current Acting as member."
-          : view === "mygroups" ? "Records assigned to any Assignment Group the current Acting as member belongs to."
-            : view === "unassigned" ? "Records with no Assigned To member."
-              : "Dense list of notes, tasks, and handoffs with Caller and Assigned To.";
+  const chipCounts = useMemo(() => {
+    const active = notes.filter((n) => !n.trashedAt);
+    return {
+      all: active.length,
+      assigned: actingAsId ? active.filter((n) => n.assignedToId === actingAsId || n.claimedBy === members.find((m) => m.id === actingAsId)?.handle).length : 0,
+      opened: actingAsId ? active.filter((n) => n.callerId === actingAsId).length : 0,
+      groups: myGroupIds.length ? active.filter((n) => n.groupId && myGroupIds.includes(n.groupId)).length : 0,
+      unassigned: active.filter((n) => !n.assignedToId && !n.claimedBy).length,
+      queue: notes.filter(isQueueItem).length,
+      overdue: active.filter((n) => isOverdue(n)).length,
+      archived: notes.filter((n) => n.trashedAt).length,
+    } satisfies Record<WorkView, number>;
+  }, [notes, actingAsId, members, myGroupIds]);
+
+  const visibleNotes = useMemo(() => {
+    const slice =
+      route.workView === "assigned" || route.workView === "opened" || route.workView === "unassigned"
+        ? route.workView
+        : route.workView === "groups"
+          ? "mygroups"
+          : "";
+    return applyBoardFilters(
+      notes,
+      {
+        ...filters,
+        slice,
+        includeTrashed: route.workView === "archived",
+        overdueOnly: route.workView === "overdue",
+      },
+      route.workView === "queue",
+      actingAsId,
+      myGroupIds,
+    ).filter((note) => (route.workView === "archived" ? Boolean(note.trashedAt) : true));
+  }, [notes, filters, route.workView, actingAsId, myGroupIds]);
 
   if (!config) {
-    return <div className="login-shell"><p className="muted">Loading workspace…</p></div>;
+    return (
+      <>
+        <UpdateReadyPrompt />
+        <div className="login-shell"><p className="muted">{strings.loading}</p></div>
+      </>
+    );
   }
 
   if (config.adminLocked) {
     return (
+      <>
+      <UpdateReadyPrompt />
       <div className="login-shell">
         <div className="card login-card locked-card">
           <h2>{appTitle} — Admin locked</h2>
@@ -459,11 +646,23 @@ export function App() {
           </ol>
         </div>
       </div>
+      </>
+    );
+  }
+
+  if (!firstRunReady && !(config.authRequired && !config.authenticated)) {
+    return (
+      <>
+        <UpdateReadyPrompt />
+        <div className="login-shell"><p className="muted">{strings.loading}</p></div>
+      </>
     );
   }
 
   if (config.authRequired && !config.authenticated) {
     return (
+      <>
+      <UpdateReadyPrompt />
       <div className="login-shell">
         <div className="card login-card">
           <h2>{appTitle} — Sign In</h2>
@@ -472,130 +671,169 @@ export function App() {
           <form onSubmit={handleLogin}>
             <div className="field">
               <label htmlFor="admin-password">Admin Password</label>
-              <input id="admin-password" type="password" value={password} onChange={(e) => setPassword(e.target.value)} required />
+              <input
+                id="admin-password"
+                type="password"
+                inputMode="text"
+                enterKeyHint="go"
+                autoCapitalize="off"
+                autoCorrect="off"
+                spellCheck={false}
+                autoComplete="current-password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                required
+              />
             </div>
-            <button type="submit" style={{ width: "100%" }}>Sign In</button>
+            <button type="submit" className="w-full">{strings.signIn}</button>
           </form>
         </div>
       </div>
+      </>
     );
   }
 
+  if (route.area === "first-run") {
+    return (
+      <>
+      <UpdateReadyPrompt />
+      <div className="app-frame first-run-frame">
+        {config.insecureOpenAdmin && <InsecureBanner phone={phone} onSetPassword={() => navigate({ ...DEFAULT_ROUTE, area: "settings", settingsSection: "security" })} />}
+        <FirstRunScreen
+          passwordRequired={!config.authRequired || Boolean(config.insecureOpenAdmin)}
+          config={config}
+          onPasswordSaved={() => loadConfig()}
+          onSkip={() => { void finishFirstRun("skipped").catch(() => undefined); }}
+          onDone={() => { void finishFirstRun("done").catch(() => undefined); }}
+        />
+        {passwordSheet && (
+          <Sheet title={strings.setAdminPassword} onClose={() => setPasswordSheet(false)}>
+            <label className="field">
+              <span>New admin password</span>
+              <input id="new-password" type="password" inputMode="text" enterKeyHint="next" autoCapitalize="off" autoCorrect="off" spellCheck={false} autoComplete="new-password" />
+            </label>
+          </Sheet>
+        )}
+      </div>
+      </>
+    );
+  }
+
+  const workView = route.area === "work";
+
   return (
-    <div className="app-frame">
-      <Sidebar
-        appTitle={appTitle}
-        view={view}
-        counts={counts}
-        collapsed={collapsed}
-        mobileOpen={mobileOpen}
-        onSelect={selectView}
-        onToggleCollapsed={() => setCollapsed((v) => !v)}
-        onCloseMobile={() => setMobileOpen(false)}
-      />
-      <div className="workspace">
-        <HeaderBar
+    <>
+    <UpdateReadyPrompt />
+    <div className={`app-frame ${phone ? "phone-frame" : ""}`}>
+      {!phone && (
+        <DesktopSidebar
           appTitle={appTitle}
-          view={view}
-          search={filters.search}
-          healthy={healthy}
-          live={live}
-          theme={theme}
-          authRequired={config.authRequired}
+          area={route.area}
+          collapsed={collapsed}
+          spaces={spaces}
+          currentSpaceId={currentSpace?.id ?? DEFAULT_SPACE_ID}
+          showSwitcher={showSwitcher}
           members={members}
           actingAsId={actingAsId}
+          theme={theme}
+          authRequired={config.authRequired}
+          onSelect={selectArea}
+          onNewRecord={() => setShowNew(true)}
+          onToggleCollapsed={() => setCollapsed((v) => !v)}
+          onSwitchSpace={switchSpace}
+          onAddSpace={() => navigate({ ...DEFAULT_ROUTE, area: "settings", settingsSection: "spaces" })}
           onActingAs={setActingAs}
-          onSearch={(value) => {
-            setFilters((prev) => ({ ...prev, search: value }));
-            if (!boardView) selectView("board");
-          }}
-          onNewRecord={() => {
-            setShowNew(true);
-            if (!boardView) selectView("board");
-          }}
-          onOpenMobileNav={() => setMobileOpen(true)}
-          onLogout={() => void handleLogout()}
           onTheme={changeTheme}
-          searchInputRef={searchInputRef}
+          onLogout={() => void handleLogout()}
         />
-        <main className="workspace-body">
+      )}
+      <div className="workspace">
+        {phone ? (
+          <PhoneHeader
+            title={titleForRoute(route)}
+            live={live}
+            spaces={spaces}
+            currentSpaceId={currentSpace?.id ?? DEFAULT_SPACE_ID}
+            showSwitcher={showSwitcher}
+            onOpenSpaces={() => setSpaceSheet(true)}
+          />
+        ) : (
+          <HeaderBar
+            appTitle={appTitle}
+            title={titleForRoute(route)}
+            healthy={healthy && !offline}
+            live={live}
+          />
+        )}
+        <main className="workspace-body" id="main-content">
+          <a className="skip-link" href="#main-content">{strings.skipToContent}</a>
+          {offline && (
+            <div className="error-banner" role="status">
+              {strings.offlinePage}
+              <button type="button" className="secondary sm" onClick={() => void loadWorkspace()}>{strings.retry}</button>
+            </div>
+          )}
           {config.hostAllowlistPending && (
             <div className="error-banner" role="alert">
               {config.hostAllowlistWarning || "Register the tailnet or Public URL host. Until then this upgrade accepts any Host."}
             </div>
           )}
-          {config.insecureOpenAdmin && (
-            <div className="error-banner insecure-admin-banner" role="alert">
-              Admin is open without a password.
-              <form onSubmit={handleSetPassword} className="row" style={{ marginTop: "0.5rem" }}>
-                <input type="password" placeholder="New password" value={password} onChange={(e) => setPassword(e.target.value)} minLength={12} required />
-                <input type="password" placeholder="Confirm password" value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} minLength={12} required />
-                <button type="submit">Set admin password</button>
-              </form>
+          {config.insecureOpenAdmin && <InsecureBanner phone={phone} onSetPassword={() => navigate({ ...DEFAULT_ROUTE, area: "settings", settingsSection: "security" })} />}
+          {movedNote && (
+            <div className="notice-banner">
+              {strings.movedToMembers}
+              <button
+                type="button"
+                className="secondary sm"
+                onClick={() => {
+                  localStorage.setItem(MOVED_NOTE_KEY, "1");
+                  setMovedNote(false);
+                }}
+              >
+                {strings.dismiss}
+              </button>
             </div>
           )}
-          {config.passwordConfigured && (
-            <div className="card" style={{ marginBottom: "0.75rem" }}>
-              <h3>Security</h3>
-              <form onSubmit={handleSetPassword}>
-                <div className="field">
-                  <label htmlFor="current-password">Current password</label>
-                  <input id="current-password" type="password" value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} required />
-                </div>
-                <div className="field">
-                  <label htmlFor="change-password">New password</label>
-                  <input id="change-password" type="password" value={password} onChange={(e) => setPassword(e.target.value)} minLength={12} required />
-                </div>
-                <div className="field">
-                  <label htmlFor="change-confirm">Confirm password</label>
-                  <input id="change-confirm" type="password" value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} minLength={12} required />
-                </div>
-                <button type="submit">Change password</button>
-              </form>
-              <div className="row" style={{ marginTop: "0.75rem" }}>
-                <button type="button" className="secondary" onClick={() => void loadSessions()}>Show devices</button>
-                <button type="button" className="secondary" onClick={() => void handleLogoutAll()}>End all sessions</button>
-              </div>
-              {sessions.length > 0 && (
-                <ul>
-                  {sessions.map((session) => (
-                    <li key={session.id}>
-                      {session.current ? "This device" : session.userAgent || session.id} · {session.lastSeenAt}
-                      {" "}
-                      <button type="button" className="secondary" onClick={() => void handleLogoutDevice(session.id, session.current)}>
-                        Sign out
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              )}
+          {error && (
+            <div className="error-banner">
+              {error}
+              <button type="button" className="secondary sm" onClick={() => void loadWorkspace()}>{strings.retry}</button>
             </div>
           )}
-          {error && <div className="error-banner">{error}</div>}
           {denylistWarning && (
             <div className="error-banner" role="status">
               {denylistWarning}
             </div>
           )}
-          {boardView && (
-            <BoardWorkspace
-              title={boardTitle}
-              subtitle={boardSubtitle}
-              notes={notes}
+          {workView && (
+            <WorkScreen
+              notes={visibleNotes}
               projects={projects}
               groups={groups}
               members={members}
-              filters={{ ...filters, slice: sliceForView(view) }}
+              filters={filters}
               viewMode={viewMode}
-              selectedId={selectedId}
+              selectedId={route.recordId}
               selectedIds={selectedIds}
-              queueOnly={view === "queue"}
+              workView={route.workView}
+              counts={chipCounts}
               actingAsId={actingAsId}
               myGroupIds={myGroupIds}
               loading={loading}
+              phone={phone}
+              refreshToken={refreshToken}
+              selectMode={selectMode}
+              stale={stale}
+              manage={route.manage}
+              searchInputRef={searchInputRef}
+              onWorkView={(view) => navigate({ ...route, area: "work", workView: view, recordId: null, manage: false })}
+              onSearch={(value) => setFilters((prev) => ({ ...prev, search: value }))}
               onFilters={setFilters}
               onViewMode={setViewMode}
-              onOpen={setSelectedId}
+              onOpen={(id) => {
+                const note = notes.find((item) => item.id === id);
+                navigate({ ...route, area: "work", recordId: id, spaceSlug: note?.spaceSlug || route.spaceSlug });
+              }}
               onSelectedIds={(ids) => {
                 setSelectedIds(ids);
                 setSelectedVersions((prev) => {
@@ -604,6 +842,7 @@ export function App() {
                   return next;
                 });
               }}
+              onSelectMode={setSelectMode}
               onBulk={async (action) => {
                 const expected_versions = Object.fromEntries(
                   selectedIds.map((id) => [id, selectedVersions[id] ?? notes.find((note) => note.id === id)?.version ?? 1]),
@@ -617,6 +856,7 @@ export function App() {
                 });
                 const conflicts = (result.results ?? []).filter((item) => item.status === "conflict");
                 setSelectedIds([]);
+                setSelectMode(false);
                 await loadWorkspace();
                 if (conflicts.length > 0) {
                   setError(
@@ -626,40 +866,137 @@ export function App() {
                   );
                 }
               }}
+              onManage={() => navigate({ ...route, area: "work", manage: true })}
+              onCloseManage={() => navigate({ ...route, area: "work", manage: false })}
+              onReload={() => loadWorkspace().then(() => undefined)}
+              onNewRecord={() => setShowNew(true)}
             />
           )}
-          {view === "directory" && (
-            <DirectoryTab members={members} actorId={actingAsId} refreshToken={refreshToken} onReload={() => loadWorkspace().then(() => undefined)} />
+          {workView && route.recordId && !selected && !loading && (
+            <div className="empty-state">
+              <p>{strings.recordGone}</p>
+              <button type="button" onClick={() => navigate({ ...route, recordId: null })}>{strings.recordGoneBack}</button>
+            </div>
           )}
-          {view === "groups" && (
-            <GroupsProjectsTab
+          {route.area === "members" && (
+            <MembersScreen
+              members={members}
               groups={groups}
               projects={projects}
               notes={notes}
-              members={members}
               actorId={actingAsId}
+              refreshToken={refreshToken}
+              showGroups={route.groups}
+              memberId={route.memberId}
+              groupId={route.groupId}
+              phone={phone}
+              loading={loading}
+              stale={stale}
               onReload={() => loadWorkspace().then(() => undefined)}
+              onOpenMember={(id) => navigate({ ...DEFAULT_ROUTE, area: "members", memberId: id || null, spaceSlug: currentSpace?.slug ?? null })}
+              onOpenGroups={() => navigate({ ...DEFAULT_ROUTE, area: "members", groups: true, spaceSlug: currentSpace?.slug ?? null })}
+              onOpenGroup={(id) => navigate({ ...DEFAULT_ROUTE, area: "members", groups: true, groupId: id, spaceSlug: currentSpace?.slug ?? null })}
               onOpenBoard={(slice) => {
                 setFilters({ ...EMPTY_FILTERS, project: slice.project ?? "", group: slice.group ?? "" });
-                selectView("board");
+                selectArea("work");
+              }}
+              onOpenConnect={(keyId) => navigate({ ...DEFAULT_ROUTE, area: "connect", keyId: keyId ?? null, spaceSlug: currentSpace?.slug ?? null })}
+            />
+          )}
+          {route.area === "connect" && config && (
+            <ConnectScreen
+              mcpUrl={config.mcpUrl}
+              serverName={config.serverName}
+              publicUrl={config.publicUrl}
+              members={members}
+              projects={projects}
+              refreshToken={refreshToken}
+              highlightKeyId={route.keyId}
+              phone={phone}
+            />
+          )}
+          {route.area === "settings" && (
+            <SettingsScreen
+              config={config}
+              members={members}
+              spaces={spaces}
+              actingAsId={actingAsId}
+              theme={theme}
+              section={route.settingsSection}
+              spaceDetailId={route.spaceId}
+              firstRunIncomplete={firstRunIncomplete}
+              phone={phone}
+              onActingAs={setActingAs}
+              onTheme={changeTheme}
+              onLogout={() => void handleLogout()}
+              onAddSpace={() => navigate({ ...route, area: "settings", settingsSection: "spaces" })}
+              onSpacesChanged={loadSpaces}
+              onResumeFirstRun={() => {
+                void (async () => {
+                  firstRunEpoch.current += 1;
+                  await apiFetch("/api/first-run", {
+                    method: "PATCH",
+                    body: JSON.stringify({ status: "in_progress", step: "resume" }),
+                  });
+                  firstRunIncompleteRef.current = true;
+                  setFirstRunIncomplete(true);
+                  navigate({ ...DEFAULT_ROUTE, area: "first-run" });
+                })();
+              }}
+              onRestartFirstRun={() => {
+                if (!window.confirm(strings.restartConfirm)) return;
+                void (async () => {
+                  firstRunEpoch.current += 1;
+                  await apiFetch("/api/first-run", {
+                    method: "PATCH",
+                    body: JSON.stringify({ status: "in_progress", step: "restart" }),
+                  });
+                  firstRunIncompleteRef.current = true;
+                  setFirstRunIncomplete(true);
+                  navigate({ ...DEFAULT_ROUTE, area: "first-run" });
+                })();
               }}
             />
           )}
-          {view === "keys" && <KeysConnectTab mcpUrl={config.mcpUrl} serverName={config.serverName} members={members} refreshToken={refreshToken} />}
-          {view === "setup" && (
-            <SetupTab
-              config={config}
-              members={members}
-              onReload={() => loadWorkspace().then(() => undefined)}
-              onGoToBoard={() => selectView("board")}
-              onGoToDirectory={() => selectView("directory")}
-              onGoToKeys={() => selectView("keys")}
-            />
-          )}
         </main>
+        {phone && workView && (
+          <button type="button" className="phone-new-record" onClick={() => setShowNew(true)}>
+            {strings.newRecord}
+          </button>
+        )}
+        {phone && (
+          <BulkBar
+            count={selectedIds.length}
+            archived={route.workView === "archived"}
+            members={members}
+            onBulk={async (action) => {
+              const expected_versions = Object.fromEntries(
+                selectedIds.map((id) => [id, selectedVersions[id] ?? notes.find((note) => note.id === id)?.version ?? 1]),
+              );
+              const result = await apiFetch<{
+                results: { id: string; status: "updated" | "conflict"; current?: BoardNote }[];
+              }>("/api/board/bulk", {
+                method: "POST",
+                body: JSON.stringify({ ids: selectedIds, expected_versions, ...action, actor_id: actingAsId || undefined }),
+              });
+              const conflicts = (result.results ?? []).filter((item) => item.status === "conflict");
+              setSelectedIds([]);
+              setSelectMode(false);
+              await loadWorkspace();
+              if (conflicts.length > 0) {
+                setError(conflicts.map((item) => `${item.current?.title || item.id} changed while you were editing.`).join(" "));
+              }
+            }}
+            onClear={() => {
+              setSelectedIds([]);
+              setSelectMode(false);
+            }}
+          />
+        )}
+        {phone && <BottomTabBar area={route.area} onSelect={selectArea} />}
       </div>
 
-      {selected && (
+      {selected && !phone && (
         <RecordDrawer
           note={selected}
           notes={notes}
@@ -667,17 +1004,57 @@ export function App() {
           groups={groups}
           members={members}
           actorId={actingAsId}
-          onClose={() => setSelectedId(null)}
+          onDirtyChange={markRecordDirty}
+          onClose={() => navigate({ ...route, recordId: null })}
           onPatch={patchNote}
           onReload={() => loadWorkspace().then(() => undefined)}
           onTrash={trashNote}
           onRestore={restoreNote}
-          onOpen={setSelectedId}
+          onOpen={(id) => {
+            const note = notes.find((item) => item.id === id);
+            navigate({ ...route, recordId: id, spaceSlug: note?.spaceSlug || route.spaceSlug });
+          }}
           onFilter={(patch) => {
             setFilters((prev) => ({ ...prev, ...patch, slice: "" }));
-            selectView("board");
+            selectArea("work");
           }}
         />
+      )}
+
+      {selected && phone && (
+        <Sheet
+          title={selected.title}
+          dirty={recordDirty}
+          onClose={() => {
+            recordDirtyRef.current = false;
+            setRecordDirty(false);
+            navigate({ ...route, recordId: null });
+          }}
+        >
+          <RecordDrawer
+            note={selected}
+            notes={notes}
+            projects={projects}
+            groups={groups}
+            members={members}
+            actorId={actingAsId}
+            inline
+            onDirtyChange={markRecordDirty}
+            onClose={() => navigate({ ...route, recordId: null })}
+            onPatch={patchNote}
+            onReload={() => loadWorkspace().then(() => undefined)}
+            onTrash={trashNote}
+            onRestore={restoreNote}
+            onOpen={(id) => {
+            const note = notes.find((item) => item.id === id);
+            navigate({ ...route, recordId: id, spaceSlug: note?.spaceSlug || route.spaceSlug });
+          }}
+            onFilter={(patch) => {
+              setFilters((prev) => ({ ...prev, ...patch, slice: "" }));
+              selectArea("work");
+            }}
+          />
+        </Sheet>
       )}
 
       {showNew && (
@@ -687,7 +1064,7 @@ export function App() {
           groups={groups}
           members={members}
           actingAsId={actingAsId}
-          notes={activeNotes.map((note) => ({ id: note.id, title: note.title }))}
+          notes={notes.filter((note) => !note.trashedAt).map((note) => ({ id: note.id, title: note.title }))}
           onClose={() => setShowNew(false)}
           onCreate={async (payload) => {
             await apiFetch("/api/board", {
@@ -702,6 +1079,39 @@ export function App() {
           }}
         />
       )}
+
+      {spaceSheet && (
+        <Sheet title="Spaces" onClose={() => setSpaceSheet(false)}>
+          <ul className="plain-list">
+            {spaces.map((space) => (
+              <li key={space.id}>
+                <button type="button" className="nav-item" onClick={() => switchSpace(space.id)}>{space.name}</button>
+              </li>
+            ))}
+          </ul>
+          <button type="button" onClick={() => { setSpaceSheet(false); navigate({ ...DEFAULT_ROUTE, area: "settings", settingsSection: "spaces" }); }}>
+            {strings.addSpace}
+          </button>
+        </Sheet>
+      )}
+
+      {passwordSheet && (
+        <Sheet title={strings.setAdminPassword} onClose={() => setPasswordSheet(false)}>
+          <p>Set a password to turn open admin off. This phone stays signed in.</p>
+          <label className="field">
+            <span>New admin password</span>
+            <input id="new-password" type="password" inputMode="text" enterKeyHint="next" autoCapitalize="off" autoCorrect="off" spellCheck={false} autoComplete="new-password" />
+          </label>
+          <label className="field">
+            <span>Confirm admin password</span>
+            <input id="confirm-password" type="password" inputMode="text" enterKeyHint="done" autoCapitalize="off" autoCorrect="off" spellCheck={false} autoComplete="new-password" />
+          </label>
+          <button type="button" onClick={() => { setPasswordSheet(false); navigate({ ...DEFAULT_ROUTE, area: "settings", settingsSection: "security" }); }}>
+            Continue
+          </button>
+        </Sheet>
+      )}
     </div>
+    </>
   );
 }

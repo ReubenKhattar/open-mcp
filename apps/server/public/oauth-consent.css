@@ -1,0 +1,50 @@
+body {
+  font-family: system-ui, sans-serif;
+  max-width: 440px;
+  margin: 4rem auto;
+  padding: 1.5rem;
+  background: #0f172a;
+  color: #e2e8f0;
+}
+
+body.fallback {
+  max-width: none;
+  margin: 0;
+  padding: 2rem;
+  background: #fff;
+  color: #1b2433;
+}
+
+.card {
+  background: #1e293b;
+  border: 1px solid #334155;
+  border-radius: 12px;
+  padding: 1.5rem;
+}
+
+input,
+button,
+select {
+  width: 100%;
+  padding: 0.65rem;
+  border-radius: 8px;
+  margin-top: 0.75rem;
+  box-sizing: border-box;
+  font-size: 16px;
+  min-height: 44px;
+}
+
+input,
+select {
+  background: #0f172a;
+  color: #f8fafc;
+  border: 1px solid #475569;
+}
+
+button {
+  background: #2563eb;
+  color: #fff;
+  border: none;
+  font-weight: 600;
+  cursor: pointer;
+}

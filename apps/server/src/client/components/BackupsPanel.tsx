@@ -161,7 +161,7 @@ export function BackupsPanel() {
               Save schedule
             </button>
           </div>
-          <div className="row" style={{ marginTop: 12 }}>
+          <div className="row mt-12">
             <button
               type="button"
               onClick={() => {
@@ -258,7 +258,7 @@ export function BackupsPanel() {
         </>
       )}
       {preview && (
-        <div className="card" style={{ marginTop: 12 }}>
+        <div className="card mt-12">
           <h3>Restore preview</h3>
           <p>Path: {preview.preview.path}</p>
           {preview.preview.warning && <p className="muted">{preview.preview.warning}</p>}

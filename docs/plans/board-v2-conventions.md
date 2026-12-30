@@ -119,7 +119,7 @@ Defaults: 10 login failures per address and 30 global per 60 seconds; 120 reques
 | Login, wrong password | 401 | `{ "error": "Invalid credentials" }` |
 | Admin locked: no UI hash, no `ADMIN_PASSWORD`, no `ADMIN_TOKEN`, insecure mode off | 403 | `{ "error": "Admin is locked", "message": "Set ADMIN_PASSWORD or ADMIN_TOKEN, or re-run pnpm run setup, then restart the server." }` |
 | Missing or unknown `omcp_` key, `MCP_TOKEN`, or OAuth token on `/mcp` | 401 | `{ "error": "unauthorized" }` plus `WWW-Authenticate` |
-| `Host` outside the allowlist | 400 | **DECIDED:** `{ "error": "Host not allowed.", "code": "host_not_allowed" }`. Upgrade exception: while `install_kind=upgrade` and no Public URL or non-loopback allowed host is registered, Host checks stay off so an existing phone install is not locked out. Enforcement turns on when that host is registered. Fresh installs still reject an unlisted Host. |
+| `Host` outside the allowlist | 400 | **DECIDED:** `{ "error": "Host not allowed.", "code": "host_not_allowed" }`. Upgrade exception: while `install_kind=upgrade` and no Public URL or non-loopback allowed host is registered, Host checks stay off so an existing phone install is not locked out. During that pending exception, a non-loopback Host still requires an `https` Origin. Loopback may stay on `http`. Enforcement turns on when that host is registered. Fresh installs still reject an unlisted Host. |
 | Browser mutation with missing or mismatched `Origin` | 403 | **DECIDED:** `{ "error": "Origin not allowed.", "code": "origin_not_allowed" }` |
 
 A missing or unknown key stays 401. Scope errors are 403 because the caller is authenticated.

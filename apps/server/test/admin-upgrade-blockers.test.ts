@@ -49,6 +49,53 @@ describe("upgrade host grace, Serve cookies, rate limits, and audit", () => {
     }
   });
 
+  it("during the pending upgrade exception, requires https Origin on a non-loopback Host", async () => {
+    const db = await createDbClient({ pgliteDataDir: "memory://" });
+    const upgraded = await createOpenMcpApp({
+      db,
+      pgliteDataDir: "memory://",
+      adminPassword: TEST_ADMIN_PASSWORD,
+    });
+    try {
+      await upgraded.adminStore.setSetting("install_kind", "upgrade");
+      const httpOrigin = await upgraded.app.request("http://board.tailnet.example/api/auth/login", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          host: "board.tailnet.example",
+          origin: "http://board.tailnet.example",
+        },
+        body: JSON.stringify({ password: TEST_ADMIN_PASSWORD }),
+      });
+      expect(httpOrigin.status).toBe(403);
+      expect(await httpOrigin.json()).toMatchObject({ code: "origin_not_allowed" });
+
+      const httpsOrigin = await upgraded.app.request("http://board.tailnet.example/api/auth/login", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          host: "board.tailnet.example",
+          origin: "https://board.tailnet.example",
+        },
+        body: JSON.stringify({ password: TEST_ADMIN_PASSWORD }),
+      });
+      expect(httpsOrigin.status).toBe(200);
+
+      const loopback = await upgraded.app.request("http://127.0.0.1:3000/api/auth/login", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          host: "127.0.0.1:3000",
+          origin: "http://127.0.0.1:3000",
+        },
+        body: JSON.stringify({ password: TEST_ADMIN_PASSWORD }),
+      });
+      expect(loopback.status).toBe(200);
+    } finally {
+      await upgraded.close();
+    }
+  });
+
   it("still rejects an unregistered Host on a fresh install", async () => {
     const fresh = await createOpenMcpApp({
       db: await createDbClient({ pgliteDataDir: "memory://" }),

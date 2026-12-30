@@ -106,42 +106,31 @@ describe("Space isolation on REST, MCP, SSE, search, counts, and sweeps", () => 
     expect(JSON.stringify(body)).not.toMatch(/another Space|other space|spc_work|Work isolation/i);
   }
 
-  it("lists the default Space and keeps Add Space disabled", async () => {
+  it("lists the default Space and allows Add Space", async () => {
     const listed = await rest("/api/spaces");
     expect(listed.res.status).toBe(200);
     const spaces = listed.body.spaces as { id: string; slug: string }[];
     expect(spaces.some((space) => space.id === DEFAULT_SPACE_ID && space.slug === "default")).toBe(true);
-    expect(listed.body.addSpaceEnabled).toBe(false);
-    const created = await rest("/api/spaces", {
-      method: "POST",
-      body: JSON.stringify({ name: "Nope", slug: "nope" }),
-    });
-    expect(created.res.status).toBe(403);
-    expect(created.body.code).toBe("add_space_disabled");
+    expect(listed.body.addSpaceEnabled).toBe(true);
   });
 
-  it("default-Space adapter keeps the old UI working when no Space header is sent", async () => {
-    const listed = await rest("/api/board");
-    expect(listed.res.status).toBe(200);
-    const notes = listed.body.notes as { id: string; title: string }[];
-    expect(notes.some((note) => note.id === ids.defaultNoteId)).toBe(true);
-  });
-
-  it("Space-scoped admin REST without X-Open-MCP-Space uses the default-Space adapter", async () => {
-    // PR 2 keeps the current UI working: a missing header resolves to spc_default.
-    // PR 8 removes the adapter and then a missing header returns space_required.
-    const missing = await rest("/api/directory");
-    expect(missing.res.status).toBe(200);
-    const memberIds = (missing.body.members as { id: string }[]).map((row) => row.id);
-    expect(memberIds).toContain(ids.defaultMemberId);
-    expect(memberIds).not.toContain(ids.workMemberId);
+  it("Space-scoped admin REST without X-Open-MCP-Space returns space_required", async () => {
+    const listed = await rest("/api/board", { headers: { "X-Open-MCP-Space": "" } });
+    expect(listed.res.status).toBe(400);
+    expect(listed.body).toMatchObject({ code: "space_required" });
+    const missing = await rest("/api/directory", { headers: { "X-Open-MCP-Space": "" } });
+    expect(missing.res.status).toBe(400);
+    expect(missing.body).toMatchObject({ code: "space_required" });
   });
 
   it("GET /api/spaces and GET /api/settings stay Board-wide without a Space header", async () => {
-    const spaces = await rest("/api/spaces");
-    const settings = await rest("/api/settings");
+    const headers = { "X-Open-MCP-Space": "" };
+    const spaces = await rest("/api/spaces", { headers });
+    const settings = await rest("/api/settings", { headers });
+    const hosts = await rest("/api/allowed-hosts", { headers });
     expect(spaces.res.status).toBe(200);
     expect(settings.res.status).toBe(200);
+    expect(hosts.res.status).toBe(200);
   });
 
   it("unknown Space header returns 404 not_found", async () => {

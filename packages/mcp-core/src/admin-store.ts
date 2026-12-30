@@ -341,6 +341,13 @@ export class AdminStore {
     await this.setSetting(ALLOWED_HOSTS_KEY, JSON.stringify(next));
   }
 
+  async clearAllowedHosts(): Promise<void> {
+    await this.setSetting(ALLOWED_HOSTS_KEY, JSON.stringify([]));
+    // A saved Public URL re-registers its host on the next read, including a scheme
+    // that locks out the origin the operator is actually using. Recovery clears both.
+    await this.setSetting("public_url", "");
+  }
+
   async recordAudit(input: AdminAuditInput): Promise<void> {
     try {
       await this.db.query(
@@ -371,6 +378,134 @@ export class AdminStore {
     } catch {
       return false;
     }
+  }
+
+  async listAudit(input: {
+    spaceId?: string | null;
+    actor?: string;
+    action?: string;
+    entity?: string;
+    from?: string;
+    to?: string;
+    cursor?: string;
+    limit?: number;
+  } = {}): Promise<{ audit: AdminAuditRecord[]; nextCursor: string | null }> {
+    const space = input.spaceId?.trim() || "*";
+    const limitRaw = Number(input.limit);
+    const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(Math.floor(limitRaw), 100) : 50;
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (input.spaceId?.trim()) {
+      params.push(input.spaceId.trim());
+      clauses.push(`space_id = $${params.length}`);
+    }
+    if (input.actor?.trim()) {
+      params.push(`%${input.actor.trim().toLowerCase()}%`);
+      clauses.push(`(lower(actor_label) like $${params.length} or lower(actor_id) like $${params.length} or lower(actor_type) like $${params.length})`);
+    }
+    if (input.action?.trim()) {
+      params.push(input.action.trim());
+      clauses.push(`action = $${params.length}`);
+    }
+    if (input.entity?.trim()) {
+      params.push(input.entity.trim());
+      clauses.push(`(entity_type = $${params.length} or entity_id = $${params.length})`);
+    }
+    if (input.from?.trim()) {
+      params.push(input.from.trim());
+      clauses.push(`at >= $${params.length}`);
+    }
+    if (input.to?.trim()) {
+      params.push(input.to.trim());
+      clauses.push(`at <= $${params.length}`);
+    }
+    const cursor = decodeAuditCursor(input.cursor, space);
+    if (cursor) {
+      params.push(cursor.at, cursor.id);
+      clauses.push(`(at < $${params.length - 1} or (at = $${params.length - 1} and id < $${params.length}))`);
+    }
+    params.push(limit + 1);
+    const where = clauses.length ? `where ${clauses.join(" and ")}` : "";
+    const res = await this.db.query<AdminAuditRow>(
+      `select * from admin_audit_log ${where} order by at desc, id desc limit $${params.length}`,
+      params,
+    );
+    const extra = res.rows.length > limit;
+    const rows = extra ? res.rows.slice(0, limit) : res.rows;
+    const last = rows[rows.length - 1];
+    return {
+      audit: rows.map(toAuditRecord),
+      nextCursor: extra && last ? encodeAuditCursor({ space, id: last.id, at: asIso(last.at) }) : null,
+    };
+  }
+}
+
+export interface AdminAuditRecord {
+  id: string;
+  spaceId: string;
+  space_id: string;
+  at: string;
+  actorType: string;
+  actor_type: string;
+  actorId: string;
+  actor_id: string;
+  actorLabel: string;
+  actor_label: string;
+  action: string;
+  entityType: string;
+  entity_type: string;
+  entityId: string;
+  entity_id: string;
+  summary: string;
+}
+
+interface AdminAuditRow {
+  id: string;
+  space_id: string;
+  at: string | Date;
+  actor_type: string;
+  actor_id: string;
+  actor_label: string;
+  action: string;
+  entity_type: string;
+  entity_id: string;
+  summary: string;
+}
+
+function toAuditRecord(row: AdminAuditRow): AdminAuditRecord {
+  return {
+    id: row.id,
+    spaceId: row.space_id,
+    space_id: row.space_id,
+    at: asIso(row.at),
+    actorType: row.actor_type,
+    actor_type: row.actor_type,
+    actorId: row.actor_id,
+    actor_id: row.actor_id,
+    actorLabel: row.actor_label,
+    actor_label: row.actor_label,
+    action: row.action,
+    entityType: row.entity_type,
+    entity_type: row.entity_type,
+    entityId: row.entity_id,
+    entity_id: row.entity_id,
+    summary: row.summary,
+  };
+}
+
+function encodeAuditCursor(input: { space: string; id: string; at: string }): string {
+  return Buffer.from(JSON.stringify({ v: 1, ...input }), "utf8").toString("base64url");
+}
+
+function decodeAuditCursor(raw: string | undefined, space: string): { id: string; at: string } | null {
+  const value = String(raw ?? "").trim();
+  if (!value) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(value, "base64url").toString("utf8")) as { v?: number; space?: string; id?: string; at?: string };
+    if (parsed.v !== 1 || !parsed.id || !parsed.at || parsed.space !== space) throw new Error("Invalid cursor");
+    return { id: parsed.id, at: parsed.at };
+  } catch {
+    throw new Error("Invalid cursor");
   }
 }
 

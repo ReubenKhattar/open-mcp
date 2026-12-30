@@ -58,6 +58,58 @@ function portFromHostHeader(hostHeader: string | undefined): string {
   return "";
 }
 
+const HOSTNAME_RE = /^(?=.{1,253}$)(?!-)[a-z0-9-]+(?:\.(?!-)[a-z0-9-]+)*\.?$/i;
+const IPV4_RE = /^(?:\d{1,3}\.){3}\d{1,3}$/;
+
+export function parseAllowedHostInput(value: string | undefined): AllowedOrigin | { error: string } {
+  const raw = value ?? "";
+  if (!raw) return { error: "Host is required." };
+  if (raw !== raw.trim() || /\s/.test(raw)) {
+    return { error: "Host cannot include whitespace." };
+  }
+  if (raw.includes("*")) return { error: "Wildcards are not allowed." };
+  if (raw.includes("@")) return { error: "Host cannot include credentials." };
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw) && !/^https?:\/\//i.test(raw)) {
+    return { error: "Host must use http or https only." };
+  }
+
+  let hostPart = raw;
+  let https: boolean | undefined;
+  if (/^https?:\/\//i.test(raw)) {
+    let parsed: URL;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      return { error: "Host is not a valid hostname or host:port." };
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return { error: "Host must use http or https only." };
+    }
+    if (parsed.username || parsed.password) return { error: "Host cannot include credentials." };
+    if ((parsed.pathname && parsed.pathname !== "/") || parsed.search || parsed.hash) {
+      return { error: "Host cannot include a path, query, or fragment." };
+    }
+    https = parsed.protocol === "https:";
+    hostPart = parsed.host;
+  } else if (raw.includes("/") || raw.includes("?") || raw.includes("#")) {
+    return { error: "Host cannot include a path, query, or fragment." };
+  }
+
+  const host = stripHostPort(hostPart);
+  const port = portFromHostHeader(hostPart);
+  if (!host) return { error: "Host is required." };
+  const ipv6 = hostPart.startsWith("[");
+  if (!ipv6 && !HOSTNAME_RE.test(host) && !IPV4_RE.test(host) && host !== "localhost") {
+    return { error: "Host must be a hostname or host:port." };
+  }
+  if (port && !/^\d{1,5}$/.test(port)) return { error: "Host port is invalid." };
+  const resolvedHttps = https ?? defaultHttpsForHost(host);
+  const normalizedPort = port ? normalizePort(port, resolvedHttps) : undefined;
+  return normalizedPort && normalizedPort !== defaultPort(resolvedHttps)
+    ? { host, https: resolvedHttps, port: normalizedPort }
+    : { host, https: resolvedHttps };
+}
+
 export function hostnameFromUrl(value: string | undefined): AllowedOrigin | null {
   const trimmed = value?.trim();
   if (!trimmed) return null;
@@ -139,7 +191,17 @@ export function allowedOriginForHost(hostHeader: string | undefined, allowed: Al
   return allowed.find((item) => item.host === host) ?? null;
 }
 
-export function originMatchesRequestHost(originHeader: string | undefined, requestHost: string | undefined): boolean {
+export function secFetchSiteAllowed(header: string | undefined): boolean {
+  const value = header?.trim().toLowerCase();
+  if (!value) return true;
+  return value === "same-origin" || value === "same-site" || value === "none";
+}
+
+export function originMatchesRequestHost(
+  originHeader: string | undefined,
+  requestHost: string | undefined,
+  options: { pendingUpgrade?: boolean } = {},
+): boolean {
   const origin = originHeader?.trim();
   if (!origin) return false;
   let parsed: URL;
@@ -153,6 +215,7 @@ export function originMatchesRequestHost(originHeader: string | undefined, reque
   const originHost = stripHostPort(parsed.hostname);
   const host = stripHostPort(requestHost);
   if (!originHost || originHost !== host) return false;
+  if (options.pendingUpgrade && !isLoopbackHost(host) && !originHttps) return false;
   const originPort = normalizePort(parsed.port, originHttps);
   const requestPort = portFromHostHeader(requestHost);
   const expectedPort = requestPort ? normalizePort(requestPort, originHttps) : defaultPort(originHttps);
@@ -166,7 +229,12 @@ export function originAllowed(originHeader: string | undefined, requestHost: str
   const originHost = stripHostPort(parsed.hostname);
   const registered = allowedOriginForHost(originHost, allowed);
   if (!registered) return false;
-  if (originHttps !== registered.https) return false;
+  // Loopback reached over http must keep working even when a saved Public URL recorded https.
+  // An https Origin against an http loopback registration stays rejected.
+  if (originHttps !== registered.https) {
+    const loopbackHttpRecovery = isLoopbackHost(originHost) && registered.https && !originHttps;
+    if (!loopbackHttpRecovery) return false;
+  }
   const originPort = normalizePort(parsed.port, originHttps);
   const requestPort = portFromHostHeader(requestHost);
   const registeredPort = registered.port

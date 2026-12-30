@@ -35,9 +35,12 @@ export function storeError(c: Context, err: unknown, fallback: string, status: 4
     const scoped = err as Error & { status: number; toRestBody: () => unknown };
     return c.json(scoped.toRestBody(), scoped.status as 403 | 404);
   }
-  const message = err instanceof Error ? err.message : fallback;
-  const notFound = /not found|foreign key|violates foreign key/i.test(message);
-  return c.json({ error: notFound ? "not_found" : message, ...(notFound ? { code: "not_found" } : {}) }, notFound ? 404 : status);
+  const code = err && typeof err === "object" && "code" in err ? String((err as { code?: unknown }).code ?? "") : "";
+  if (code === "not_found" || code === "23503") {
+    return c.json({ error: "not_found", code: "not_found" }, 404);
+  }
+  console.error(fallback, err);
+  return c.json({ error: fallback, code: "request_failed" }, status);
 }
 
 export function setEtag(c: Context, version: number) {

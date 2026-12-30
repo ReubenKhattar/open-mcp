@@ -9,6 +9,8 @@ describe("migration order", () => {
     expect(ids.indexOf("notes_0013_webhook_space")).toBeGreaterThanOrEqual(0);
     expect(ids.indexOf("core_0007_backup_catalog")).toBeLessThan(ids.indexOf("notes_0013_webhook_space"));
     expect(CORE_MIGRATIONS.at(-1)?.id).toBe("core_0007_backup_catalog");
-    expect(NOTES_MIGRATIONS.at(-1)?.id).toBe("notes_0013_webhook_space");
+    expect(NOTES_MIGRATIONS.findIndex((migration) => migration.id === "notes_0013_webhook_space"))
+      .toBeLessThan(NOTES_MIGRATIONS.findIndex((migration) => migration.id === "notes_0014_first_run"));
+    expect(NOTES_MIGRATIONS.at(-1)?.id).toBe("notes_0014_first_run");
   });
 });

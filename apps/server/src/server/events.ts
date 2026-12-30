@@ -12,12 +12,13 @@ export class ChangeBus {
     };
   }
 
-  emit(type: ChangeTopic, recordId: string | undefined, spaceId: string): void {
+  emit(type: ChangeTopic, recordId: string | undefined, spaceId: string, spaceSlug = ""): void {
     if (!spaceId.trim()) return;
     const event: ChangeEvent = {
       type,
       ...(recordId ? { recordId } : {}),
       spaceId,
+      spaceSlug,
       at: new Date().toISOString(),
     };
     for (const listener of this.listeners) {
