@@ -13,6 +13,7 @@ export function SettingsScreen({
   section,
   spaceDetailId,
   firstRunIncomplete,
+  phone,
   onActingAs,
   onTheme,
   onLogout,
@@ -49,6 +50,7 @@ export function SettingsScreen({
         section={section}
         spaceDetailId={spaceDetailId ?? null}
         firstRunIncomplete={firstRunIncomplete}
+        phone={phone}
         onActingAs={onActingAs}
         onTheme={onTheme}
         onLogout={onLogout}

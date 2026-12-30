@@ -163,4 +163,5 @@ export const strings = {
   importBoard: "Import",
   reset: "Reset",
   offlinePage: "Board needs a network connection.",
+  loadMore: "Load more",
 } as const;

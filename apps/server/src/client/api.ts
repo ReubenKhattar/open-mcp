@@ -257,6 +257,7 @@ export interface NoteHookRecord {
 
 export interface BoardPayload {
   notes: BoardNote[];
+  nextCursor?: string | null;
   projects: ProjectRecord[];
   groups: AssignmentGroup[];
   members: DirectoryMember[];
@@ -310,6 +311,7 @@ const BOARD_WIDE_PREFIXES = [
   "/api/public-url",
   "/api/webhooks/revoke-grandfathered-lan-http",
   "/api/connect/test",
+  "/api/audit",
   "/api/health",
   "/api/auth/login",
   "/api/auth/logout",

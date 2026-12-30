@@ -33,6 +33,7 @@ export function DesktopConnect({
   projects,
   refreshToken,
   highlightKeyId,
+  phone,
 }: {
   mcpUrl: string;
   serverName: string;
@@ -41,6 +42,7 @@ export function DesktopConnect({
   projects: ProjectRecord[];
   refreshToken: number;
   highlightKeyId: string | null;
+  phone?: boolean;
 }) {
   const [keys, setKeys] = useState<ApiKeyRecord[]>([]);
   const [loading, setLoading] = useState(true);
@@ -258,6 +260,40 @@ export function DesktopConnect({
           <div className="empty-state">
             <p>{strings.noKeys}</p>
           </div>
+        ) : phone ? (
+          <div className="key-cards">
+            {keys.map((key) => {
+              const bound = members.find((member) => member.id === key.memberId);
+              return (
+                <article key={key.id} className={`key-card ${highlightKeyId === key.id ? "selected" : ""}`}>
+                  <strong>{key.label}</strong>
+                  <span className="muted">{key.note || "—"}</span>
+                  <code>{key.tokenPrefix}…</code>
+                  <span className="muted">{bound ? `${bound.name} (@${bound.handle})` : "Unbound"}</span>
+                  <span>{key.access === "read" ? strings.readOnly : strings.readWrite}</span>
+                  <span className={`pill ${key.status === "active" ? "ok" : "danger"}`}>{key.status}</span>
+                  <span className="muted">{key.lastUsedAt ? new Date(key.lastUsedAt).toLocaleString() : strings.never}</span>
+                  <KeyActions
+                    keyRecord={key}
+                    secret={secret}
+                    editingId={editingId}
+                    projects={projects}
+                    members={members}
+                    onEdit={() => setEditingId(key.id)}
+                    onCloseEdit={() => setEditingId(null)}
+                    onReload={load}
+                    onError={setError}
+                    onRotated={(next) => {
+                      if (next.token) setSecret(next.token);
+                      if (next.keyId) setCreatedKeyId(next.keyId);
+                      setRotatedOldKey(next.old);
+                    }}
+                    onRotateStart={() => { setRotateError(""); setRotateNotice(""); }}
+                  />
+                </article>
+              );
+            })}
+          </div>
         ) : (
           <div className="table-wrap">
             <table className="data-table">
@@ -294,88 +330,23 @@ export function DesktopConnect({
                       <td className="muted">{new Date(key.createdAt).toLocaleString()}</td>
                       <td className="muted">{key.lastUsedAt ? new Date(key.lastUsedAt).toLocaleString() : strings.never}</td>
                       <td>
-                        <div className="row">
-                          {key.status === "active" && (
-                            <>
-                              <button type="button" className="secondary sm" onClick={() => setEditingId(key.id)}>{strings.editScopes}</button>
-                              <button
-                                type="button"
-                                className="secondary sm"
-                                onClick={() => {
-                                  const next = window.prompt("Relabel key", key.label);
-                                  if (!next) return;
-                                  void apiFetch(`/api/keys/${key.id}`, { method: "PATCH", body: JSON.stringify({ label: next, note: key.note }) }).then(load).catch((err) => setError(errorMessage(err, "Relabel failed")));
-                                }}
-                              >
-                                {strings.relabel}
-                              </button>
-                              <button
-                                type="button"
-                                className="secondary sm"
-                                onClick={() => {
-                                  setRotateError("");
-                                  setRotateNotice("");
-                                  void apiFetch<{
-                                    token?: string;
-                                    key?: ApiKeyRecord;
-                                    oldKeyStillActive?: boolean;
-                                    old_key_still_active?: boolean;
-                                    oldKeyId?: string;
-                                    old_key_id?: string;
-                                    oldKeyPrefix?: string;
-                                    old_key_prefix?: string;
-                                    oldKey?: { id?: string; tokenPrefix?: string; token_prefix?: string };
-                                  }>(`/api/keys/${key.id}/rotate`, { method: "POST" })
-                                    .then((data) => {
-                                      if (data.token) setSecret(data.token);
-                                      if (data.key?.id) setCreatedKeyId(data.key.id);
-                                      const oldId = data.oldKeyId || data.old_key_id || data.oldKey?.id || key.id;
-                                      const oldPrefix = data.oldKeyPrefix || data.old_key_prefix || data.oldKey?.tokenPrefix || data.oldKey?.token_prefix || key.tokenPrefix;
-                                      const stillActive = data.oldKeyStillActive ?? data.old_key_still_active ?? true;
-                                      setRotatedOldKey({ id: oldId, label: key.label, prefix: oldPrefix, stillActive });
-                                      return load();
-                                    })
-                                    .catch((err) => setError(errorMessage(err, "Rotate failed")));
-                                }}
-                              >
-                                {strings.rotate}
-                              </button>
-                              <button
-                                type="button"
-                                className="danger sm"
-                                onClick={() => {
-                                  const warning = secret ? "" : " The new secret is no longer on this page. Revoking the old key now can lock the client out.";
-                                  if (!window.confirm(`Revoke key ${key.label} (${key.tokenPrefix}…)? Clients using this key stop immediately.${warning}`)) return;
-                                  void apiFetch(`/api/keys/${key.id}/revoke`, { method: "POST" }).then(load).catch((err) => setError(errorMessage(err, "Revoke failed")));
-                                }}
-                              >
-                                {strings.revoke}
-                              </button>
-                            </>
-                          )}
-                          {key.status === "revoked" && (
-                            <button
-                              type="button"
-                              className="danger sm"
-                              onClick={() => {
-                                if (!window.confirm(`Delete revoked key ${key.label}? The audit history keeps the label and prefix. The key cannot be restored.`)) return;
-                                void apiFetch(`/api/keys/${key.id}`, { method: "DELETE" }).then(load).catch((err) => setError(errorMessage(err, "Delete failed")));
-                              }}
-                            >
-                              Delete
-                            </button>
-                          )}
-                        </div>
-                        {editingId === key.id && (
-                          <ScopeEditor
-                            keyRecord={key}
-                            projects={projects}
-                            members={members}
-                            onClose={() => setEditingId(null)}
-                            onSaved={() => { setEditingId(null); void load(); }}
-                            onError={setError}
-                          />
-                        )}
+                        <KeyActions
+                          keyRecord={key}
+                          secret={secret}
+                          editingId={editingId}
+                          projects={projects}
+                          members={members}
+                          onEdit={() => setEditingId(key.id)}
+                          onCloseEdit={() => setEditingId(null)}
+                          onReload={load}
+                          onError={setError}
+                          onRotated={(next) => {
+                            if (next.token) setSecret(next.token);
+                            if (next.keyId) setCreatedKeyId(next.keyId);
+                            setRotatedOldKey(next.old);
+                          }}
+                          onRotateStart={() => { setRotateError(""); setRotateNotice(""); }}
+                        />
                       </td>
                     </tr>
                   );
@@ -433,6 +404,120 @@ export function DesktopConnect({
         <pre className="code-block">{`GET ${endpoint}/api/changes\nMCP list_changes`}</pre>
       </section>
     </div>
+  );
+}
+
+function KeyActions({
+  keyRecord,
+  secret,
+  editingId,
+  projects,
+  members,
+  onEdit,
+  onCloseEdit,
+  onReload,
+  onError,
+  onRotated,
+  onRotateStart,
+}: {
+  keyRecord: ApiKeyRecord;
+  secret: string;
+  editingId: string | null;
+  projects: ProjectRecord[];
+  members: DirectoryMember[];
+  onEdit: () => void;
+  onCloseEdit: () => void;
+  onReload: () => Promise<void>;
+  onError: (message: string) => void;
+  onRotated: (next: { token?: string; keyId?: string; old: { id: string; label: string; prefix: string; stillActive: boolean } }) => void;
+  onRotateStart: () => void;
+}) {
+  return (
+    <>
+      <div className="row">
+        {keyRecord.status === "active" && (
+          <>
+            <button type="button" className="secondary sm" onClick={onEdit}>{strings.editScopes}</button>
+            <button
+              type="button"
+              className="secondary sm"
+              onClick={() => {
+                const next = window.prompt("Relabel key", keyRecord.label);
+                if (!next) return;
+                void apiFetch(`/api/keys/${keyRecord.id}`, { method: "PATCH", body: JSON.stringify({ label: next, note: keyRecord.note }) }).then(onReload).catch((err) => onError(errorMessage(err, "Relabel failed")));
+              }}
+            >
+              {strings.relabel}
+            </button>
+            <button
+              type="button"
+              className="secondary sm"
+              onClick={() => {
+                onRotateStart();
+                void apiFetch<{
+                  token?: string;
+                  key?: ApiKeyRecord;
+                  oldKeyStillActive?: boolean;
+                  old_key_still_active?: boolean;
+                  oldKeyId?: string;
+                  old_key_id?: string;
+                  oldKeyPrefix?: string;
+                  old_key_prefix?: string;
+                  oldKey?: { id?: string; tokenPrefix?: string; token_prefix?: string };
+                }>(`/api/keys/${keyRecord.id}/rotate`, { method: "POST" })
+                  .then((data) => {
+                    const oldId = data.oldKeyId || data.old_key_id || data.oldKey?.id || keyRecord.id;
+                    const oldPrefix = data.oldKeyPrefix || data.old_key_prefix || data.oldKey?.tokenPrefix || data.oldKey?.token_prefix || keyRecord.tokenPrefix;
+                    const stillActive = data.oldKeyStillActive ?? data.old_key_still_active ?? true;
+                    onRotated({
+                      token: data.token,
+                      keyId: data.key?.id,
+                      old: { id: oldId, label: keyRecord.label, prefix: oldPrefix, stillActive },
+                    });
+                    return onReload();
+                  })
+                  .catch((err) => onError(errorMessage(err, "Rotate failed")));
+              }}
+            >
+              {strings.rotate}
+            </button>
+            <button
+              type="button"
+              className="danger sm"
+              onClick={() => {
+                const warning = secret ? "" : " The new secret is no longer on this page. Revoking the old key now can lock the client out.";
+                if (!window.confirm(`Revoke key ${keyRecord.label} (${keyRecord.tokenPrefix}…)? Clients using this key stop immediately.${warning}`)) return;
+                void apiFetch(`/api/keys/${keyRecord.id}/revoke`, { method: "POST" }).then(onReload).catch((err) => onError(errorMessage(err, "Revoke failed")));
+              }}
+            >
+              {strings.revoke}
+            </button>
+          </>
+        )}
+        {keyRecord.status === "revoked" && (
+          <button
+            type="button"
+            className="danger sm"
+            onClick={() => {
+              if (!window.confirm(`Delete revoked key ${keyRecord.label}? The audit history keeps the label and prefix. The key cannot be restored.`)) return;
+              void apiFetch(`/api/keys/${keyRecord.id}`, { method: "DELETE" }).then(onReload).catch((err) => onError(errorMessage(err, "Delete failed")));
+            }}
+          >
+            Delete
+          </button>
+        )}
+      </div>
+      {editingId === keyRecord.id && (
+        <ScopeEditor
+          keyRecord={keyRecord}
+          projects={projects}
+          members={members}
+          onClose={onCloseEdit}
+          onSaved={() => { onCloseEdit(); void onReload(); }}
+          onError={onError}
+        />
+      )}
+    </>
   );
 }
 

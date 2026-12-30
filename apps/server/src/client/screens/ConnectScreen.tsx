@@ -32,6 +32,7 @@ export function ConnectScreen({
         projects={projects ?? []}
         refreshToken={refreshToken}
         highlightKeyId={highlightKeyId}
+        phone={phone}
       />
     </section>
   );

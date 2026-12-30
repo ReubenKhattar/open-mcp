@@ -90,6 +90,7 @@ export function App() {
   const [denylistWarning, setDenylistWarning] = useState("");
   const [filters, setFilters] = useState<BoardFilters>({ ...EMPTY_FILTERS });
   const [viewMode, setViewMode] = useState<"table" | "kanban">("table");
+  const [openedRecord, setOpenedRecord] = useState<BoardNote | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [selectMode, setSelectMode] = useState(false);
   const [showNew, setShowNew] = useState(false);
@@ -110,7 +111,7 @@ export function App() {
   const appTitle = config ? `${config.serverName} · ${config.appName}` : strings.appFallback;
   const currentSpace = spaces.find((space) => space.id === spaceId || space.slug === spaceId) ?? spaces[0];
   const showSwitcher = spaces.length > 1;
-  const selected = notes.find((note) => note.id === route.recordId) ?? null;
+  const selected = notes.find((note) => note.id === route.recordId) ?? (openedRecord?.id === route.recordId ? openedRecord : null);
 
   function navigate(next: AppRoute, mode: "push" | "replace" = "push") {
     setRoute(next);
@@ -335,6 +336,28 @@ export function App() {
     }, 3000);
     return () => window.clearInterval(timer);
   }, [config?.authenticated]);
+
+  useEffect(() => {
+    if (!route.recordId) {
+      setOpenedRecord(null);
+      return;
+    }
+    if (notes.some((note) => note.id === route.recordId)) {
+      setOpenedRecord(null);
+      return;
+    }
+    let cancelled = false;
+    void apiFetch<{ note: BoardNote }>(`/api/board/${route.recordId}`)
+      .then((data) => {
+        if (!cancelled) setOpenedRecord(data.note);
+      })
+      .catch(() => {
+        if (!cancelled) setOpenedRecord(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [route.recordId, notes]);
 
   useEffect(() => {
     if (!config || (config.authRequired && !config.authenticated)) return;
@@ -749,6 +772,7 @@ export function App() {
               myGroupIds={myGroupIds}
               loading={loading}
               phone={phone}
+              refreshToken={refreshToken}
               selectMode={selectMode}
               stale={stale}
               manage={route.manage}
