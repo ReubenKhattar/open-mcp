@@ -10,3 +10,4 @@ export * from "./denylist.js";
 export * from "./backup.js";
 export * from "./backup-manager.js";
 export * from "./handler.js";
+export * from "./space.js";
