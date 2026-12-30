@@ -636,6 +636,20 @@ export class NotesStore {
     return spaceFilterId();
   }
 
+  private async syncRecordWatchers(recordId: string, watchList: string[]): Promise<void> {
+    const space = this.spaceId();
+    await this.db.query("delete from record_watchers where space_id = $1 and record_id = $2", [space, recordId]);
+    for (const memberId of watchList) {
+      if (!(await this.getMemberById(memberId))) continue;
+      await this.db.query(
+        `insert into record_watchers (space_id, record_id, member_id)
+         values ($1, $2, $3)
+         on conflict do nothing`,
+        [space, recordId, memberId],
+      );
+    }
+  }
+
   private async urlPolicy(grandfatherStoredLanHttp = false): Promise<WebhookUrlPolicy> {
     const settings = await this.getSettings();
     return defaultWebhookUrlPolicy({
@@ -1042,6 +1056,13 @@ export class NotesStore {
       [`%${existing.id}%`],
     );
 
+    const boundKeys = revokeKeys
+      ? await this.db.query<{ id: string; token_hash: string }>(
+          "select id, token_hash from mcp_keys where member_id = $1 and status = 'active'",
+          [existing.id],
+        )
+      : { rows: [] as { id: string; token_hash: string }[] };
+
     await this.db.withTransaction(async (tx) => {
       await tx.query(
         `update board_notes
@@ -1066,16 +1087,9 @@ export class NotesStore {
           serializeWatchList(next),
         ]);
       }
+      await tx.query("delete from record_watchers where member_id = $1", [existing.id]);
       await tx.query("delete from group_members where member_id = $1", [existing.id]);
       if (revokeKeys) {
-        if (this.revocation) {
-          const bound = await tx.query<{ id: string; token_hash: string }>(
-            "select id, token_hash from mcp_keys where member_id = $1 and status = 'active'",
-            [existing.id],
-          );
-          const { appendRevocations } = await import("@open-mcp/core");
-          appendRevocations(this.revocation, bound.rows.map((row) => ({ id: row.id, tokenHash: row.token_hash })));
-        }
         await tx.query(
           `update mcp_keys
               set status = 'revoked', revoked_at = now(), member_id = null
@@ -1100,6 +1114,11 @@ export class NotesStore {
       );
       await tx.query("delete from directory_members where id = $1", [existing.id]);
     });
+
+    if (revokeKeys && this.revocation && boundKeys.rows.length) {
+      const { appendRevocations } = await import("@open-mcp/core");
+      appendRevocations(this.revocation, boundKeys.rows.map((row) => ({ id: row.id, tokenHash: row.token_hash })));
+    }
 
     for (const row of assigned.rows) {
       const note = await this.getNoteById(row.id);
@@ -1714,9 +1733,11 @@ export class NotesStore {
   async deleteGroup(idOrName: string): Promise<AssignmentGroup | null> {
     const existing = await this.findGroup(idOrName);
     if (!existing) return null;
-    await this.db.query("delete from assignment_groups where id = $1", [existing.id]);
-    await this.db.query("delete from group_members where group_id = $1", [existing.id]);
-    await this.db.query("update board_notes set group_id = null where group_id = $1", [existing.id]);
+    await this.db.withTransaction(async (tx) => {
+      await tx.query("delete from group_members where group_id = $1", [existing.id]);
+      await tx.query("update board_notes set group_id = null, audience = '' where group_id = $1", [existing.id]);
+      await tx.query("delete from assignment_groups where id = $1", [existing.id]);
+    });
     this.emitChange("groups", existing.id);
     this.emitChange("board");
     return toGroup(existing);
@@ -2274,6 +2295,7 @@ export class NotesStore {
         await this.linkRecords(note.id, related, "related_to", input);
       }
     }
+    await this.syncRecordWatchers(note.id, watchList);
     note = (await this.getNoteById(note.id)) ?? note;
     await this.recordChange(note, "created");
     this.fireRouting({
@@ -2300,6 +2322,7 @@ export class NotesStore {
       body = body.trim() ? `${body.trimEnd()}\n\n${addition}` : addition;
     }
     const project = patch.project !== undefined ? await this.resolveProjectName(patch.project) : existing.project;
+    const projectRow = await this.findProject(project);
     const folder = patch.folder !== undefined ? patch.folder.trim().slice(0, 80) || "Notes" : existing.folder;
     const tags = patch.tags !== undefined ? normalizeTags(patch.tags) : existing.tags;
     const kind = patch.kind ?? existing.kind;
@@ -2333,7 +2356,16 @@ export class NotesStore {
       }
     }
 
+    if (ownership.assignedToId && !(await this.getMemberById(ownership.assignedToId))) {
+      throw new Error(`Directory member not found: ${ownership.assignedToId}`);
+    }
+    if (ownership.callerId && !(await this.getMemberById(ownership.callerId))) {
+      throw new Error(`Directory member not found: ${ownership.callerId}`);
+    }
     const watchList = await this.resolveWatchList(patch.watchList, existing.watchList);
+    for (const watcher of watchList) {
+      if (!(await this.getMemberById(watcher))) throw new Error(`Directory member not found: ${watcher}`);
+    }
     const parentId = patch.parentId !== undefined ? await this.resolveParentId(id, patch.parentId) : existing.parentId;
     const dueAt = patch.dueAt !== undefined ? parseIsoTimestamp(patch.dueAt, "due_at") : existing.dueAt || null;
     const slaAt = patch.slaAt !== undefined ? parseIsoTimestamp(patch.slaAt, "sla_at") : existing.slaAt || null;
@@ -2350,6 +2382,7 @@ export class NotesStore {
            parent_id = $20, due_at = $21, sla_at = $22,
            due_escalated_at = case when $23 then null else due_escalated_at end,
            sla_escalated_at = case when $24 then null else sla_escalated_at end,
+           project_id = $26,
            updated_at = now()
        where id = $1 and space_id = $25
        returning *`,
@@ -2379,8 +2412,10 @@ export class NotesStore {
         dueChanged,
         slaChanged,
         this.spaceId(),
+        projectRow?.id ?? null,
       ],
     );
+    await this.syncRecordWatchers(id, watchList);
     let note = await this.hydrate(res.rows[0]);
 
     const assignedChanged = note.assignedToId !== existing.assignedToId;
@@ -3347,6 +3382,7 @@ export class NotesStore {
       const body = String(raw.body ?? "").slice(0, 100_000);
       const projectRaw = String(raw.project ?? "").trim();
       const project = projectRaw ? await this.resolveProjectName(projectRaw) : this.defaultProject;
+      const projectRow = await this.findProject(project);
       const folder = String(raw.folder ?? "Notes").trim().slice(0, 80) || "Notes";
       const source = String(raw.source ?? "").trim().slice(0, 80);
       const tags = normalizeTags(raw.tags ?? []);
@@ -3373,6 +3409,12 @@ export class NotesStore {
       const updatedRaw = String(raw.updatedAt ?? raw.updated_at ?? "").trim();
       const updatedAt = updatedRaw && !Number.isNaN(Date.parse(updatedRaw)) ? new Date(updatedRaw).toISOString() : createdAt;
 
+      if (callerId && !(await this.getMemberById(callerId))) throw new Error(`Directory member not found: ${callerId}`);
+      if (assignedToId && !(await this.getMemberById(assignedToId))) throw new Error(`Directory member not found: ${assignedToId}`);
+      for (const watcher of parseWatchList(watchList)) {
+        if (!(await this.getMemberById(watcher))) throw new Error(`Directory member not found: ${watcher}`);
+      }
+
       const existing = await this.getNoteById(id);
       if (existing) {
         if (Date.parse(existing.updatedAt) >= Date.parse(updatedAt)) {
@@ -3384,18 +3426,20 @@ export class NotesStore {
            set title = $2, body = $3, project = $4, folder = $5, source = $6, tags = $7,
                kind = $8, audience = $9, status = $10, priority = $11, claimed_by = $12, pinned = $13,
                daily_on = $14, trashed_at = $15, updated_at = $16, caller_id = $17, assigned_to_id = $18,
-               watch_list = $19, group_id = $20
+               watch_list = $19, group_id = $20, project_id = $21
            where id = $1`,
-          [id, title, body, project, folder, source, tags.join(","), kind, audience, status, priority, claimedBy, pinned, dailyOn, trashedAt, updatedAt, callerId || null, assignedToId || null, watchList, group.id || null],
+          [id, title, body, project, folder, source, tags.join(","), kind, audience, status, priority, claimedBy, pinned, dailyOn, trashedAt, updatedAt, callerId || null, assignedToId || null, watchList, group.id || null, projectRow?.id ?? null],
         );
+        await this.syncRecordWatchers(id, parseWatchList(watchList));
         updated++;
       } else {
         await this.db.query(
           `insert into board_notes
-             (id, title, body, project, folder, source, tags, kind, audience, status, priority, claimed_by, pinned, daily_on, trashed_at, created_at, updated_at, caller_id, assigned_to_id, watch_list, group_id, space_id)
-           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)`,
-          [id, title, body, project, folder, source, tags.join(","), kind, audience, status, priority, claimedBy, pinned, dailyOn, trashedAt, createdAt, updatedAt, callerId || null, assignedToId || null, watchList, group.id || null, this.spaceId()],
+             (id, title, body, project, folder, source, tags, kind, audience, status, priority, claimed_by, pinned, daily_on, trashed_at, created_at, updated_at, caller_id, assigned_to_id, watch_list, group_id, space_id, project_id)
+           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)`,
+          [id, title, body, project, folder, source, tags.join(","), kind, audience, status, priority, claimedBy, pinned, dailyOn, trashedAt, createdAt, updatedAt, callerId || null, assignedToId || null, watchList, group.id || null, this.spaceId(), projectRow?.id ?? null],
         );
+        await this.syncRecordWatchers(id, parseWatchList(watchList));
         imported++;
       }
     }
@@ -3619,16 +3663,18 @@ export class NotesStore {
       const slaHit = isSlaBreached(note, now.getTime()) && !note.slaEscalatedAt;
       if (!dueHit && !slaHit) continue;
       if (dueHit) {
-        await this.db.query("update board_notes set due_escalated_at = $2, updated_at = now() where id = $1", [
+        await this.db.query("update board_notes set due_escalated_at = $2, updated_at = now() where id = $1 and space_id = $3", [
           note.id,
           now.toISOString(),
+          this.spaceId(),
         ]);
         due += 1;
       }
       if (slaHit) {
-        await this.db.query("update board_notes set sla_escalated_at = $2, updated_at = now() where id = $1", [
+        await this.db.query("update board_notes set sla_escalated_at = $2, updated_at = now() where id = $1 and space_id = $3", [
           note.id,
           now.toISOString(),
+          this.spaceId(),
         ]);
         sla += 1;
       }

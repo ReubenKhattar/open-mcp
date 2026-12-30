@@ -118,14 +118,17 @@ async function resolveNoteByNameOrId(
 ): Promise<BoardNote> {
   const byId = await store.getNoteById(nameOrId);
   if (byId && !byId.trashedAt) return byId;
-  if (/^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(nameOrId) || /^(note|member|group|project|hook|key|del)-/i.test(nameOrId)) {
-    throw new Error(`Note not found: ${nameOrId}`);
-  }
 
   let notes = await store.listAllNotes(false);
   if (project) {
     const pSlug = slugify(project);
     notes = notes.filter((n) => slugify(n.project) === pSlug);
+  }
+  const idShaped = /^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(nameOrId) || /^(note|member|group|project|hook|key|del)-/i.test(nameOrId);
+  if (idShaped) {
+    const titled = notes.find((note) => !note.trashedAt && note.title.toLowerCase() === nameOrId.trim().toLowerCase());
+    if (titled) return titled;
+    throw new Error(`Note not found: ${nameOrId}`);
   }
   const matches = matchesByName(notes, nameOrId);
   if (matches.length === 0) throw new Error(`Note not found: ${nameOrId}`);

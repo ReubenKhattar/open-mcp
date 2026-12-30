@@ -423,12 +423,122 @@ export const NOTES_MIGRATIONS: DbMigration[] = [
       update board_notes set project_id = null where project_id = '';
       update mcp_keys set member_id = null where member_id = '';
 
-      insert into record_watchers (space_id, record_id, member_id)
-      select n.space_id, n.id, trim(both '"' from watcher.value)
-        from board_notes n
-        cross join lateral jsonb_array_elements_text(coalesce(nullif(n.watch_list, ''), '[]')::jsonb) as watcher(value)
-       where trim(both '"' from watcher.value) <> ''
-      on conflict do nothing;
+      do $$
+      declare
+        rec record;
+      begin
+        for rec in
+          select n.id, n.assigned_to_id
+            from board_notes n
+           where n.assigned_to_id is not null
+             and not exists (
+               select 1 from directory_members m
+                where m.id = n.assigned_to_id and m.space_id = n.space_id
+             )
+        loop
+          raise notice 'notes_0010 cleared dangling assignee note=% member=%', rec.id, rec.assigned_to_id;
+          update board_notes set assigned_to_id = null where id = rec.id;
+        end loop;
+        for rec in
+          select n.id, n.group_id
+            from board_notes n
+           where n.group_id is not null
+             and not exists (
+               select 1 from assignment_groups g
+                where g.id = n.group_id and g.space_id = n.space_id
+             )
+        loop
+          raise notice 'notes_0010 cleared dangling group note=% group=%', rec.id, rec.group_id;
+          update board_notes set group_id = null where id = rec.id;
+        end loop;
+        for rec in
+          select n.id, n.project_id
+            from board_notes n
+           where n.project_id is not null
+             and not exists (
+               select 1 from projects p
+                where p.id = n.project_id and p.space_id = n.space_id
+             )
+        loop
+          raise notice 'notes_0010 cleared dangling project note=% project=%', rec.id, rec.project_id;
+          update board_notes set project_id = null where id = rec.id;
+        end loop;
+        for rec in
+          select n.id, n.parent_id
+            from board_notes n
+           where n.parent_id is not null
+             and not exists (
+               select 1 from board_notes p
+                where p.id = n.parent_id and p.space_id = n.space_id
+             )
+        loop
+          raise notice 'notes_0010 cleared dangling parent note=% parent=%', rec.id, rec.parent_id;
+          update board_notes set parent_id = null where id = rec.id;
+        end loop;
+        for rec in
+          select l.id, l.from_id, l.to_id
+            from record_links l
+           where not exists (select 1 from board_notes n where n.id = l.from_id and n.space_id = l.space_id)
+              or not exists (select 1 from board_notes n where n.id = l.to_id and n.space_id = l.space_id)
+        loop
+          raise notice 'notes_0010 cleared dangling link id=% from=% to=%', rec.id, rec.from_id, rec.to_id;
+          delete from record_links where id = rec.id;
+        end loop;
+        for rec in
+          select gm.id, gm.group_id, gm.member_id
+            from group_members gm
+           where not exists (select 1 from assignment_groups g where g.id = gm.group_id and g.space_id = gm.space_id)
+              or not exists (select 1 from directory_members m where m.id = gm.member_id and m.space_id = gm.space_id)
+        loop
+          raise notice 'notes_0010 cleared dangling group member id=% group=% member=%', rec.id, rec.group_id, rec.member_id;
+          delete from group_members where id = rec.id;
+        end loop;
+        for rec in
+          select k.id, k.member_id
+            from mcp_keys k
+           where k.member_id is not null
+             and not exists (
+               select 1 from directory_members m
+                where m.id = k.member_id and m.space_id = k.space_id
+             )
+        loop
+          raise notice 'notes_0010 cleared dangling key member key=% member=%', rec.id, rec.member_id;
+          update mcp_keys set member_id = null where id = rec.id;
+        end loop;
+      end $$;
+
+      do $$
+      declare
+        note record;
+        raw text;
+        token text;
+        parsed jsonb;
+      begin
+        for note in select id, space_id, watch_list from board_notes loop
+          raw := coalesce(nullif(note.watch_list, ''), '[]');
+          begin
+            parsed := raw::jsonb;
+            if jsonb_typeof(parsed) <> 'array' then
+              parsed := to_jsonb(string_to_array(raw, ','));
+            end if;
+          exception when others then
+            parsed := to_jsonb(string_to_array(raw, ','));
+          end;
+          for token in select trim(both '"' from value) from jsonb_array_elements_text(parsed) as value loop
+            token := trim(token);
+            if token = '' then
+              continue;
+            end if;
+            if exists (select 1 from directory_members m where m.id = token and m.space_id = note.space_id) then
+              insert into record_watchers (space_id, record_id, member_id)
+              values (note.space_id, note.id, token)
+              on conflict do nothing;
+            else
+              raise notice 'notes_0010 cleared dangling watcher note=% member=%', note.id, token;
+            end if;
+          end loop;
+        end loop;
+      end $$;
 
       do $$
       begin
