@@ -192,6 +192,63 @@ describe("Space schema and default-Space backfill", () => {
     expect(applied.rows).toHaveLength(0);
     await expect(client.query("select id from spaces")).rejects.toThrow();
   });
+
+  it("runs notes_0010 on a PR 1 DB with dangling references and comma-separated watch_list values", async () => {
+    const client = await db();
+    await migratePreV2(client);
+    await seedPopulatedPreV2(client);
+    await client.query(
+      `insert into directory_members (id, name, handle, kind, role)
+       values ('member-watch-b', 'Casey', 'casey', 'user', '')`,
+    );
+    await client.query(
+      `insert into board_notes
+         (id, title, body, project, folder, source, tags, kind, audience, status, priority, claimed_by,
+          caller_id, assigned_to_id, watch_list, group_id, parent_id)
+       values
+         ('note-dangling', 'Dangling refs', 'Body', 'Inbox', 'Notes', '', '', 'task', '',
+          'open', 'normal', '', 'missing-caller', 'missing-assignee', 'member-pre-v2,member-watch-b',
+          'missing-group', 'missing-parent')`,
+    );
+    await client.query(
+      `insert into record_links (id, from_id, to_id, kind)
+       values ('lnk-dangling', 'note-dangling', 'missing-target', 'related_to')`,
+    );
+    await client.query(
+      `insert into mcp_keys (id, label, note, token_hash, token_prefix, status, created_by, member_id)
+       values ('key-dangling', 'dangling', '', 'hash-dangling-member', 'omcp_dang', 'active', 'test', 'missing-member')`,
+    );
+
+    await expect(migrateCurrent(client)).resolves.toBeUndefined();
+
+    const applied = await client.query<{ id: string }>(
+      "select id from open_mcp_migrations where id = 'notes_0010_space_columns'",
+    );
+    expect(applied.rows).toHaveLength(1);
+
+    const dangling = await client.query<{
+      assigned_to_id: string | null;
+      group_id: string | null;
+      parent_id: string | null;
+      caller_id: string | null;
+    }>("select assigned_to_id, group_id, parent_id, caller_id from board_notes where id = 'note-dangling'");
+    expect(dangling.rows[0]?.assigned_to_id ?? null).toBeNull();
+    expect(dangling.rows[0]?.group_id ?? null).toBeNull();
+    expect(dangling.rows[0]?.parent_id ?? null).toBeNull();
+
+    const watchers = await client.query<{ member_id: string }>(
+      "select member_id from record_watchers where record_id = 'note-dangling' order by member_id",
+    );
+    expect(watchers.rows.map((row) => row.member_id)).toEqual(["member-pre-v2", "member-watch-b"]);
+
+    const links = await client.query("select id from record_links where id = 'lnk-dangling'");
+    expect(links.rows.length).toBeLessThanOrEqual(1);
+
+    const key = await client.query<{ member_id: string | null }>(
+      "select member_id from mcp_keys where id = 'key-dangling'",
+    );
+    expect(key.rows[0]?.member_id ?? null).toBeNull();
+  });
 });
 
 describe("composite foreign keys keep references inside one Space", () => {

@@ -80,4 +80,133 @@ describe("scripts/restore.mjs", () => {
     }
     expect(readdirSync(join(dataDir, "backups")).some((name) => name.includes("pre_restore"))).toBe(true);
   }, 30000);
+
+  it("rolls a PR 1 database back to the pre-Spaces schema through the CLI", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "open-mcp-rollback-cli-"));
+    tempDirs.push(dir);
+    const dataDir = join(dir, "data");
+    const core = await import(pathToFileURL(resolve(ROOT, "packages/mcp-core/dist/index.js")).href);
+    const notes = await import(pathToFileURL(resolve(ROOT, "packages/tools-notes/dist/index.js")).href);
+    const preV2 = [
+      ...core.CORE_MIGRATIONS,
+      ...notes.NOTES_MIGRATIONS.filter((migration) => migration.id < "notes_0009"),
+    ];
+
+    const db = await core.createDbClient({ pgliteDataDir: dataDir });
+    await core.prepareDatabase({
+      db,
+      migrations: preV2,
+      stateDir: dataDir,
+      backupDir: join(dataDir, "backups"),
+      hookKey: HOOK,
+    });
+    await db.query(
+      `insert into directory_members (id, name, handle, kind, role)
+       values ('member-rollback', 'Alfred', 'alfred', 'bot', '')`,
+    );
+    await db.query(
+      `insert into assignment_groups (id, name, slug, description)
+       values ('group-rollback', 'Ops', 'ops', '')`,
+    );
+    await db.query(
+      `insert into projects (id, name, slug, description)
+       values ('project-rollback', 'Inbox', 'inbox', '')`,
+    );
+    await db.query(
+      `insert into board_notes
+         (id, title, body, project, folder, source, tags, kind, audience, status, priority, claimed_by,
+          caller_id, assigned_to_id, watch_list, group_id)
+       values ('note-rollback', 'Keep PR1 row', 'Body', 'Inbox', 'Notes', '', '', 'task', 'Ops',
+               'open', 'normal', '', 'member-rollback', 'member-rollback', '["member-rollback"]', 'group-rollback')`,
+    );
+    const before = await schemaFingerprint(db);
+    await db.close();
+
+    const upgraded = await core.createDbClient({ pgliteDataDir: dataDir });
+    const prepared = await core.prepareDatabase({
+      db: upgraded,
+      migrations: [...core.CORE_MIGRATIONS, ...notes.NOTES_MIGRATIONS],
+      stateDir: dataDir,
+      backupDir: join(dataDir, "backups"),
+      hookKey: HOOK,
+    });
+    expect(prepared.backupPath).toBeTruthy();
+    await upgraded.query(
+      `insert into board_notes (id, title, body, project, folder, source, tags, kind, status, priority, space_id)
+       values ('note-after-upgrade', 'Post upgrade', '', 'Inbox', 'Notes', '', '', 'task', 'open', 'normal', 'spc_default')`,
+    );
+    await upgraded.close();
+
+    const result = await runRestore(["--file", prepared.backupPath, "--yes", "--rollback-pre-v2"], {
+      OPEN_MCP_HOOK_KEY: HOOK,
+      PGLITE_DATA_DIR: dataDir,
+      DATABASE_URL: "",
+      ADMIN_PASSWORD: "rollback-admin-password",
+      OPEN_MCP_INSECURE_OPEN_ADMIN: "",
+    });
+    expect(result.output).toContain("Restore complete.");
+    expect(result.code).toBe(0);
+
+    const restored = await core.createDbClient({ pgliteDataDir: dataDir });
+    try {
+      const after = await schemaFingerprint(restored);
+      expect(after.tables).toEqual(before.tables);
+      expect(after.tables).not.toContain("spaces");
+      expect(after.tables).not.toContain("record_watchers");
+      expect(after.columns).toEqual(before.columns);
+      expect(after.columns.some((column) => column.column_name === "space_id" || column.column_name === "project_id")).toBe(false);
+      expect(after.constraints).toEqual(before.constraints);
+      expect(after.constraints.some((row) => /space/i.test(row.conname) || /space/i.test(row.def))).toBe(false);
+      expect(after.indexes).toEqual(before.indexes);
+      const defaults = after.columns.filter((column) =>
+        column.table_name === "board_notes" && ["assigned_to_id", "group_id", "caller_id"].includes(column.column_name),
+      );
+      expect(defaults).toEqual(expect.arrayContaining([
+        expect.objectContaining({ column_name: "assigned_to_id", is_nullable: "NO", column_default: "''::text" }),
+        expect.objectContaining({ column_name: "group_id", is_nullable: "NO", column_default: "''::text" }),
+        expect.objectContaining({ column_name: "caller_id", is_nullable: "NO", column_default: "''::text" }),
+      ]));
+      const kept = await restored.query("select title from board_notes where id = 'note-rollback'");
+      expect(kept.rows[0]?.title).toBe("Keep PR1 row");
+      const gone = await restored.query("select id from board_notes where id = 'note-after-upgrade'");
+      expect(gone.rows).toHaveLength(0);
+      const migrations = await restored.query("select id from open_mcp_migrations where id >= 'notes_0009' order by id");
+      expect(migrations.rows).toHaveLength(0);
+    } finally {
+      await restored.close();
+    }
+  }, 30000);
 });
+
+async function schemaFingerprint(db) {
+  const tables = await db.query(
+    `select table_name from information_schema.tables
+      where table_schema = 'public' and table_type = 'BASE TABLE'
+      order by table_name`,
+  );
+  const columns = await db.query(
+    `select table_name, column_name, data_type, is_nullable, column_default
+       from information_schema.columns
+      where table_schema = 'public'
+      order by table_name, ordinal_position`,
+  );
+  const constraints = await db.query(
+    `select c.conrelid::regclass::text as table_name, c.conname, c.contype, pg_get_constraintdef(c.oid) as def
+       from pg_constraint c
+       join pg_namespace n on n.oid = c.connamespace
+      where n.nspname = 'public'
+      order by 1, 2`,
+  );
+  const indexes = await db.query(
+    `select tablename, indexname, indexdef
+       from pg_indexes
+      where schemaname = 'public'
+      order by tablename, indexname`,
+  );
+  return {
+    tables: tables.rows.map((row) => row.table_name),
+    columns: columns.rows,
+    constraints: constraints.rows,
+    indexes: indexes.rows,
+  };
+}
