@@ -44,7 +44,7 @@ import {
 import { AdminAuthLimiter, adminClientIp, socketRemoteAddress } from "./admin-rate-limit.js";
 import { loadConfig, type ServerConfig } from "./config.js";
 import { ChangeBus } from "./events.js";
-import { DEFAULT_SPACE_NAME, resetBoardSpace } from "./board-reset.js";
+import { DEFAULT_SPACE_NAME, cancelDeliveriesForReset, resetBoardSpace } from "./board-reset.js";
 import { ensureFirstRunState, readFirstRunState, updateFirstRunState } from "./first-run.js";
 import { blocksOpenAdminFallback, presentedWellFormedOmcpBearer } from "./open-admin-credentials.js";
 import {
@@ -922,6 +922,73 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
 
   app.get("/api/spaces", async (c) => c.json({ spaces: await listSpaces(db), addSpaceEnabled: true }));
 
+  app.patch("/api/spaces/:id", async (c) => {
+    try {
+      const space = await resolveSpaceRef(db, c.req.param("id"));
+      if (!space) return c.json({ error: "not_found", code: "not_found" }, 404);
+      const body = (await c.req.json().catch(() => ({}))) as { name?: string; slug?: string };
+      const name = String(body.name ?? space.name).trim();
+      const slug = String(body.slug ?? space.slug).trim().toLowerCase();
+      if (!name) return c.json({ error: "name is required" }, 400);
+      await db.query("update spaces set name = $2, slug = $3, version = version + 1, updated_at = now() where id = $1", [space.id, name, slug || space.slug]);
+      return c.json({ space: await resolveSpaceRef(db, space.id) });
+    } catch (err) {
+      return routeError(c, err, "Could not rename Space");
+    }
+  });
+
+  app.get("/api/spaces/:id/delete-preview", async (c) => {
+    const space = await resolveSpaceRef(db, c.req.param("id"));
+    if (!space) return c.json({ error: "not_found", code: "not_found" }, 404);
+    const spaces = await listSpaces(db);
+    return c.json({
+      space,
+      canDelete: space.id !== DEFAULT_SPACE_ID && spaces.length > 1,
+      reason: space.id === DEFAULT_SPACE_ID ? "The default Space cannot be deleted." : spaces.length <= 1 ? "The last Space cannot be deleted." : "",
+    });
+  });
+
+  app.delete("/api/spaces/:id", async (c) => {
+    try {
+      const space = await resolveSpaceRef(db, c.req.param("id"));
+      if (!space) return c.json({ error: "not_found", code: "not_found" }, 404);
+      const spaces = await listSpaces(db);
+      if (space.id === DEFAULT_SPACE_ID) return c.json({ error: "The default Space cannot be deleted." }, 400);
+      if (spaces.length <= 1) return c.json({ error: "The last Space cannot be deleted." }, 400);
+      const body = (await c.req.json().catch(() => ({}))) as { confirm?: string };
+      if (String(body.confirm ?? "") !== space.name) {
+        return c.json({ error: `Type ${space.name} to confirm.`, code: "confirm_required" }, 400);
+      }
+      const { backupDir, usableHookKey, writeBackup } = await import("@open-mcp/core");
+      await writeBackup({
+        db,
+        stateDir,
+        backupDir: backupDir(stateDir),
+        hookKey: usableHookKey(config.hookSecret),
+        reason: "pre_delete",
+      });
+      await cancelDeliveriesForReset(notesStore, db, space.id);
+      const tables = ["record_watchers", "record_links", "record_activities", "webhook_deliveries", "board_change_log", "board_notes", "group_members", "note_hooks", "assignment_groups", "projects", "directory_members", "mcp_key_events", "mcp_keys", "mcp_oauth_tokens", "mcp_oauth_codes"];
+      await db.withTransaction(async (tx) => {
+        for (const table of tables) {
+          await tx.query(`delete from ${table} where space_id = $1`, [space.id]);
+        }
+        await tx.query("delete from spaces where id = $1", [space.id]);
+      });
+      await adminStore.recordAudit({
+        actorType: "admin_session",
+        actorLabel: "admin",
+        action: "space_delete",
+        entityType: "space",
+        entityId: space.id,
+        summary: `Deleted Space ${space.name}.`,
+      });
+      return c.json({ ok: true, id: space.id });
+    } catch (err) {
+      return routeError(c, err, "Could not delete Space");
+    }
+  });
+
   app.post("/api/spaces", async (c) => {
     try {
       const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
@@ -1256,7 +1323,37 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
   app.post("/api/board/import", async (c) => {
     try {
       const body = (await c.req.json()) as { notes?: Record<string, unknown>[] };
-      const result = await notesStore.importBoard(Array.isArray(body.notes) ? body.notes : []);
+      const notes = Array.isArray(body.notes) ? body.notes : [];
+      if (c.req.query("dry_run") === "1") {
+        let creates = 0;
+        let updates = 0;
+        let skips = 0;
+        const conflicts: string[] = [];
+        const errors: string[] = [];
+        for (const raw of notes) {
+          const id = String(raw?.id ?? "").trim();
+          if (!id) {
+            errors.push("A record is missing an id.");
+            continue;
+          }
+          const existing = await notesStore.getNoteById(id);
+          if (!existing) {
+            creates++;
+            continue;
+          }
+          const incomingUpdated = String(raw.updatedAt ?? raw.updated_at ?? "");
+          if (incomingUpdated && Date.parse(existing.updatedAt) >= Date.parse(incomingUpdated)) {
+            skips++;
+            if (existing.title !== String(raw.title ?? existing.title) || existing.body !== String(raw.body ?? existing.body)) {
+              conflicts.push(id);
+            }
+            continue;
+          }
+          updates++;
+        }
+        return c.json({ dryRun: true, creates, updates, skips, conflicts, errors, imported: creates, updated: updates, skipped: skips });
+      }
+      const result = await notesStore.importBoard(notes);
       return c.json(result);
     } catch (err) {
       const message = err instanceof Error ? err.message : "Import failed";

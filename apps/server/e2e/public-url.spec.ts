@@ -34,7 +34,7 @@ test("settings warns until a host is registered and confirms a Public URL change
 
     await page.locator("#public-url").fill("https://board.tailnet.ts.net");
     page.once("dialog", (dialog) => dialog.dismiss());
-    await page.getByRole("button", { name: "Save" }).click();
+    await page.locator("#settings-public-url").getByRole("button", { name: "Save" }).click();
     await expect(page.locator("#public-url")).toHaveValue("https://board.tailnet.ts.net");
     const before = await page.request.get(`${origin}/api/settings`);
     expect(((await before.json()) as { settings?: { publicUrl?: string } }).settings?.publicUrl ?? "").toBe("");
@@ -43,7 +43,7 @@ test("settings warns until a host is registered and confirms a Public URL change
       expect(dialog.message()).toMatch(/lock out browser sessions/);
       void dialog.accept();
     });
-    await page.getByRole("button", { name: "Save" }).click();
+    await page.locator("#settings-public-url").getByRole("button", { name: "Save" }).click();
     await expect(page.getByText("https://board.tailnet.ts.net").first()).toBeVisible();
     const after = await page.request.get(`${origin}/api/settings`);
     expect(((await after.json()) as { settings?: { publicUrl?: string } }).settings?.publicUrl).toBe("https://board.tailnet.ts.net");

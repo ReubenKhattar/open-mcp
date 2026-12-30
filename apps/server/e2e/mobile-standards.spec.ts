@@ -159,7 +159,7 @@ test.describe("Board v2 mobile standards", () => {
     await expectFieldAttrs(page.locator("#new-password").or(page.getByLabel(/New admin password|New password/i)).first(), FIELD_ATTRS.newAdminPassword, "New admin password");
     await expectFieldAttrs(page.locator("#confirm-password").or(page.getByLabel(/Confirm/i)).first(), FIELD_ATTRS.confirmAdminPassword, "Confirm admin password");
     await page.goto(`${baseURL}/#/settings/danger`);
-    await expectFieldAttrs(page.locator("#reset-confirm").or(page.getByLabel(/confirm/i)).first(), FIELD_ATTRS.resetConfirm, "Reset confirm");
+    await expectFieldAttrs(page.locator("#reset-confirm"), FIELD_ATTRS.resetConfirm, "Reset confirm");
   });
 
   test("simulated keyboard keeps the focused field and submit visible", async ({ page, baseURL }, testInfo) => {

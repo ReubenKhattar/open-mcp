@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { apiFetch, type AppConfig, type BoardSettings, type DirectoryMember, type NoteHookRecord, type WebhookDelivery } from "../../api";
+import { ApiError, apiFetch, getApiSpaceId, type AppConfig, type BoardSettings, type DirectoryMember, type NoteHookRecord, type WebhookDelivery } from "../../api";
 import { errorMessage, optionalFetch } from "../../lib/optional-api";
 import type { SpaceRecord } from "../../lib/space";
 import type { ThemePreference } from "../../lib/theme";
@@ -132,16 +132,16 @@ export function DesktopSettings({
         {config.authRequired && <button type="button" className="secondary" onClick={onLogout}>{strings.signOut}</button>}
       </section>
 
-      {(!section || section === "spaces") && <SpacesSection spaces={spaces} detailId={spaceDetailId} onChanged={onSpacesChanged} onError={setError} />}
-      {(!section || section === "timezone") && <TimezoneSection settings={settings} onSave={patchSettings} />}
-      {(!section || section === "public-url") && <PublicUrlSection settings={settings} config={config} onSaved={() => load()} />}
-      {(!section || section === "security") && <SecuritySection config={config} settings={settings} onError={setError} onNotice={setNotice} />}
-      {(!section || section === "network") && <NetworkSection settings={settings} onSave={patchSettings} onError={setError} />}
-      {(!section || section === "delivery") && <DeliverySection settings={settings} onSave={patchSettings} />}
-      {(!section || section === "hooks") && <HooksSection />}
-      {(!section || section === "audit") && <AuditSection spaces={spaces} />}
-      {(!section || section === "backups") && <BackupsSection />}
-      {(!section || section === "danger") && <DangerSection spaces={spaces} />}
+      <SpacesSection spaces={spaces} detailId={spaceDetailId} onChanged={onSpacesChanged} onError={setError} />
+      <TimezoneSection settings={settings} onSave={patchSettings} />
+      <PublicUrlSection settings={settings} config={config} onSaved={() => load()} />
+      <SecuritySection config={config} settings={settings} onError={setError} onNotice={setNotice} />
+      <NetworkSection settings={settings} onSave={patchSettings} onError={setError} />
+      <DeliverySection settings={settings} onSave={patchSettings} />
+      <HooksSection />
+      <AuditSection spaces={spaces} />
+      <BackupsSection />
+      <DangerSection spaces={spaces} />
 
       <section className="card" id="settings-about">
         <h2>{strings.about}</h2>
@@ -176,15 +176,64 @@ function SpacesSection({
   const [name, setName] = useState("");
   const [slug, setSlug] = useState("");
   const detail = spaces.find((space) => space.id === detailId) ?? null;
+  const [renameId, setRenameId] = useState("");
+  const [renameName, setRenameName] = useState("");
+  const [deleteId, setDeleteId] = useState("");
+  const [deleteTyped, setDeleteTyped] = useState("");
+  const deleting = spaces.find((space) => space.id === deleteId) ?? null;
   return (
     <section className="card" id="settings-spaces">
       <h2>{strings.spaces}</h2>
       <ul className="plain-list">
         {spaces.map((space) => (
-          <li key={space.id}>{space.name} <span className="muted">{space.slug}</span></li>
+          <li key={space.id}>
+            {space.name} <span className="muted">{space.slug}</span>
+            <button type="button" className="secondary sm" onClick={() => { setRenameId(space.id); setRenameName(space.name); }}>Rename</button>
+            <button
+              type="button"
+              className="danger sm"
+              disabled={spaces.length <= 1 || space.id === "spc_default" || space.isDefault}
+              onClick={() => { setDeleteId(space.id); setDeleteTyped(""); }}
+            >
+              Delete
+            </button>
+          </li>
         ))}
       </ul>
       {detail && <p>Managing {detail.name}</p>}
+      {renameId && (
+        <form
+          className="row"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void apiFetch(`/api/spaces/${renameId}`, { method: "PATCH", body: JSON.stringify({ name: renameName }) })
+              .then(() => { setRenameId(""); return onChanged(); })
+              .catch((err) => onError(errorMessage(err, "Could not rename Space")));
+          }}
+        >
+          <input value={renameName} onChange={(e) => setRenameName(e.target.value)} aria-label="Rename Space" />
+          <button type="submit">Save name</button>
+        </form>
+      )}
+      {deleting && (
+        <div>
+          <p>{`Delete Space ${deleting.name}? Type ${deleting.name} to confirm. Board saves an encrypted backup of this Space first, then deletes its records, members, groups, projects, labels, hooks, and API keys. Keys that were already revoked stay revoked. Active keys can be recovered by restoring that backup. Other Spaces stay. A Board audit entry remains.`}</p>
+          <input id="space-delete-confirm" value={deleteTyped} onChange={(e) => setDeleteTyped(e.target.value)} aria-label="Type the Space name to delete" />
+          <button
+            type="button"
+            className="danger"
+            disabled={deleteTyped !== deleting.name}
+            onClick={() => {
+              void apiFetch(`/api/spaces/${deleting.id}/delete-preview`)
+                .then(() => apiFetch(`/api/spaces/${deleting.id}`, { method: "DELETE", body: JSON.stringify({ confirm: deleteTyped }) }))
+                .then(() => { setDeleteId(""); return onChanged(); })
+                .catch((err) => onError(errorMessage(err, "Could not delete Space")));
+            }}
+          >
+            Delete Space
+          </button>
+        </div>
+      )}
       <form
         className="row"
         onSubmit={(e) => {
@@ -267,7 +316,7 @@ function PublicUrlSection({
           void apiFetch("/api/public-url", {
             method: "PATCH",
             body: JSON.stringify({ publicUrl: value, public_url: value, confirmPublicUrl: true }),
-          }).then(() => onSaved()).catch((err) => setError(err instanceof Error ? err.message : "Could not save Public URL"));
+          }).then(() => onSaved()).catch((err) => setError(hostErrorMessage(err, "Could not save Public URL")));
         }}
       >
         {strings.save}
@@ -298,13 +347,20 @@ function PublicUrlSection({
             setPending(Boolean(data.hostAllowlistPending));
             setHost("");
             return onSaved();
-          }).catch((err) => setError(err instanceof Error ? err.message : "Could not register host"));
+          }).catch((err) => setError(hostErrorMessage(err, "Could not register host")));
         }}
       >
         Register host
       </button>
     </section>
   );
+}
+
+function hostErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof ApiError && err.status === 409) {
+    return err.message || "That host change would lock you out.";
+  }
+  return errorMessage(err, fallback);
 }
 
 function SecuritySection({
@@ -604,17 +660,42 @@ function AuditSection({ spaces }: { spaces: SpaceRecord[] }) {
   );
 }
 
+interface RestorePreview {
+  path?: string;
+  warning?: string;
+  inactiveKeys?: boolean;
+  heldDeliveries?: number;
+  counts?: Record<string, number>;
+  restoreBlocked?: string;
+  stayRevoked?: Array<{ id: string; label: string; prefix: string }>;
+  becomeActive?: Array<{ id: string; label: string; prefix: string }>;
+}
+
 function BackupsSection() {
   const [rows, setRows] = useState<BackupRow[]>([]);
   const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
   const [loading, setLoading] = useState(true);
+  const [preview, setPreview] = useState<{ id: string; preview: RestorePreview } | null>(null);
+  const [keepKeysInactive, setKeepKeysInactive] = useState(true);
+  const [intervalDraft, setIntervalDraft] = useState("daily");
+  const [scheduledDraft, setScheduledDraft] = useState("14");
+  const [manualDraft, setManualDraft] = useState("14");
+  const [preRestoreDraft, setPreRestoreDraft] = useState("7");
 
   async function load() {
     setLoading(true);
     setError("");
     try {
-      const data = await optionalFetch<{ backups: BackupRow[] }>("/api/backups");
+      const data = await optionalFetch<{
+        backups: BackupRow[];
+        schedule?: { interval?: string; retention?: { scheduled?: number; manual?: number; pre_restore?: number } };
+      }>("/api/backups");
       setRows(data?.backups ?? []);
+      if (data?.schedule?.interval) setIntervalDraft(data.schedule.interval);
+      if (data?.schedule?.retention?.scheduled) setScheduledDraft(String(data.schedule.retention.scheduled));
+      if (data?.schedule?.retention?.manual) setManualDraft(String(data.schedule.retention.manual));
+      if (data?.schedule?.retention?.pre_restore) setPreRestoreDraft(String(data.schedule.retention.pre_restore));
     } catch (err) {
       setError(errorMessage(err, strings.backupFailed));
     } finally {
@@ -624,10 +705,50 @@ function BackupsSection() {
 
   useEffect(() => { void load(); }, []);
 
+  async function downloadBackup(id: string, filename: string) {
+    const res = await fetch(`/api/backups/${id}/download`, { credentials: "same-origin" });
+    if (!res.ok) throw new Error("Download failed");
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
   return (
     <section className="card" id="settings-backups">
       <h2>{strings.backups}</h2>
-      {error && <div className="error-banner">{strings.backupFailed} {error}<button type="button" className="secondary sm" onClick={() => void apiFetch("/api/backups", { method: "POST" }).then(load)}>{strings.retry}</button></div>}
+      {error && <div className="error-banner">{strings.backupFailed} {error}<button type="button" className="secondary sm" onClick={() => void load()}>{strings.retry}</button></div>}
+      {notice && <div className="success-banner">{notice}</div>}
+      <div className="row">
+        <label>Interval
+          <select value={intervalDraft} onChange={(e) => setIntervalDraft(e.target.value)}>
+            <option value="off">Off</option>
+            <option value="hourly">Hourly</option>
+            <option value="daily">Daily</option>
+          </select>
+        </label>
+        <label>Keep scheduled<input inputMode="numeric" value={scheduledDraft} onChange={(e) => setScheduledDraft(e.target.value)} /></label>
+        <label>Keep manual<input inputMode="numeric" value={manualDraft} onChange={(e) => setManualDraft(e.target.value)} /></label>
+        <label>Keep pre-restore<input inputMode="numeric" value={preRestoreDraft} onChange={(e) => setPreRestoreDraft(e.target.value)} /></label>
+        <button type="button" className="secondary" onClick={() => {
+          void apiFetch("/api/settings", {
+            method: "PATCH",
+            body: JSON.stringify({
+              backupInterval: intervalDraft,
+              backupRetention: {
+                scheduled: Number(scheduledDraft),
+                manual: Number(manualDraft),
+                pre_restore: Number(preRestoreDraft),
+              },
+            }),
+          }).then(() => setNotice("Backup schedule saved.")).catch((err) => setError(errorMessage(err, "Could not save schedule")));
+        }}>Save schedule</button>
+      </div>
       {loading ? <div className="skeleton-row" /> : rows.length === 0 ? <p className="empty-state">{strings.noBackups}</p> : (
         <table className="data-table">
           <thead><tr><th>File</th><th>Status</th><th>Reason</th><th>Created</th><th /></tr></thead>
@@ -639,16 +760,59 @@ function BackupsSection() {
                 <td>{row.reason || "—"}</td>
                 <td>{row.createdAt || row.created_at || "—"}</td>
                 <td>
-                  <button type="button" className="secondary sm" onClick={() => { window.location.href = `/api/backups/${row.id}/download`; }}>Download</button>
-                  <button type="button" className="secondary sm" onClick={() => void apiFetch(`/api/backups/${row.id}/restore`, { method: "POST" }).then(load)}>Restore</button>
-                  <button type="button" className="danger sm" onClick={() => void apiFetch(`/api/backups/${row.id}`, { method: "DELETE" }).then(load)}>Delete</button>
+                  <button type="button" className="secondary sm" onClick={() => void downloadBackup(row.id, `${row.fileName || row.file_name || row.id}.json`).catch((err) => setError(errorMessage(err, "Download failed")))}>Download</button>
+                  <button type="button" className="secondary sm" onClick={() => {
+                    void apiFetch<{ preview: RestorePreview }>(`/api/backups/${row.id}/restore?dry_run=1`, { method: "POST", body: "{}" })
+                      .then((result) => setPreview({ id: row.id, preview: result.preview }))
+                      .catch((err) => setError(errorMessage(err, "Preview failed")));
+                  }}>Restore</button>
+                  <button type="button" className="danger sm" onClick={() => {
+                    if (!window.confirm(`Delete backup ${row.fileName || row.file_name || row.id}?`)) return;
+                    void apiFetch(`/api/backups/${row.id}?confirm=1`, { method: "DELETE" }).then(load).catch((err) => setError(errorMessage(err, "Delete failed")));
+                  }}>Delete</button>
                 </td>
               </tr>
             ))}
           </tbody>
         </table>
       )}
-      <button type="button" onClick={() => void apiFetch("/api/backups", { method: "POST" }).then(load).catch((err) => setError(errorMessage(err, strings.backupFailed)))}>Back up now</button>
+      {preview && (
+        <div className="card">
+          <h3>Restore preview</h3>
+          {preview.preview.warning && <p>{preview.preview.warning}</p>}
+          {preview.preview.restoreBlocked && <div className="error-banner">{preview.preview.restoreBlocked}</div>}
+          <p>Held deliveries: {preview.preview.heldDeliveries ?? 0}</p>
+          <p>Records: {preview.preview.counts?.board_notes ?? 0}</p>
+          <p>Stay revoked: {(preview.preview.stayRevoked ?? []).map((key) => key.label || key.id).join(", ") || "none"}</p>
+          <p>Become active: {(preview.preview.becomeActive ?? []).map((key) => key.label || key.id).join(", ") || "none"}</p>
+          {preview.preview.inactiveKeys && (
+            <label><input type="checkbox" checked={keepKeysInactive} onChange={(e) => setKeepKeysInactive(e.target.checked)} /> Keep restored keys inactive</label>
+          )}
+          <button type="button" onClick={() => {
+            void apiFetch(`/api/backups/${preview.id}/restore`, { method: "POST", body: JSON.stringify({ confirm: true, keepKeysInactive }) })
+              .then(() => { setPreview(null); setNotice("Restore complete."); return load(); })
+              .catch((err) => setError(errorMessage(err, "Restore failed")));
+          }}>Confirm restore</button>
+          <button type="button" className="secondary" onClick={() => setPreview(null)}>Cancel</button>
+        </div>
+      )}
+      <button type="button" onClick={() => void apiFetch("/api/backups", { method: "POST", body: "{}" }).then(load).catch((err) => setError(errorMessage(err, strings.backupFailed)))}>Back up now</button>
+      <label>Upload backup
+        <input type="file" accept="application/json,.json" onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (!file) return;
+          const form = new FormData();
+          form.append("file", file);
+          void fetch("/api/backups/upload", { method: "POST", body: form, credentials: "same-origin" })
+            .then(async (res) => {
+              const body = await res.json() as { error?: string; backup?: { id: string }; preview?: RestorePreview };
+              if (!res.ok) throw new Error(body.error || "Upload failed");
+              if (body.backup && body.preview) setPreview({ id: body.backup.id, preview: body.preview });
+              await load();
+            })
+            .catch((err) => setError(errorMessage(err, "Upload failed")));
+        }} />
+      </label>
     </section>
   );
 }
@@ -658,22 +822,67 @@ function DangerSection({ spaces }: { spaces: SpaceRecord[] }) {
   const [typed, setTyped] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const current = spaces[0];
+  const [importText, setImportText] = useState("");
+  const [preview, setPreview] = useState<Record<string, unknown> | null>(null);
+  const [applied, setApplied] = useState<Record<string, unknown> | null>(null);
+  const current = spaces.find((space) => space.id === getApiSpaceId() || space.slug === getApiSpaceId()) ?? spaces[0];
   const expected = scope === "board" ? strings.typedReset : (current?.name ?? "");
+
+  async function downloadExport() {
+    setError("");
+    const headers = new Headers();
+    if (scope === "space") headers.set("X-Open-MCP-Space", getApiSpaceId());
+    const res = await fetch(`/api/board/export?scope=${scope}`, { credentials: "same-origin", headers });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({})) as { error?: string };
+      throw new Error(body.error || "Export failed");
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    const stamp = new Date().toISOString().slice(0, 10);
+    link.href = url;
+    link.download = scope === "board" ? `board-export-${stamp}.json` : `space-${current?.slug || "export"}-${stamp}.json`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
   return (
     <section className="card danger-zone" id="settings-danger">
       <h2>{strings.dangerZone}</h2>
       <div className="row">
-        <button type="button" className="secondary" onClick={() => { window.location.href = `/api/board/export?scope=${scope}`; }}>{strings.exportBoard}</button>
+        <button type="button" className="secondary" onClick={() => void downloadExport().catch((err) => setError(errorMessage(err, "Export failed")))}>{strings.exportBoard}</button>
         <label className="secondary">
           {strings.importBoard}
           <input type="file" accept="application/json" onChange={(e) => {
             const file = e.target.files?.[0];
             if (!file) return;
-            void file.text().then((text) => apiFetch("/api/board/import?dry_run=1", { method: "POST", body: text, headers: { "Content-Type": "application/json" } }));
+            void file.text().then((text) => {
+              setImportText(text);
+              setApplied(null);
+              return apiFetch<Record<string, unknown>>("/api/board/import?dry_run=1", { method: "POST", body: text, headers: { "Content-Type": "application/json" } });
+            }).then((result) => setPreview(result)).catch((err) => setError(errorMessage(err, "Import preview failed")));
           }} />
         </label>
       </div>
+      {preview && (
+        <div>
+          <h3>Import preview</h3>
+          <p>Creates: {String(preview.creates ?? preview.imported ?? 0)}</p>
+          <p>Updates: {String(preview.updates ?? preview.updated ?? 0)}</p>
+          <p>Skips: {String(preview.skips ?? preview.skipped ?? 0)}</p>
+          <p>Conflicts: {Array.isArray(preview.conflicts) ? preview.conflicts.length : String(preview.conflicts ?? 0)}</p>
+          {Array.isArray(preview.errors) && preview.errors.length > 0 && <div className="error-banner">{preview.errors.map(String).join(" ")}</div>}
+          <button type="button" onClick={() => {
+            void apiFetch<Record<string, unknown>>("/api/board/import", { method: "POST", body: importText, headers: { "Content-Type": "application/json" } })
+              .then((result) => { setApplied(result); setPreview(null); })
+              .catch((err) => setError(errorMessage(err, "Import failed")));
+          }}>Apply import</button>
+        </div>
+      )}
+      {applied && <div className="success-banner">Import applied. Imported {String(applied.imported ?? 0)}, updated {String(applied.updated ?? 0)}, skipped {String(applied.skipped ?? 0)}.</div>}
       <div className="field">
         <label>Reset scope</label>
         <select value={scope} onChange={(e) => setScope(e.target.value as "space" | "board")}>
@@ -684,8 +893,8 @@ function DangerSection({ spaces }: { spaces: SpaceRecord[] }) {
       {error && <div className="error-banner">{error}</div>}
       {notice && <div className="success-banner">{notice}</div>}
       <p>{scope === "board"
-        ? "Reset Board? Type RESET to confirm. Board saves an encrypted backup first, then deletes every Space's records, members, groups, projects, labels, hooks, and API keys."
-        : `Reset Space ${current?.name ?? ""}? Type ${current?.name ?? ""} to confirm.`}</p>
+        ? "Reset Board? Type RESET to confirm. Board saves an encrypted backup first, then deletes every Space's records, members, groups, projects, labels, hooks, and API keys. Keys that were already revoked stay revoked. Active keys can be recovered by restoring that backup. The admin password, sessions, and environment settings stay."
+        : `Reset Space ${current?.name ?? ""}? Type ${current?.name ?? ""} to confirm. Board saves an encrypted backup of this Space first, then deletes its records, members, groups, projects, labels, hooks, and API keys. Keys that were already revoked stay revoked. Active keys can be recovered by restoring that backup. Other Spaces stay. A Board audit entry remains.`}</p>
       <div className="field">
         <label htmlFor="reset-confirm">Type {expected} to confirm</label>
         <input id="reset-confirm" type="text" inputMode="text" enterKeyHint="done" autoCapitalize="off" autoCorrect="off" spellCheck={false} autoComplete="off" value={typed} onChange={(e) => setTyped(e.target.value)} />
@@ -696,7 +905,18 @@ function DangerSection({ spaces }: { spaces: SpaceRecord[] }) {
         disabled={typed !== expected}
         onClick={() => {
           setError("");
-          void apiFetch("/api/board/reset", { method: "POST", body: JSON.stringify({ scope, confirm: typed }) })
+          const request = scope === "board"
+            ? fetch("/api/board/reset", {
+              method: "POST",
+              credentials: "same-origin",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ scope, confirm: typed }),
+            }).then(async (res) => {
+              const body = await res.json().catch(() => ({})) as { error?: string };
+              if (!res.ok) throw new Error(body.error || "Reset failed");
+            })
+            : apiFetch("/api/board/reset", { method: "POST", body: JSON.stringify({ scope, confirm: typed }) });
+          void request
             .then(() => {
               setNotice(scope === "board" ? "Board reset complete." : "Space reset complete.");
               window.location.hash = scope === "board" ? "#/first-run" : "#/work";
