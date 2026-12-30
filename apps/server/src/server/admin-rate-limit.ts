@@ -61,6 +61,7 @@ export function socketRemoteAddress(c: { env?: unknown; req: { raw: Request } })
 export function adminClientIp(
   c: { env?: unknown; req: { raw: Request; header(name: string): string | undefined } },
   trustProxy: boolean,
+  serveHost = false,
 ): string {
   if (trustProxy) {
     const forwarded = c.req.header("x-forwarded-for") ?? "";
@@ -69,7 +70,16 @@ export function adminClientIp(
     const rightmost = hops.at(-1);
     if (rightmost) return rightmost;
   }
-  return socketRemoteAddress(c);
+  const socket = socketRemoteAddress(c);
+  if (serveHost && (socket === "127.0.0.1" || socket === "::1" || socket === "::ffff:127.0.0.1" || socket === "localhost")) {
+    const forwarded = c.req.header("x-forwarded-for") ?? "";
+    const hops = forwarded.split(",").map((part) => part.trim()).filter(Boolean);
+    const serveClient = hops.at(-1);
+    if (serveClient) return serveClient;
+    const login = c.req.header("tailscale-user-login")?.trim();
+    if (login) return `tailscale:${login}`;
+  }
+  return socket;
 }
 
 export function parsePositiveInt(value: string | undefined, fallback: number): number {

@@ -35,15 +35,18 @@ import {
   NotesStore,
 } from "@open-mcp/tools-notes";
 import { AdminAuthLimiter, adminClientIp, socketRemoteAddress } from "./admin-rate-limit.js";
-import { loadConfig, type ServerConfig } from "./config.js";
+import { isLoopbackHost, loadConfig, type ServerConfig } from "./config.js";
 import { ChangeBus } from "./events.js";
 import {
   allowedOriginForHost,
   buildAllowedOrigins,
   cookieShouldBeSecure,
+  hasRegisteredPublicHost,
   isLocalRequest,
+  isLoopbackAddress,
   originAllowed,
   requestHostHeader,
+  stripHostPort,
   type AllowedOrigin,
 } from "./request-security.js";
 
@@ -158,6 +161,7 @@ export async function createOpenMcpApp(
 
   let hasUiPassword = await adminStore.hasUiPassword();
   let openAdminDisabled = await adminStore.isOpenAdminDisabled();
+  let installKind = (await adminStore.getSetting("install_kind"))?.trim() || "fresh";
   const persistedHosts = await adminStore.listAllowedHosts();
   let allowedOrigins: AllowedOrigin[] = buildAllowedOrigins({
     publicUrl: config.publicUrl,
@@ -168,10 +172,20 @@ export async function createOpenMcpApp(
   async function refreshAdminState(): Promise<void> {
     hasUiPassword = await adminStore.hasUiPassword();
     openAdminDisabled = await adminStore.isOpenAdminDisabled();
+    installKind = (await adminStore.getSetting("install_kind"))?.trim() || installKind;
     allowedOrigins = buildAllowedOrigins({
       publicUrl: config.publicUrl,
       allowedHostsEnv: config.allowedHosts,
       persisted: await adminStore.listAllowedHosts(),
+    });
+  }
+
+  function hostAllowlistPending(): boolean {
+    if (installKind !== "upgrade") return false;
+    return !hasRegisteredPublicHost({
+      publicUrl: config.publicUrl,
+      allowedHostsEnv: config.allowedHosts,
+      persisted: allowedOrigins,
     });
   }
 
@@ -192,13 +206,29 @@ export async function createOpenMcpApp(
     globalMaxFailures: config.adminLoginGlobalMaxFailures ?? 30,
     windowMs: config.adminLoginWindowMs ?? 60_000,
   });
+  const setupCodeLimiter = new AdminAuthLimiter({
+    perIpMaxFailures: config.adminLoginMaxFailures ?? 10,
+    globalMaxFailures: config.adminLoginGlobalMaxFailures ?? 30,
+    windowMs: config.adminLoginWindowMs ?? 60_000,
+  });
 
-  function rateLimited(c: Parameters<Parameters<Hono["use"]>[1]>[0]) {
+  function rateLimited(c: Parameters<Parameters<Hono["use"]>[1]>[0], limiter = loginLimiter) {
     return c.json(
       { error: "Too many login attempts. Try again later.", code: "rate_limited" },
       429,
-      { "Retry-After": String(loginLimiter.retryAfterSec()) },
+      { "Retry-After": String(limiter.retryAfterSec()) },
     );
+  }
+
+  function clientIp(c: AdminContext): string {
+    const socket = socketRemoteAddress(c);
+    const host = stripHostPort(currentHost(c));
+    const listed = allowedOriginForHost(host, allowedOrigins);
+    const serveHost = isLoopbackAddress(socket)
+      && Boolean(listed)
+      && listed!.host !== "host.docker.internal"
+      && !isLoopbackHost(listed!.host);
+    return adminClientIp(c, Boolean(config.trustProxy), serveHost);
   }
 
   function presentedAdminCredential(c: Parameters<Parameters<Hono["use"]>[1]>[0]): boolean {
@@ -220,6 +250,15 @@ export async function createOpenMcpApp(
   } else if (adminLockedNow()) {
     console.warn(
       "[open-mcp] Admin UI and API are locked because no UI password, ADMIN_PASSWORD, or ADMIN_TOKEN is set. Set a password locally, use a setup code, or run pnpm run setup.",
+    );
+  }
+  if (hostAllowlistPending()) {
+    console.warn(
+      [
+        "[open-mcp] WARNING: this upgrade has no registered Public URL or tailnet host.",
+        "[open-mcp] Host allowlist checks are off until a non-loopback host is registered.",
+        "[open-mcp] Run pnpm run setup -- --base-url https://<tailnet-host> or set OPEN_MCP_BASE_URL, then restart.",
+      ].join("\n"),
     );
   }
 
@@ -295,7 +334,7 @@ export async function createOpenMcpApp(
       sameSite: "Lax" as const,
       path: "/",
       maxAge,
-      secure: cookieShouldBeSecure(currentHost(c), allowedOrigins),
+      secure: cookieShouldBeSecure(currentHost(c), allowedOrigins, { allowUnlistedHost: hostAllowlistPending() }),
     };
   }
 
@@ -319,12 +358,12 @@ export async function createOpenMcpApp(
   app.use("*", async (c, next) => {
     await refreshAdminState();
     const host = currentHost(c);
-    if (!allowedOriginForHost(host, allowedOrigins)) {
+    if (!hostAllowlistPending() && !allowedOriginForHost(host, allowedOrigins)) {
       return c.json({ error: "Host not allowed.", code: "host_not_allowed" }, 400);
     }
     if (config.trustProxy) {
       const forwardedHost = c.req.header("x-forwarded-host");
-      if (forwardedHost && !allowedOriginForHost(forwardedHost, allowedOrigins)) {
+      if (!hostAllowlistPending() && forwardedHost && !allowedOriginForHost(forwardedHost, allowedOrigins)) {
         return c.json({ error: "Host not allowed.", code: "host_not_allowed" }, 400);
       }
     }
@@ -351,7 +390,12 @@ export async function createOpenMcpApp(
       await next();
       return;
     }
-    if (!originAllowed(c.req.header("origin"), currentHost(c), allowedOrigins)) {
+    const origin = c.req.header("origin");
+    const host = currentHost(c);
+    const originOk = hostAllowlistPending()
+      ? Boolean(origin && stripHostPort((() => { try { return new URL(origin).hostname; } catch { return ""; } })()) === stripHostPort(host))
+      : originAllowed(origin, host, allowedOrigins);
+    if (!originOk) {
       return c.json({ error: "Origin not allowed.", code: "origin_not_allowed" }, 403);
     }
     await next();
@@ -454,7 +498,7 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       return c.text("Admin is locked. Set an admin password, then retry.", 403);
     }
     if (passwordConfigured()) {
-      const ip = adminClientIp(c, Boolean(config.trustProxy));
+      const ip = clientIp(c);
       const pass = body.password ?? "";
       const passwordOk = Boolean(pass) && await verifyLoginPassword(pass);
       // Password attempts stay throttled even when the password is correct, so a lockout is not an oracle.
@@ -557,6 +601,10 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       localRequest: local,
       setupCodeRequired: locked && !local,
       canSetPassword: !passwordConfigured() && (local || insecureOpenAdminActive() || Boolean(grant)),
+      hostAllowlistPending: hostAllowlistPending(),
+      hostAllowlistWarning: hostAllowlistPending()
+        ? "Register the tailnet or Public URL host before phones can rely on the Host allowlist. Until then Board accepts any Host on this upgrade."
+        : "",
       defaultProject: config.defaultProject,
       toolCount: registry.listDescriptors().length,
       modules: registry.listModules().map((m) => ({
@@ -576,7 +624,7 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
         message: "Set an admin password from a local request or with a setup code.",
       }, 403);
     }
-    const ip = adminClientIp(c, Boolean(config.trustProxy));
+    const ip = clientIp(c);
     const body = (await c.req.json().catch(() => ({}))) as { password?: string };
     const passwordOk = Boolean(body.password) && await verifyLoginPassword(body.password ?? "");
     // A correct password during lockout still returns 429, so login is not an oracle.
@@ -626,15 +674,15 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
     if (passwordConfigured()) {
       return c.json({ error: "An admin password is already configured." }, 400);
     }
-    const ip = adminClientIp(c, Boolean(config.trustProxy));
+    const ip = clientIp(c);
     const body = (await c.req.json().catch(() => ({}))) as { code?: string };
-    if (loginLimiter.isLimited(ip)) {
-      loginLimiter.recordFailure(ip);
-      return rateLimited(c);
+    if (setupCodeLimiter.isLimited(ip)) {
+      setupCodeLimiter.recordFailure(ip);
+      return rateLimited(c, setupCodeLimiter);
     }
     const grant = await adminStore.consumeSetupCode(body.code ?? "");
     if (!grant) {
-      loginLimiter.recordFailure(ip);
+      setupCodeLimiter.recordFailure(ip);
       return c.json({ error: "Invalid or expired setup code." }, 401);
     }
     setCookie(c, "omcp_setup", grant.grantToken, cookieOptions(c, 10 * 60));
@@ -723,7 +771,7 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       return;
     }
     if (!adminLockedNow() && presentedAdminCredential(c)) {
-      const ip = adminClientIp(c, Boolean(config.trustProxy));
+      const ip = clientIp(c);
       if (loginLimiter.isLimited(ip)) {
         loginLimiter.recordFailure(ip);
         return rateLimited(c);
@@ -731,6 +779,22 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       loginLimiter.recordFailure(ip);
     }
     return adminDenied(c);
+  });
+
+  app.use("/api/*", async (c, next) => {
+    await next();
+    const method = c.req.method.toUpperCase();
+    if (method === "GET" || method === "HEAD" || method === "OPTIONS") return;
+    if (!insecureOpenAdminActive()) return;
+    if (c.res.status >= 400) return;
+    await adminStore.recordAudit({
+      actorType: "admin_session",
+      actorLabel: "open-admin",
+      action: "open_admin_mutation",
+      entityType: "http",
+      entityId: c.req.path,
+      summary: `Open-admin ${method} ${c.req.path}`,
+    });
   });
 
   app.get("/api/sessions", async (c) => {

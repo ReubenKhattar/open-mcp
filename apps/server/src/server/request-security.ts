@@ -29,15 +29,23 @@ export function stripHostPort(hostHeader: string | undefined): string {
   return raw;
 }
 
+function defaultHttpsForHost(host: string): boolean {
+  return !isLoopbackHost(host) && host !== "host.docker.internal";
+}
+
 export function hostnameFromUrl(value: string | undefined): { host: string; https: boolean } | null {
   const trimmed = value?.trim();
   if (!trimmed) return null;
+  const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed);
   try {
-    const url = new URL(trimmed.includes("://") ? trimmed : `http://${trimmed}`);
+    const url = new URL(hasScheme ? trimmed : `https://${trimmed}`);
     if (!url.hostname) return null;
-    return { host: stripHostPort(url.hostname), https: url.protocol === "https:" };
+    const host = stripHostPort(url.hostname);
+    if (hasScheme) return { host, https: url.protocol === "https:" };
+    return { host, https: defaultHttpsForHost(host) };
   } catch {
-    return { host: stripHostPort(trimmed), https: false };
+    const host = stripHostPort(trimmed);
+    return { host, https: defaultHttpsForHost(host) };
   }
 }
 
@@ -115,8 +123,29 @@ export function originAllowed(originHeader: string | undefined, requestHost: str
   return Boolean(allowedOriginForHost(originHost, allowed));
 }
 
-export function cookieShouldBeSecure(hostHeader: string | undefined, allowed: AllowedOrigin[]): boolean {
-  return Boolean(allowedOriginForHost(hostHeader, allowed)?.https);
+export function cookieShouldBeSecure(
+  hostHeader: string | undefined,
+  allowed: AllowedOrigin[],
+  options: { allowUnlistedHost?: boolean } = {},
+): boolean {
+  const listed = allowedOriginForHost(hostHeader, allowed);
+  if (listed) return listed.https;
+  if (!options.allowUnlistedHost) return false;
+  const host = stripHostPort(hostHeader);
+  return Boolean(host) && defaultHttpsForHost(host);
+}
+
+export function hasRegisteredPublicHost(input: {
+  publicUrl?: string;
+  allowedHostsEnv?: string;
+  persisted?: AllowedOrigin[];
+}): boolean {
+  const hosts = [
+    hostnameFromUrl(input.publicUrl),
+    ...parseAllowedHostList(input.allowedHostsEnv),
+    ...(input.persisted ?? []),
+  ];
+  return hosts.some((item) => Boolean(item?.host) && item!.host !== "host.docker.internal" && !isLoopbackHost(item!.host));
 }
 
 export function requestHostHeader(
