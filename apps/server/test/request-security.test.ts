@@ -95,7 +95,7 @@ describe("request security helpers", () => {
     expect(allowedOriginForHost("localhost", allowed)?.host).toBe("localhost");
     expect(allowedOriginForHost("host.docker.internal:3000", allowed)?.host).toBe("host.docker.internal");
     expect(allowedOriginForHost("board.tailnet.example", allowed)).toMatchObject({ https: true });
-    expect(allowedOriginForHost("lan.example", allowed)?.host).toBe("lan.example");
+    expect(allowedOriginForHost("lan.example", allowed)).toMatchObject({ host: "lan.example", https: true });
     expect(allowedOriginForHost("phone.example", allowed)).toMatchObject({ https: true });
     expect(allowedOriginForHost("evil.example", allowed)).toBeNull();
   });
@@ -104,6 +104,15 @@ describe("request security helpers", () => {
     const allowed = buildAllowedOrigins({ publicUrl: "https://board.tailnet.example" });
     expect(cookieShouldBeSecure("127.0.0.1:3000", allowed)).toBe(false);
     expect(cookieShouldBeSecure("board.tailnet.example", allowed)).toBe(true);
+  });
+
+  it("treats a bare non-loopback allowed host as HTTPS unless it is explicitly http", () => {
+    const bare = buildAllowedOrigins({ allowedHostsEnv: "board.tailnet.example" });
+    expect(allowedOriginForHost("board.tailnet.example", bare)).toMatchObject({ https: true });
+    expect(cookieShouldBeSecure("board.tailnet.example", bare)).toBe(true);
+    const explicitHttp = buildAllowedOrigins({ allowedHostsEnv: "http://board.tailnet.example" });
+    expect(allowedOriginForHost("board.tailnet.example", explicitHttp)).toMatchObject({ https: false });
+    expect(cookieShouldBeSecure("board.tailnet.example", explicitHttp)).toBe(false);
   });
 
   it("ignores X-Forwarded-Host while trust proxy is off", () => {

@@ -312,6 +312,16 @@ async function main() {
       await coreMod.registerAllowedHostFromUrl(adminStore, effectiveBaseUrl);
       const hadData = await coreMod.boardHasExistingData(db);
       const installKind = await coreMod.ensureInstallMarkers(adminStore, hadData);
+      if (installKind === "upgrade") {
+        try {
+          const host = new URL(effectiveBaseUrl).hostname.toLowerCase();
+          if (host === "localhost" || host === "127.0.0.1" || host === "::1") {
+            console.log("[open-mcp setup] Upgrade: register the tailnet host with --base-url https://<tailnet-host> (or set OPEN_MCP_BASE_URL) so phones can reach Board and Host checks can turn on.");
+          }
+        } catch {
+          console.log("[open-mcp setup] Upgrade: register the tailnet host with --base-url https://<tailnet-host>.");
+        }
+      }
       const openAdmin = ["1", "true", "yes", "on"].includes(
         String(process.env.OPEN_MCP_INSECURE_OPEN_ADMIN || fileEnv.OPEN_MCP_INSECURE_OPEN_ADMIN || "").trim().toLowerCase(),
       ) && !(await adminStore.isOpenAdminDisabled());
