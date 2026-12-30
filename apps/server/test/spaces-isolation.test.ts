@@ -444,7 +444,7 @@ describe("Space isolation on REST, MCP, SSE, search, counts, and sweeps", () => 
 
     const approve = await instance.app.request("http://127.0.0.1:3000/oauth/authorize", {
       method: "POST",
-      headers: { "content-type": "application/x-www-form-urlencoded" },
+      headers: { "content-type": "application/x-www-form-urlencoded", origin: "http://127.0.0.1:3000" },
       body: new URLSearchParams({
         client_id: client.client_id,
         redirect_uri: "http://localhost:9999/callback",

@@ -29,7 +29,10 @@ describe("directory member delete REST and MCP", () => {
   it("requires admin credentials for preview and delete", async () => {
     const preview = await instance.app.request("http://127.0.0.1:3000/api/directory/missing/delete-preview");
     expect(preview.status).toBe(401);
-    const del = await instance.app.request("http://127.0.0.1:3000/api/directory/missing", { method: "DELETE" });
+    const del = await instance.app.request("http://127.0.0.1:3000/api/directory/missing", {
+      method: "DELETE",
+      headers: { origin: "http://127.0.0.1:3000" },
+    });
     expect(del.status).toBe(401);
   });
 

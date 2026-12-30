@@ -38,7 +38,7 @@ test.describe("Board version UI", () => {
     await expect(page.getByText("This record changed while you were editing.")).toBeVisible({ timeout: 10000 });
     await expect(page.getByRole("dialog").locator("input").first()).toHaveValue(`Draft title ${stamp}`);
 
-    await page.getByRole("button", { name: "Save" }).click();
+    await expect(page.getByRole("button", { name: "Save" })).toBeDisabled();
     await expect(page.getByText("This record changed while you were editing.")).toBeVisible();
     await expect(page.getByRole("dialog").locator("input").first()).toHaveValue(`Draft title ${stamp}`);
 
@@ -92,23 +92,23 @@ test.describe("Board version UI", () => {
     const note = first.body.note as { id: string };
     const target = second.body.note as { id: string; title: string };
 
-    let injectRemote = false;
     await page.route(`**/api/board/${note.id}/links`, async (route) => {
       const response = await route.fetch();
-      injectRemote = true;
-      await route.fulfill({ response });
-    });
-    await page.route((url) => url.pathname === `/api/board/${note.id}`, async (route) => {
-      if (injectRemote && route.request().method() === "GET") {
-        injectRemote = false;
-        const live = await json(origin, `/api/board/${note.id}`);
-        await json(origin, `/api/board/${note.id}`, {
-          method: "PATCH",
-          headers: { "If-Match": `"${(live.body.note as { version: number }).version}"` },
-          body: JSON.stringify({ body: `Remote during link ${stamp}` }),
-        });
+      const payload = await response.text();
+      const live = await json(origin, `/api/board/${note.id}`);
+      const remote = await json(origin, `/api/board/${note.id}`, {
+        method: "PATCH",
+        headers: { "If-Match": `"${(live.body.note as { version: number }).version}"` },
+        body: JSON.stringify({ body: `Remote during link ${stamp}` }),
+      });
+      if (remote.res.status !== 200) {
+        throw new Error(`Remote edit failed: ${remote.res.status} ${JSON.stringify(remote.body)}`);
       }
-      await route.continue();
+      await route.fulfill({
+        status: response.status(),
+        headers: response.headers(),
+        body: payload,
+      });
     });
 
     await page.goto("/#board");

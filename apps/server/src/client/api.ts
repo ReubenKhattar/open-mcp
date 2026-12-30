@@ -8,6 +8,14 @@ export interface AppConfig {
   authenticated: boolean;
   adminLocked?: boolean;
   insecureOpenAdmin?: boolean;
+  hasUiPassword?: boolean;
+  passwordConfigured?: boolean;
+  openAdminDisabled?: boolean;
+  localRequest?: boolean;
+  setupCodeRequired?: boolean;
+  canSetPassword?: boolean;
+  hostAllowlistPending?: boolean;
+  hostAllowlistWarning?: string;
   defaultProject: string;
   toolCount: number;
   modules: { name: string; version: string; description: string; toolCount: number }[];
@@ -253,6 +261,12 @@ export function versionHeaders(version: number | undefined): Record<string, stri
   return version ? { "If-Match": `"${version}"` } : {};
 }
 
+let unauthorizedHandler: (() => void) | null = null;
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
+}
+
 export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
     ...init,
@@ -263,6 +277,9 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> 
   });
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
   if (!res.ok) {
+    if (res.status === 401 && !path.startsWith("/api/auth/") && path !== "/api/config") {
+      unauthorizedHandler?.();
+    }
     const message =
       res.status === 409
         ? "This record changed while you were editing."

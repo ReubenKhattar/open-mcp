@@ -34,7 +34,12 @@ export interface BackupSnapshot {
   tables: Record<string, Record<string, unknown>[]>;
 }
 
-const SKIP_TABLES = new Set<string>();
+const SKIP_TABLES = new Set([
+  "admin_password",
+  "admin_sessions",
+  "admin_setup_codes",
+  "admin_setup_grants",
+]);
 
 function deriveKey(hookKey: string): Buffer {
   return Buffer.from(hkdfSync("sha256", hookKey, Buffer.alloc(0), "open-mcp-backup-v1", 32));
@@ -456,10 +461,22 @@ export async function restoreBackup(options: {
   const installId = local?.installId || snapshot.installId;
 
   await options.db.withTransaction(async (tx) => {
+    const settingsTable = await tx.query<{ table_name: string }>(
+      `select table_name from information_schema.tables
+        where table_schema = 'public' and table_name = 'board_settings'`,
+    );
+    const preserved = settingsTable.rows.length
+      ? await tx.query<{ key: string; value: string }>(
+        `select key, value from board_settings where key in ('install_kind', 'open_admin_disabled')`,
+      )
+      : { rows: [] as { key: string; value: string }[] };
+    const currentInstallKind = preserved.rows.find((row) => row.key === "install_kind")?.value?.trim() ?? "";
+    const currentOpenAdminDisabled = preserved.rows.find((row) => row.key === "open_admin_disabled")?.value?.trim() ?? "";
+    const openAdminWasDisabled = ["1", "true", "yes"].includes(currentOpenAdminDisabled.toLowerCase());
     if (snapshotIsPreSpaces(snapshot)) {
       await dropSpaceSchemaForRollback(tx);
     }
-    const tables = Object.keys(snapshot.tables).filter((table) => table !== "record_watchers" || !snapshotIsPreSpaces(snapshot));
+    const tables = Object.keys(snapshot.tables).filter((table) => !SKIP_TABLES.has(table) && (table !== "record_watchers" || !snapshotIsPreSpaces(snapshot)));
     const { deleteOrder, insertOrder } = await foreignKeyTableOrder(tx, tables);
     for (const table of deleteOrder) {
       await tx.query(`delete from ${quoteIdent(table)}`);
@@ -489,6 +506,19 @@ export async function restoreBackup(options: {
           where table_schema = 'public' and table_name = 'projects'`,
       );
       if (projects.rows.length) await restorePr1UniqueConstraints(tx);
+    }
+    if (settingsTable.rows.length && currentInstallKind) {
+      await tx.query(
+        `insert into board_settings (key, value, updated_at) values ('install_kind', $1, now())
+         on conflict (key) do update set value = excluded.value, updated_at = now()`,
+        [currentInstallKind],
+      );
+    }
+    if (settingsTable.rows.length && openAdminWasDisabled) {
+      await tx.query(
+        `insert into board_settings (key, value, updated_at) values ('open_admin_disabled', 'true', now())
+         on conflict (key) do update set value = excluded.value, updated_at = now()`,
+      );
     }
     await resetOwnedSequences(tx);
     const keys = await tx.query<{ id: string; token_hash: string; status: string }>(
