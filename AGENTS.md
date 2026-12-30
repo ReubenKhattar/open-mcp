@@ -148,6 +148,8 @@ $res.result.tools.Count
 ---
 
 ## Step 5: Connect Yourself & Learn the Workflow
+A fresh Board opens first run in the Web UI. Set the admin password, confirm the owner, timezone, and Spaces, add a bot if needed, create a labeled `omcp_` key, copy the secret once, paste the client snippet, and run the connection test. Resume continues at the first incomplete step stored on the server. Restart first run from Settings starts the guide again and keeps existing members and keys.
+
 Configure your MCP client with:
 - **URL:** `<OPEN_MCP_BASE_URL>/mcp`
 - **Auth:** `Authorization: Bearer <YOUR_OMCP_KEY>` (or OAuth 2.1 via `/.well-known/oauth-protected-resource`)
