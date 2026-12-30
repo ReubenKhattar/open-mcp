@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { currentSpaceId, runAcrossSpaces, spaceFilterId, type DbClient } from "@open-mcp/core";
+import { currentSpaceId, resolveSpaceRef, runAcrossSpaces, runWithSpace, spaceFilterId, type DbClient } from "@open-mcp/core";
 import {
   deriveHandleFromName,
   memberMatchesQuery,
@@ -3537,6 +3537,49 @@ export class NotesStore {
     return { removed };
   }
 
+  async copyNoteToSpace(id: string, targetSpaceRef: string): Promise<BoardNote> {
+    const source = await this.getNoteById(id);
+    if (!source) throw new Error(`Note not found: ${id}`);
+    const target = await resolveSpaceRef(this.db, targetSpaceRef);
+    if (!target) throw new Error("Space not found");
+
+    return runWithSpace(target.id, async () => {
+      const project = await this.resolveProjectName("Inbox");
+      const projectRow = await this.findProject(project);
+      const copyId = randomUUID();
+      const res = await this.db.query<NoteRow>(
+        `insert into board_notes
+           (id, title, body, project, folder, source, tags, kind, audience, status, priority, claimed_by,
+            caller_id, caller_name, caller_handle, caller_kind, assigned_to_id, watch_list, group_id, pinned, daily_on, parent_id, due_at, sla_at, space_id, project_id)
+         values ($1, $2, $3, $4, 'Notes', '', '', $5, '', $6, $7, '', null, '', '', '', null, '[]', null, false, null, null, $8, null, $9, $10)
+         returning *`,
+        [
+          copyId,
+          source.title,
+          source.body,
+          project,
+          source.kind,
+          source.status,
+          source.priority,
+          source.dueAt || null,
+          target.id,
+          projectRow?.id ?? null,
+        ],
+      );
+      const note = await this.hydrate(res.rows[0]);
+      await this.recordActivity({
+        recordId: note.id,
+        kind: "created",
+        actor: null,
+        summary: `Copied ${note.kind} "${note.title || "Untitled"}"`,
+        body: note.body.slice(0, 2000),
+        metadata: { copied_from: source.id },
+      });
+      this.emitChange("board", note.id);
+      return note;
+    });
+  }
+
   async bulkUpdate(
     ids: string[],
     patch: {
@@ -3547,6 +3590,9 @@ export class NotesStore {
   ): Promise<BoardNote[]> {
     const unique = [...new Set(ids.map((id) => id.trim()).filter(Boolean))];
     if (unique.length === 0) throw new Error("At least one record id is required");
+    for (const id of unique) {
+      if (!(await this.getNoteById(id))) throw new Error(`Note not found: ${id}`);
+    }
     const out: BoardNote[] = [];
     for (const id of unique) {
       if (patch.archive) {

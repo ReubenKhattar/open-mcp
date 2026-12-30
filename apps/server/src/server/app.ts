@@ -740,7 +740,19 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       });
       return c.json({ notes });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Bulk update failed" }, 400);
+      return routeError(c, err, "Bulk update failed");
+    }
+  });
+
+  app.post("/api/board/:id/copy", async (c) => {
+    try {
+      const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+      const target = String(body.target_space_id ?? body.targetSpaceId ?? "").trim();
+      if (!target) return c.json({ error: "target_space_id is required" }, 400);
+      const note = await notesStore.copyNoteToSpace(c.req.param("id"), target);
+      return c.json({ note }, 201);
+    } catch (err) {
+      return routeError(c, err, "Copy failed");
     }
   });
 
