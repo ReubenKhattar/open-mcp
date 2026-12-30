@@ -467,6 +467,21 @@ describe("Board webhook Space payload, signatures, and queues", () => {
     expect(cleared.hasWebhookSigningSecret).toBe(false);
     const renamed = await store.updateMember(member.id, { role: "still clear" });
     expect(renamed.hasWebhookSigningSecret).toBe(false);
+
+    const group = await store.createGroup({
+      name: "Clear Group",
+      webhookUrl: "http://127.0.0.1:9/clear-group",
+    });
+    expect(group.hasWebhookSigningSecret).toBe(true);
+    await store.updateGroup(group.id, { webhookSigningSecret: "" });
+    const groupAgain = await store.updateGroup(group.id, { description: "still clear" });
+    expect(groupAgain.hasWebhookSigningSecret).toBe(false);
+
+    const hook = await store.saveHook({ name: "Clear hook", url: "http://127.0.0.1:9/clear-hook" });
+    expect(hook.hasSigningSecret).toBe(true);
+    await store.saveHook({ id: hook.id, name: hook.name, url: hook.url, signingSecret: "" });
+    const hookAgain = await store.saveHook({ id: hook.id, name: "Clear hook renamed", url: hook.url });
+    expect(hookAgain.hasSigningSecret).toBe(false);
   });
 
   it("turns a webhook back on when its URL is set again", async () => {
@@ -487,6 +502,25 @@ describe("Board webhook Space payload, signatures, and queues", () => {
     expect(deleted.disabledHooks).toContain(member.id);
     const reenabled = await store.updateMember(member.id, { webhookEnabled: true });
     expect(reenabled.webhookEnabled).toBe(true);
+
+    const group = await store.createGroup({
+      name: "Reenable Group",
+      webhookUrl: "http://127.0.0.1:9/reenable-group",
+    });
+    const groupCleared = await store.updateGroup(group.id, { webhookUrl: "" });
+    expect(groupCleared.webhookEnabled).toBe(false);
+    const groupRestored = await store.updateGroup(group.id, { webhookUrl: "http://127.0.0.1:9/reenable-group" });
+    expect(groupRestored.webhookEnabled).toBe(true);
+    const groupDisabled = await store.updateGroup(group.id, { webhookEnabled: false });
+    expect(groupDisabled.webhookEnabled).toBe(false);
+    const groupOn = await store.updateGroup(group.id, { webhookEnabled: true });
+    expect(groupOn.webhookEnabled).toBe(true);
+
+    const hook = await store.saveHook({ name: "Reenable hook", url: "http://127.0.0.1:9/reenable-hook" });
+    const hookOff = await store.saveHook({ id: hook.id, name: hook.name, url: hook.url, webhookEnabled: false });
+    expect(hookOff.enabled).toBe(false);
+    const hookOn = await store.saveHook({ id: hook.id, name: hook.name, url: hook.url, webhookEnabled: true });
+    expect(hookOn.enabled).toBe(true);
   });
 
   it("keeps a concurrent record delivery while an import is running", async () => {

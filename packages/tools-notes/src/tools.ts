@@ -997,7 +997,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     // 28. update_group
     {
       name: "update_group",
-      description: "Update an existing assignment group's name, description, or webhook settings.",
+      description: "Update an existing assignment group's name, description, or webhook settings. A cleared signing secret stays cleared on later edits. Setting a URL on a group that had none turns the webhook on unless webhook_enabled is false.",
       inputSchema: schema(
         {
           id: { ...str, description: "Group id, name, or slug." },
