@@ -29,6 +29,11 @@ import {
   currentSpaceId,
   sha256Hex,
   timingSafeEqualStr,
+  AdminStore,
+  boardHasExistingData,
+  ensureInstallMarkers,
+  registerAllowedHostFromUrl,
+  validateNewAdminPassword,
   type DbClient,
 } from "@open-mcp/core";
 import {
@@ -36,9 +41,21 @@ import {
   NOTES_MIGRATIONS,
   NotesStore,
 } from "@open-mcp/tools-notes";
-import { AdminAuthLimiter, adminClientIp } from "./admin-rate-limit.js";
+import { AdminAuthLimiter, adminClientIp, socketRemoteAddress } from "./admin-rate-limit.js";
 import { loadConfig, type ServerConfig } from "./config.js";
 import { ChangeBus } from "./events.js";
+import {
+  allowedOriginForHost,
+  buildAllowedOrigins,
+  cookieShouldBeSecure,
+  hasRegisteredPublicHost,
+  isLocalRequest,
+  isLoopbackAddress,
+  originAllowed,
+  originMatchesRequestHost,
+  requestHostHeader,
+  type AllowedOrigin,
+} from "./request-security.js";
 
 export interface OpenMcpAppInstance {
   app: Hono;
@@ -48,6 +65,9 @@ export interface OpenMcpAppInstance {
   notesStore: NotesStore;
   registry: McpToolRegistry;
   bus: ChangeBus;
+  adminStore: AdminStore;
+  hasUiPassword: boolean;
+  openAdminDisabled: boolean;
   close(): Promise<void>;
 }
 
@@ -120,6 +140,9 @@ export async function createOpenMcpApp(
     revokeGrandfatheredLanHttp: config.revokeGrandfatheredLanHttp,
     onChange: (event) => bus.emit(event.type, event.recordId, event.spaceId),
   });
+  const adminStore = new AdminStore(db);
+  await registerAllowedHostFromUrl(adminStore, config.publicUrl);
+  await ensureInstallMarkers(adminStore, await boardHasExistingData(db));
   if ((await notesStore.listMembers()).length === 0) {
     await notesStore.ensureOwnerMember({
       name: process.env.OPEN_MCP_OWNER_NAME?.trim() || "Owner",
@@ -142,24 +165,72 @@ export async function createOpenMcpApp(
     staticToken: config.staticToken,
     staticTokenSpace: config.mcpTokenSpace,
     allowQueryToken: config.allowQueryToken,
+    trustProxy: config.trustProxy,
   });
 
-  const adminSecret = config.adminToken || config.adminPassword || "";
-  const insecureOpenAdmin = Boolean(config.insecureOpenAdmin) && !adminSecret;
-  const adminLocked = !adminSecret && !insecureOpenAdmin;
-  const sessionToken = adminSecret ? sha256Hex(`open-mcp-session:${adminSecret}`) : "";
+  let hasUiPassword = await adminStore.hasUiPassword();
+  let openAdminDisabled = await adminStore.isOpenAdminDisabled();
+  let installKind = (await adminStore.getSetting("install_kind"))?.trim() || "fresh";
+  const persistedHosts = await adminStore.listAllowedHosts();
+  let allowedOrigins: AllowedOrigin[] = buildAllowedOrigins({
+    publicUrl: config.publicUrl,
+    allowedHostsEnv: config.allowedHosts,
+    persisted: persistedHosts,
+  });
+
+  async function refreshAdminState(): Promise<void> {
+    hasUiPassword = await adminStore.hasUiPassword();
+    openAdminDisabled = await adminStore.isOpenAdminDisabled();
+    installKind = (await adminStore.getSetting("install_kind"))?.trim() || installKind;
+    allowedOrigins = buildAllowedOrigins({
+      publicUrl: config.publicUrl,
+      allowedHostsEnv: config.allowedHosts,
+      persisted: await adminStore.listAllowedHosts(),
+    });
+  }
+
+  function hostAllowlistPending(): boolean {
+    if (installKind !== "upgrade") return false;
+    return !hasRegisteredPublicHost({
+      publicUrl: config.publicUrl,
+      allowedHostsEnv: config.allowedHosts,
+      persisted: allowedOrigins,
+    });
+  }
+
+  function passwordConfigured(): boolean {
+    return hasUiPassword || Boolean(config.adminPassword);
+  }
+
+  function insecureOpenAdminActive(): boolean {
+    return Boolean(config.insecureOpenAdmin) && !openAdminDisabled && !passwordConfigured();
+  }
+
+  function adminLockedNow(): boolean {
+    return !passwordConfigured() && !config.adminToken && !insecureOpenAdminActive();
+  }
+
   const loginLimiter = new AdminAuthLimiter({
     perIpMaxFailures: config.adminLoginMaxFailures ?? 10,
     globalMaxFailures: config.adminLoginGlobalMaxFailures ?? 30,
     windowMs: config.adminLoginWindowMs ?? 60_000,
   });
+  const setupCodeLimiter = new AdminAuthLimiter({
+    perIpMaxFailures: config.adminLoginMaxFailures ?? 10,
+    globalMaxFailures: config.adminLoginGlobalMaxFailures ?? 30,
+    windowMs: config.adminLoginWindowMs ?? 60_000,
+  });
 
-  function rateLimited(c: Parameters<Parameters<Hono["use"]>[1]>[0]) {
+  function rateLimited(c: Parameters<Parameters<Hono["use"]>[1]>[0], limiter = loginLimiter) {
     return c.json(
-      { error: "Too many login attempts. Try again later." },
+      { error: "Too many login attempts. Try again later.", code: "rate_limited" },
       429,
-      { "Retry-After": String(loginLimiter.retryAfterSec()) },
+      { "Retry-After": String(limiter.retryAfterSec()) },
     );
+  }
+
+  function clientIp(c: AdminContext): string {
+    return adminClientIp(c, Boolean(config.trustProxy));
   }
 
   function presentedAdminCredential(c: Parameters<Parameters<Hono["use"]>[1]>[0]): boolean {
@@ -169,18 +240,27 @@ export async function createOpenMcpApp(
     return Boolean(bearer || xAdmin);
   }
 
-  if (insecureOpenAdmin) {
+  if (insecureOpenAdminActive()) {
     console.warn(
       [
         "[open-mcp] WARNING: OPEN_MCP_INSECURE_OPEN_ADMIN is enabled.",
         "[open-mcp] The Board UI and admin API are open to anyone who can reach this port.",
         "[open-mcp] Docker, host.docker.internal, and reverse proxies such as Tailscale Serve can reach a loopback bind.",
-        "[open-mcp] Set ADMIN_PASSWORD or ADMIN_TOKEN and unset OPEN_MCP_INSECURE_OPEN_ADMIN.",
+        "[open-mcp] Set an admin password from the Board UI, or set ADMIN_PASSWORD, then unset OPEN_MCP_INSECURE_OPEN_ADMIN.",
       ].join("\n"),
     );
-  } else if (adminLocked) {
+  } else if (adminLockedNow()) {
     console.warn(
-      "[open-mcp] Admin UI and API are locked because ADMIN_PASSWORD and ADMIN_TOKEN are unset. Run pnpm run setup or set ADMIN_PASSWORD, then restart.",
+      "[open-mcp] Admin UI and API are locked because no UI password, ADMIN_PASSWORD, or ADMIN_TOKEN is set. Set a password locally, use a setup code, or run pnpm run setup.",
+    );
+  }
+  if (hostAllowlistPending()) {
+    console.warn(
+      [
+        "[open-mcp] WARNING: this upgrade has no registered Public URL or tailnet host.",
+        "[open-mcp] Host allowlist checks are off until a non-loopback host is registered.",
+        "[open-mcp] Run pnpm run setup -- --base-url https://<tailnet-host> or set OPEN_MCP_BASE_URL, then restart.",
+      ].join("\n"),
     );
   }
 
@@ -189,16 +269,20 @@ export async function createOpenMcpApp(
     return timingSafeEqualStr(sha256Hex(provided), sha256Hex(expected));
   }
 
-  function isAdminAuthorized(c: Parameters<Parameters<Hono["use"]>[1]>[0]): boolean {
-    if (insecureOpenAdmin) return true;
-    if (!adminSecret) return false;
+  type AdminContext = Parameters<Parameters<Hono["use"]>[1]>[0];
+
+  function machineCredential(c: AdminContext): string {
     const header = c.req.header("authorization") ?? "";
     const bearer = /^Bearer\s+(\S+)$/i.exec(header)?.[1] ?? "";
-    if (bearer && secretsMatch(bearer, adminSecret)) return true;
-    const xAdmin = c.req.header("x-admin-token") ?? "";
-    if (xAdmin && secretsMatch(xAdmin, adminSecret)) return true;
-    const cookie = getCookie(c, "omcp_admin") ?? "";
-    if (cookie && sessionToken && secretsMatch(cookie, sessionToken)) return true;
+    return bearer || (c.req.header("x-admin-token") ?? "");
+  }
+
+  function machineAuthorized(c: AdminContext): boolean {
+    const presented = machineCredential(c);
+    if (!presented) return false;
+    if (config.adminToken && secretsMatch(presented, config.adminToken)) return true;
+    // Existing installs and tests still send ADMIN_PASSWORD as a machine bearer.
+    if (!hasUiPassword && config.adminPassword && secretsMatch(presented, config.adminPassword)) return true;
     return false;
   }
 
@@ -217,8 +301,24 @@ export async function createOpenMcpApp(
     return c.json({ error: message }, status);
   }
 
-  function adminDenied(c: Parameters<Parameters<Hono["use"]>[1]>[0]) {
-    if (adminLocked) {
+  async function sessionFromRequest(c: AdminContext) {
+    const cookie = getCookie(c, "omcp_admin") ?? "";
+    if (!cookie) return null;
+    return adminStore.findValidSession(cookie);
+  }
+
+  async function isAdminAuthorized(c: AdminContext): Promise<boolean> {
+    await refreshAdminState();
+    if (insecureOpenAdminActive()) return true;
+    if (machineCredential(c)) {
+      // A presented machine credential must be valid. Do not fall through to the cookie.
+      return machineAuthorized(c);
+    }
+    return Boolean(await sessionFromRequest(c));
+  }
+
+  function adminDenied(c: AdminContext) {
+    if (adminLockedNow()) {
       return c.json({
         error: "Admin is locked",
         message: "Set ADMIN_PASSWORD or ADMIN_TOKEN, or re-run pnpm run setup, then restart the server.",
@@ -227,19 +327,112 @@ export async function createOpenMcpApp(
     return c.json({ error: "Unauthorized" }, 401);
   }
 
+  function currentHost(c: AdminContext): string {
+    const headerHost = requestHostHeader(
+      (name) => c.req.header(name),
+      Boolean(config.trustProxy),
+      socketRemoteAddress(c),
+    );
+    if (headerHost) return headerHost;
+    try {
+      return new URL(c.req.url).host;
+    } catch {
+      return "";
+    }
+  }
+
+  function localRequest(c: AdminContext): boolean {
+    return isLocalRequest({
+      socketAddress: socketRemoteAddress(c),
+      hostHeader: c.req.header("host"),
+      header: (name) => c.req.header(name),
+    });
+  }
+
+  function cookieOptions(c: AdminContext, maxAge: number) {
+    return {
+      httpOnly: true,
+      sameSite: "Lax" as const,
+      path: "/",
+      maxAge,
+      secure: cookieShouldBeSecure(currentHost(c), allowedOrigins, { allowUnlistedHost: hostAllowlistPending() }),
+    };
+  }
+
+  async function verifyLoginPassword(password: string): Promise<boolean> {
+    await refreshAdminState();
+    if (hasUiPassword) return adminStore.verifyUiPassword(password);
+    if (config.adminPassword) return secretsMatch(password, config.adminPassword);
+    return false;
+  }
+
+  async function issueSession(c: AdminContext): Promise<void> {
+    const session = await adminStore.createSession({
+      userAgent: c.req.header("user-agent") ?? "",
+      ttlMs: config.adminSessionTtlMs,
+    });
+    setCookie(c, "omcp_admin", session.token, cookieOptions(c, Math.floor((config.adminSessionTtlMs ?? 14 * 24 * 60 * 60 * 1000) / 1000)));
+  }
+
   const app = new Hono();
+
+  app.use("*", async (c, next) => {
+    await refreshAdminState();
+    const host = currentHost(c);
+    if (!hostAllowlistPending() && !allowedOriginForHost(host, allowedOrigins)) {
+      return c.json({ error: "Host not allowed.", code: "host_not_allowed" }, 400);
+    }
+    if (config.trustProxy && isLoopbackAddress(socketRemoteAddress(c))) {
+      const forwardedHost = c.req.header("x-forwarded-host");
+      if (!hostAllowlistPending() && forwardedHost && !allowedOriginForHost(forwardedHost, allowedOrigins)) {
+        return c.json({ error: "Host not allowed.", code: "host_not_allowed" }, 400);
+      }
+    }
+    await next();
+  });
+
+  app.use("*", async (c, next) => {
+    const method = c.req.method.toUpperCase();
+    if (method === "GET" || method === "HEAD" || method === "OPTIONS") {
+      await next();
+      return;
+    }
+    const path = c.req.path;
+    if (path === "/oauth/token" || path === "/oauth/register" || path === "/mcp") {
+      await next();
+      return;
+    }
+    await refreshAdminState();
+    const cookie = getCookie(c, "omcp_admin") ?? "";
+    const cookieSession = cookie ? await adminStore.findValidSession(cookie) : null;
+    // Skip Origin only for a verified machine credential with no session cookie.
+    // A dummy Authorization header must not bypass CSRF on a cookie session.
+    if (machineAuthorized(c) && !cookieSession) {
+      await next();
+      return;
+    }
+    const origin = c.req.header("origin");
+    const host = currentHost(c);
+    const originOk = hostAllowlistPending()
+      ? originMatchesRequestHost(origin, host)
+      : originAllowed(origin, host, allowedOrigins);
+    if (!originOk) {
+      return c.json({ error: "Origin not allowed.", code: "origin_not_allowed" }, 403);
+    }
+    await next();
+  });
 
   // ---- MCP Endpoint ----
   app.all("/mcp", (c) => mcpHandler(c.req.raw));
 
   // ---- OAuth 2.1 + PKCE Discovery & Endpoints ----
   app.get("/.well-known/oauth-protected-resource", (c) => {
-    const origin = publicOriginFromRequest(c.req.raw, config.publicUrl);
+    const origin = publicOriginFromRequest(c.req.raw, config.publicUrl, Boolean(config.trustProxy));
     return c.json(protectedResourceMetadata(origin), 200, mcpCorsHeaders());
   });
 
   app.get("/.well-known/oauth-authorization-server", (c) => {
-    const origin = publicOriginFromRequest(c.req.raw, config.publicUrl);
+    const origin = publicOriginFromRequest(c.req.raw, config.publicUrl, Boolean(config.trustProxy));
     return c.json(authorizationServerMetadata(origin), 200, mcpCorsHeaders());
   });
 
@@ -306,7 +499,7 @@ button{background:#2563eb;color:#fff;border:none;font-weight:600;cursor:pointer}
 <input type="hidden" name="code_challenge" value="${escapeHtml(codeChallenge)}" />
 <label>Space<select name="space"><option value="spc_default">Default</option>${(await listSpaces(db)).filter((space) => space.id !== DEFAULT_SPACE_ID).map((space) => `<option value="${escapeHtml(space.id)}">${escapeHtml(space.name)}</option>`).join("")}</select></label>
 <label>Label / User ID<input name="user_id" value="workspace-user" required /></label>
-${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name="password" required /></label>' : ""}
+${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="password" name="password" required /></label>' : ""}
 <button type="submit">Approve Access</button>
 </form></div></body></html>`;
     return c.html(html);
@@ -324,13 +517,13 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       }
     }
 
-    if (adminLocked) {
-      return c.text("Admin is locked. Set ADMIN_PASSWORD or ADMIN_TOKEN, then restart.", 403);
+    if (adminLockedNow()) {
+      return c.text("Admin is locked. Set an admin password, then retry.", 403);
     }
-    if (adminSecret) {
-      const ip = adminClientIp(c, Boolean(config.trustProxy));
+    if (passwordConfigured()) {
+      const ip = clientIp(c);
       const pass = body.password ?? "";
-      const passwordOk = Boolean(pass) && secretsMatch(pass, adminSecret);
+      const passwordOk = Boolean(pass) && await verifyLoginPassword(pass);
       // Password attempts stay throttled even when the password is correct, so a lockout is not an oracle.
       if (loginLimiter.isLimited(ip)) {
         if (!passwordOk) loginLimiter.recordFailure(ip);
@@ -340,8 +533,17 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       }
       if (!passwordOk) {
         loginLimiter.recordFailure(ip);
+        await adminStore.recordAudit({
+          actorType: "admin_session",
+          actorLabel: "admin",
+          action: "login_failure",
+          entityType: "oauth",
+          summary: "OAuth authorize password failed.",
+        });
         return c.text("Unauthorized", 401);
       }
+    } else if (!(await isAdminAuthorized(c)) && !insecureOpenAdminActive()) {
+      return c.text("Unauthorized", 401);
     }
 
     try {
@@ -404,18 +606,32 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
     }),
   );
 
-  app.get("/api/config", (c) => {
-    const origin = publicOriginFromRequest(c.req.raw, config.publicUrl);
+  app.get("/api/config", async (c) => {
+    await refreshAdminState();
+    const origin = publicOriginFromRequest(c.req.raw, config.publicUrl, Boolean(config.trustProxy));
+    const grant = await adminStore.findValidGrant(getCookie(c, "omcp_setup") ?? "");
+    const local = localRequest(c);
+    const locked = adminLockedNow();
     return c.json({
       serverName: config.serverName,
       appName: config.appName,
       publicUrl: origin,
       mcpUrl: `${origin}/mcp`,
       driver: db.driver,
-      authRequired: Boolean(adminSecret) || adminLocked,
-      authenticated: isAdminAuthorized(c),
-      adminLocked,
-      insecureOpenAdmin,
+      authRequired: passwordConfigured() || locked,
+      authenticated: await isAdminAuthorized(c),
+      adminLocked: locked,
+      insecureOpenAdmin: insecureOpenAdminActive(),
+      hasUiPassword,
+      passwordConfigured: passwordConfigured(),
+      openAdminDisabled,
+      localRequest: local,
+      setupCodeRequired: locked && !local,
+      canSetPassword: !passwordConfigured() && (local || insecureOpenAdminActive() || Boolean(grant)),
+      hostAllowlistPending: hostAllowlistPending(),
+      hostAllowlistWarning: hostAllowlistPending()
+        ? "Register the tailnet or Public URL host before phones can rely on the Host allowlist. Until then Board accepts any Host on this upgrade."
+        : "",
       defaultProject: config.defaultProject,
       toolCount: registry.listDescriptors().length,
       modules: registry.listModules().map((m) => ({
@@ -428,16 +644,16 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
   });
 
   app.post("/api/auth/login", async (c) => {
-    if (adminLocked) {
+    await refreshAdminState();
+    if (adminLockedNow() || !passwordConfigured()) {
       return c.json({
         error: "Admin is locked",
-        message: "Set ADMIN_PASSWORD or ADMIN_TOKEN, or re-run pnpm run setup, then restart the server.",
+        message: "Set an admin password from a local request or with a setup code.",
       }, 403);
     }
-    if (!adminSecret) return c.json({ ok: true });
-    const ip = adminClientIp(c, Boolean(config.trustProxy));
+    const ip = clientIp(c);
     const body = (await c.req.json().catch(() => ({}))) as { password?: string };
-    const passwordOk = Boolean(body.password) && secretsMatch(body.password ?? "", adminSecret);
+    const passwordOk = Boolean(body.password) && await verifyLoginPassword(body.password ?? "");
     // A correct password during lockout still returns 429, so login is not an oracle.
     // Recovery is an existing session cookie or ADMIN_TOKEN on admin routes.
     if (loginLimiter.isLimited(ip)) {
@@ -446,39 +662,143 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
     }
     if (!passwordOk) {
       loginLimiter.recordFailure(ip);
+      await adminStore.recordAudit({
+        actorType: "admin_session",
+        actorLabel: "admin",
+        action: "login_failure",
+        entityType: "session",
+        summary: "Admin login failed.",
+      });
       return c.json({ error: "Invalid credentials" }, 401);
     }
-    setCookie(c, "omcp_admin", sessionToken, {
-      httpOnly: true,
-      sameSite: "Lax",
-      path: "/",
-      maxAge: 60 * 60 * 24 * 14,
+    await issueSession(c);
+    await adminStore.recordAudit({
+      actorType: "admin_session",
+      actorLabel: "admin",
+      action: "login",
+      entityType: "session",
+      summary: "Admin signed in.",
     });
     return c.json({ ok: true });
   });
 
-  app.post("/api/auth/logout", (c) => {
+  app.post("/api/auth/logout", async (c) => {
+    const cookie = getCookie(c, "omcp_admin") ?? "";
+    if (cookie) await adminStore.deleteSessionByToken(cookie);
     deleteCookie(c, "omcp_admin", { path: "/" });
+    await adminStore.recordAudit({
+      actorType: "admin_session",
+      actorLabel: "admin",
+      action: "logout",
+      entityType: "session",
+      summary: "Admin signed out.",
+    });
     return c.json({ ok: true });
   });
 
+  app.post("/api/auth/setup-code", async (c) => {
+    await refreshAdminState();
+    if (passwordConfigured()) {
+      return c.json({ error: "An admin password is already configured." }, 400);
+    }
+    const ip = clientIp(c);
+    const body = (await c.req.json().catch(() => ({}))) as { code?: string };
+    if (setupCodeLimiter.isLimited(ip)) {
+      setupCodeLimiter.recordFailure(ip);
+      return rateLimited(c, setupCodeLimiter);
+    }
+    const grant = await adminStore.consumeSetupCode(body.code ?? "");
+    if (!grant) {
+      setupCodeLimiter.recordFailure(ip);
+      return c.json({ error: "Invalid or expired setup code." }, 401);
+    }
+    setCookie(c, "omcp_setup", grant.grantToken, cookieOptions(c, 10 * 60));
+    return c.json({ ok: true });
+  });
+
+  app.post("/api/auth/password", async (c) => {
+    await refreshAdminState();
+    const body = (await c.req.json().catch(() => ({}))) as {
+      password?: string;
+      confirm?: string;
+      currentPassword?: string;
+    };
+    const password = body.password ?? "";
+    const confirm = body.confirm ?? "";
+    const validation = validateNewAdminPassword(password, confirm);
+    if (validation) return c.json({ error: validation }, 400);
+
+    const session = await sessionFromRequest(c);
+    if (passwordConfigured() && (hasUiPassword || config.adminPassword)) {
+      if (!session) return c.json({ error: "Unauthorized" }, 401);
+      const currentOk = await verifyLoginPassword(body.currentPassword ?? "");
+      if (!currentOk) return c.json({ error: "Invalid credentials" }, 401);
+      await adminStore.changePassword({ currentSessionId: session.id, newPassword: password });
+      await refreshAdminState();
+      await adminStore.recordAudit({
+        actorType: "admin_session",
+        actorId: session.id,
+        actorLabel: "admin",
+        action: "password_change",
+        entityType: "admin_password",
+        summary: "Admin password changed. Other sessions were signed out.",
+      });
+      return c.json({ ok: true });
+    }
+
+    const grantToken = getCookie(c, "omcp_setup") ?? "";
+    const grant = await adminStore.findValidGrant(grantToken);
+    const allowed = localRequest(c) || insecureOpenAdminActive() || Boolean(grant);
+    if (!allowed) {
+      return c.json({ error: "A local request, open admin, or a setup-code grant is required to set the first password." }, 403);
+    }
+    try {
+      const saved = await adminStore.saveFirstPassword({
+        password,
+        grantToken: grant ? grantToken : undefined,
+        userAgent: c.req.header("user-agent") ?? "",
+        sessionTtlMs: config.adminSessionTtlMs,
+      });
+      await refreshAdminState();
+      setCookie(c, "omcp_admin", saved.sessionToken, cookieOptions(c, Math.floor((config.adminSessionTtlMs ?? 14 * 24 * 60 * 60 * 1000) / 1000)));
+      deleteCookie(c, "omcp_setup", { path: "/" });
+      await adminStore.recordAudit({
+        actorType: "admin_session",
+        actorId: saved.sessionId,
+        actorLabel: "admin",
+        action: "password_set",
+        entityType: "admin_password",
+        summary: "Admin password set. Open admin is disabled.",
+      });
+      return c.json({ ok: true });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Failed to save password" }, 400);
+    }
+  });
+
   // ---- Admin API Guard ----
-  // Public: /api/health, /api/config, /api/auth/login, /api/auth/logout.
-  // Every other /api route, including SSE, settings, hooks, keys, directory, and delivery replay, requires admin.
+  // Public: /api/health, /api/config, login, logout, setup-code, and first password set.
   app.use("/api/*", async (c, next) => {
     const path = c.req.path;
-    if (path === "/api/health" || path === "/api/config" || path === "/api/auth/login" || path === "/api/auth/logout") {
+    if (
+      path === "/api/health" ||
+      path === "/api/config" ||
+      path === "/api/auth/login" ||
+      path === "/api/auth/logout" ||
+      path === "/api/auth/setup-code" ||
+      path === "/api/auth/password"
+    ) {
       await next();
       return;
     }
     // Validate the session cookie or admin token before the limiter.
     // A valid credential keeps working during a lockout and is not counted as a failure.
-    if (isAdminAuthorized(c)) {
+    if (await isAdminAuthorized(c)) {
       await next();
       return;
     }
-    if (!adminLocked && presentedAdminCredential(c)) {
-      const ip = adminClientIp(c, Boolean(config.trustProxy));
+    if (!adminLockedNow() && presentedAdminCredential(c)) {
+      const ip = clientIp(c);
       if (loginLimiter.isLimited(ip)) {
         loginLimiter.recordFailure(ip);
         return rateLimited(c);
@@ -513,6 +833,51 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
   app.post("/api/spaces", (c) =>
     c.json({ error: "Add Space stays disabled until the v2 screens land.", code: "add_space_disabled" }, 403),
   );
+
+  app.use("/api/*", async (c, next) => {
+    await next();
+    const method = c.req.method.toUpperCase();
+    if (method === "GET" || method === "HEAD" || method === "OPTIONS") return;
+    if (!insecureOpenAdminActive()) return;
+    if (c.res.status >= 400) return;
+    await adminStore.recordAudit({
+      actorType: "admin_session",
+      actorLabel: "open-admin",
+      action: "open_admin_mutation",
+      entityType: "http",
+      entityId: c.req.path,
+      summary: `Open-admin ${method} ${c.req.path}`,
+    });
+  });
+
+  app.get("/api/sessions", async (c) => {
+    const sessions = await adminStore.listSessions();
+    const current = await sessionFromRequest(c);
+    return c.json({
+      sessions: sessions.map((session) => ({
+        ...session,
+        current: session.id === current?.id,
+      })),
+    });
+  });
+
+  app.delete("/api/sessions", async (c) => {
+    await adminStore.deleteAllSessions();
+    deleteCookie(c, "omcp_admin", { path: "/" });
+    await adminStore.recordAudit({
+      actorType: "admin_session",
+      actorLabel: "admin",
+      action: "logout",
+      entityType: "session",
+      summary: "Admin signed out every device.",
+    });
+    return c.json({ ok: true });
+  });
+
+  app.delete("/api/sessions/:id", async (c) => {
+    await adminStore.deleteSessionById(c.req.param("id"));
+    return c.json({ ok: true });
+  });
 
   app.get("/api/events", async (c) => {
     const requested = c.req.header("x-open-mcp-space")?.trim() || DEFAULT_SPACE_ID;
@@ -1444,6 +1809,13 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
     notesStore,
     registry,
     bus,
+    adminStore,
+    get hasUiPassword() {
+      return hasUiPassword;
+    },
+    get openAdminDisabled() {
+      return openAdminDisabled;
+    },
     async close() {
       if (sweepTimer) clearInterval(sweepTimer);
       if (mirrorTimer) clearInterval(mirrorTimer);

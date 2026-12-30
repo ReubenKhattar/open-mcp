@@ -1,9 +1,16 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createDbClient } from "@open-mcp/core";
 import { createOpenMcpApp, type OpenMcpAppInstance } from "../src/server/app.js";
-import { TEST_ADMIN_PASSWORD } from "./admin-auth.js";
+import { TEST_ADMIN_PASSWORD, browserHeaders } from "./admin-auth.js";
 
-const PUBLIC_API = new Set(["/api/health", "/api/config", "/api/auth/login", "/api/auth/logout"]);
+const PUBLIC_API = new Set([
+  "/api/health",
+  "/api/config",
+  "/api/auth/login",
+  "/api/auth/logout",
+  "/api/auth/setup-code",
+  "/api/auth/password",
+]);
 
 function concretePath(path: string): string {
   return path
@@ -60,7 +67,7 @@ describe("admin deny-by-default", () => {
       if (PUBLIC_API.has(route.path)) continue;
       const res = await locked.app.request(`http://127.0.0.1:3000${concretePath(route.path)}`, {
         method: route.method,
-        headers: { "content-type": "application/json" },
+        headers: browserHeaders(),
         body: route.method === "GET" || route.method === "HEAD" ? undefined : "{}",
       });
       expect(res.status, `${route.method} ${route.path}`).toBe(403);
@@ -79,14 +86,14 @@ describe("admin deny-by-default", () => {
 
     const bad = await secured.app.request("http://127.0.0.1:3000/api/auth/login", {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: browserHeaders(),
       body: JSON.stringify({ password: "wrong-password" }),
     });
     expect(bad.status).toBe(401);
 
     const login = await secured.app.request("http://127.0.0.1:3000/api/auth/login", {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: browserHeaders(),
       body: JSON.stringify({ password: TEST_ADMIN_PASSWORD }),
     });
     expect(login.status).toBe(200);

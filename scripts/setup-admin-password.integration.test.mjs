@@ -14,7 +14,7 @@ function runSetup(args) {
   return new Promise((resolveResult) => {
     const child = spawn(process.execPath, ["--", SETUP, ...args], {
       cwd: ROOT,
-      env: { ...process.env, PORT: "", HOST: "127.0.0.1" },
+      env: { ...process.env, PORT: "", HOST: "127.0.0.1", OPEN_MCP_INSECURE_OPEN_ADMIN: "" },
       stdio: ["ignore", "pipe", "pipe"],
     });
     let output = "";
@@ -43,7 +43,7 @@ afterEach(() => {
 });
 
 describe("scripts/setup.mjs admin password", () => {
-  it("generates and persists ADMIN_PASSWORD without clobbering an existing value", async () => {
+  it("never writes ADMIN_PASSWORD and leaves an existing value unchanged", async () => {
     const dir = mkdtempSync(join(tmpdir(), "open-mcp-setup-admin-"));
     tempDirs.push(dir);
     const envPath = join(dir, ".env");
@@ -63,15 +63,14 @@ describe("scripts/setup.mjs admin password", () => {
     ]);
     expect(first.code, first.output).toBe(0);
     const created = readFileSync(envPath, "utf8");
-    const match = /^ADMIN_PASSWORD=(.+)$/m.exec(created);
-    expect(match?.[1]?.length).toBeGreaterThanOrEqual(24);
-    expect(first.output).toContain("Admin password (shown once)");
-    expect(first.output).toContain(match[1]);
+    expect(created).not.toMatch(/^ADMIN_PASSWORD=.+$/m);
+    expect(first.output).not.toContain("Admin password (shown once)");
+    expect(first.output).toContain("Setup does not write ADMIN_PASSWORD");
     if (process.platform !== "win32") {
       expect(statSync(envPath).mode & 0o777).toBe(0o600);
     }
 
-    writeFileSync(envPath, created.replace(/^ADMIN_PASSWORD=.*$/m, "ADMIN_PASSWORD=existing-admin-password-value"));
+    writeFileSync(envPath, `${created.trimEnd()}\nADMIN_PASSWORD=existing-admin-password-value\n`);
     const second = await runSetup([
       "--non-interactive",
       "--label",
