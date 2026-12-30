@@ -180,9 +180,12 @@ describe("Alfred review blockers for Spaces", () => {
     const noteId = (created.body.note as { id: string }).id;
     const before = await instance.db.query("select member_id from record_watchers where record_id = $1", [noteId]);
     expect(before.rows).toHaveLength(1);
+    const member = await rest(`/api/directory`, { space: WORK_SPACE_ID });
+    const workMember = (member.body.members as { id: string; version: number }[]).find((row) => row.id === ids.workMemberId);
     const deleted = await rest(`/api/directory/${ids.workMemberId}`, {
       space: WORK_SPACE_ID,
       method: "DELETE",
+      headers: { "If-Match": `"${workMember?.version ?? 1}"` },
     });
     expect(deleted.res.status).toBe(200);
     const after = await instance.db.query("select member_id from record_watchers where member_id = $1", [ids.workMemberId]);
@@ -200,6 +203,7 @@ describe("Alfred review blockers for Spaces", () => {
     const patched = await rest(`/api/board/${noteId}`, {
       space: DEFAULT_SPACE_ID,
       method: "PATCH",
+      headers: { "If-Match": `"${(created.body.note as { version: number }).version}"` },
       body: JSON.stringify({ project: "Inbox" }),
     });
     expect(patched.res.status).toBe(200);
@@ -240,9 +244,12 @@ describe("Alfred review blockers for Spaces", () => {
   });
 
   it("deletes a group that still has members", async () => {
+    const groups = await rest("/api/groups", { space: DEFAULT_SPACE_ID });
+    const group = (groups.body.groups as { id: string; version: number }[]).find((row) => row.id === ids.defaultGroupId);
     const deleted = await rest(`/api/groups/${ids.defaultGroupId}`, {
       space: DEFAULT_SPACE_ID,
       method: "DELETE",
+      headers: { "If-Match": `"${group?.version ?? 1}"` },
     });
     expect(deleted.res.status).toBe(200);
     const members = await instance.db.query("select id from group_members where group_id = $1", [ids.defaultGroupId]);
@@ -265,7 +272,7 @@ describe("Space restore, rollback, and migration cleanup", () => {
     const store = new NotesStore(db, { hookSecret: HOOK, defaultProject: "Inbox" });
     const member = await store.createMember({ name: "Restore Bot", handle: "restore-bot", kind: "bot" });
     const group = await store.createGroup({ name: "Restore Ops" });
-    await store.addGroupMember(group.id, member.id);
+    await store.addGroupMember(group.id, member.id, group.version);
     const note = await store.createNote({ title: "Assigned restore", body: "keep assignee", assignedToId: member.id, groupId: group.id });
     const file = await writeBackup({ db, stateDir, backupDir: join(stateDir, "backups"), hookKey: HOOK, reason: "manual" });
 

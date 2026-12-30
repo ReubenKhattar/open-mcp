@@ -88,7 +88,7 @@ describe("Space-aware backup restore", () => {
     const store = new NotesStore(db, { hookSecret: HOOK, defaultProject: "Inbox" });
     const member = await store.createMember({ name: "Casey", handle: "casey", kind: "user" });
     const group = await store.createGroup({ name: "Ops" });
-    await store.addGroupMember(group.id, member.id);
+    await store.addGroupMember(group.id, member.id, group.version);
     const parent = await store.createNote({
       id: "note-parent-zzz",
       title: "Parent restore card",

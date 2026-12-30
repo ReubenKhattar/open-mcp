@@ -1,7 +1,8 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createDbClient } from "@open-mcp/core";
 import { createOpenMcpApp, type OpenMcpAppInstance } from "../src/server/app.js";
-import { TEST_ADMIN_PASSWORD, adminHeaders } from "./admin-auth.js";
+import { TEST_ADMIN_PASSWORD } from "./admin-auth.js";
+import { adminRequest } from "./if-match.js";
 
 describe("board admin REST API", () => {
   let instance: OpenMcpAppInstance;
@@ -21,11 +22,7 @@ describe("board admin REST API", () => {
   });
 
   async function json(path: string, init?: RequestInit) {
-    const res = await instance.app.request(`http://127.0.0.1:3000${path}`, {
-      ...init,
-      headers: { ...adminHeaders({ "X-Open-MCP-Space": "spc_default" }), ...(init?.headers ?? {}) },
-    });
-    return { res, body: await res.json() as Record<string, unknown> };
+    return adminRequest(instance, path, init);
   }
 
   it("creates a record with priority and reads it back by id", async () => {

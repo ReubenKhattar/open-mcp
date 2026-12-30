@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ACTING_AS_KEY,
-  ApiError,
   apiFetch,
   setApiSpaceId,
   setUnauthorizedHandler,
+  versionHeaders,
   type AppConfig,
   type BoardNote,
   type BoardPayload,
@@ -93,6 +93,7 @@ export function App() {
   const [viewMode, setViewMode] = useState<"table" | "kanban">("table");
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [selectMode, setSelectMode] = useState(false);
+  const [selectedVersions, setSelectedVersions] = useState<Record<string, number>>({});
   const [showNew, setShowNew] = useState(false);
   const [refreshToken, setRefreshToken] = useState(0);
   const [stale, setStale] = useState(false);
@@ -483,33 +484,37 @@ export function App() {
     await loadSessions();
   }
 
-  async function patchNote(id: string, patch: Record<string, unknown>) {
+  async function patchNote(id: string, patch: Record<string, unknown>, version?: number) {
     const current = notes.find((note) => note.id === id);
-    const version = typeof patch.version === "number"
-      ? patch.version
-      : current?.version ?? (current ? Date.parse(current.updatedAt) : undefined);
-    const headers: Record<string, string> = {};
-    if (typeof version === "number") headers["If-Match"] = `"${version}"`;
+    const expected = version ?? (typeof patch.version === "number" ? patch.version : current?.version);
     try {
       await apiFetch(`/api/board/${id}`, {
         method: "PATCH",
-        headers,
-        body: JSON.stringify({ ...patch, version, actor_id: actingAsId || undefined }),
+        headers: versionHeaders(expected),
+        body: JSON.stringify({ ...patch, actor_id: actingAsId || undefined }),
       });
+      await loadWorkspace();
     } catch (err) {
       throw err;
     }
-    await loadWorkspace();
   }
 
   async function trashNote(note: BoardNote) {
-    await apiFetch(`/api/board/${note.id}/trash`, { method: "POST", body: JSON.stringify({ actor_id: actingAsId || undefined }) });
+    await apiFetch(`/api/board/${note.id}/trash`, {
+      method: "POST",
+      headers: versionHeaders(note.version),
+      body: JSON.stringify({ actor_id: actingAsId || undefined }),
+    });
     navigate({ ...route, recordId: null });
     await loadWorkspace();
   }
 
   async function restoreNote(note: BoardNote) {
-    await apiFetch(`/api/board/${note.id}/restore`, { method: "POST", body: JSON.stringify({ actor_id: actingAsId || undefined }) });
+    await apiFetch(`/api/board/${note.id}/restore`, {
+      method: "POST",
+      headers: versionHeaders(note.version),
+      body: JSON.stringify({ actor_id: actingAsId || undefined }),
+    });
     await loadWorkspace();
   }
 
@@ -786,16 +791,37 @@ export function App() {
                 const note = notes.find((item) => item.id === id);
                 navigate({ ...route, area: "work", recordId: id, spaceSlug: note?.spaceSlug || route.spaceSlug });
               }}
-              onSelectedIds={setSelectedIds}
+              onSelectedIds={(ids) => {
+                setSelectedIds(ids);
+                setSelectedVersions((prev) => {
+                  const next: Record<string, number> = {};
+                  for (const id of ids) next[id] = prev[id] ?? notes.find((note) => note.id === id)?.version ?? 1;
+                  return next;
+                });
+              }}
               onSelectMode={setSelectMode}
               onBulk={async (action) => {
-                await apiFetch("/api/board/bulk", {
+                const expected_versions = Object.fromEntries(
+                  selectedIds.map((id) => [id, selectedVersions[id] ?? notes.find((note) => note.id === id)?.version ?? 1]),
+                );
+                const result = await apiFetch<{
+                  notes: BoardNote[];
+                  results: { id: string; status: "updated" | "conflict"; current?: BoardNote }[];
+                }>("/api/board/bulk", {
                   method: "POST",
-                  body: JSON.stringify({ ids: selectedIds, ...action, actor_id: actingAsId || undefined }),
+                  body: JSON.stringify({ ids: selectedIds, expected_versions, ...action, actor_id: actingAsId || undefined }),
                 });
+                const conflicts = (result.results ?? []).filter((item) => item.status === "conflict");
                 setSelectedIds([]);
                 setSelectMode(false);
                 await loadWorkspace();
+                if (conflicts.length > 0) {
+                  setError(
+                    conflicts
+                      .map((item) => `${item.current?.title || item.id} changed while you were editing.`)
+                      .join(" "),
+                  );
+                }
               }}
               onManage={() => navigate({ ...route, area: "work", manage: true })}
               onCloseManage={() => navigate({ ...route, area: "work", manage: false })}
@@ -901,13 +927,22 @@ export function App() {
             archived={route.workView === "archived"}
             members={members}
             onBulk={async (action) => {
-              await apiFetch("/api/board/bulk", {
+              const expected_versions = Object.fromEntries(
+                selectedIds.map((id) => [id, selectedVersions[id] ?? notes.find((note) => note.id === id)?.version ?? 1]),
+              );
+              const result = await apiFetch<{
+                results: { id: string; status: "updated" | "conflict"; current?: BoardNote }[];
+              }>("/api/board/bulk", {
                 method: "POST",
-                body: JSON.stringify({ ids: selectedIds, ...action, actor_id: actingAsId || undefined }),
+                body: JSON.stringify({ ids: selectedIds, expected_versions, ...action, actor_id: actingAsId || undefined }),
               });
+              const conflicts = (result.results ?? []).filter((item) => item.status === "conflict");
               setSelectedIds([]);
               setSelectMode(false);
               await loadWorkspace();
+              if (conflicts.length > 0) {
+                setError(conflicts.map((item) => `${item.current?.title || item.id} changed while you were editing.`).join(" "));
+              }
             }}
             onClear={() => {
               setSelectedIds([]);
@@ -929,6 +964,7 @@ export function App() {
           onDirtyChange={markRecordDirty}
           onClose={() => navigate({ ...route, recordId: null })}
           onPatch={patchNote}
+          onReload={() => loadWorkspace().then(() => undefined)}
           onTrash={trashNote}
           onRestore={restoreNote}
           onOpen={(id) => {
@@ -963,6 +999,7 @@ export function App() {
             onDirtyChange={markRecordDirty}
             onClose={() => navigate({ ...route, recordId: null })}
             onPatch={patchNote}
+            onReload={() => loadWorkspace().then(() => undefined)}
             onTrash={trashNote}
             onRestore={restoreNote}
             onOpen={(id) => {

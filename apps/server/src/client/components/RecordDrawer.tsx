@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Archive, RotateCcw, Save, Trash2, X } from "lucide-react";
-import { ApiError, apiFetch, type AssignmentGroup, type BoardNote, type DirectoryMember, type NoteKind, type NotePriority, type ProjectRecord, type RecordActivity } from "../api";
+import { ApiError, apiFetch, versionHeaders, type AssignmentGroup, type BoardNote, type DirectoryMember, type NoteKind, type NotePriority, type ProjectRecord, type RecordActivity } from "../api";
 import { displayStatus, formatStamp, fromDatetimeLocal, isOverdue, memberName, shortId, toDatetimeLocal, toggleChecklistLine } from "../lib/display";
 import { MarkdownView } from "../lib/markdown";
 import { strings } from "../strings";
@@ -17,6 +17,7 @@ export function RecordDrawer({
   actorId,
   onClose,
   onPatch,
+  onReload,
   onTrash,
   onRestore,
   onFilter,
@@ -31,7 +32,8 @@ export function RecordDrawer({
   members: DirectoryMember[];
   actorId: string;
   onClose: () => void;
-  onPatch: (id: string, patch: Record<string, unknown>) => Promise<void>;
+  onPatch: (id: string, patch: Record<string, unknown>, version?: number) => Promise<void>;
+  onReload: () => Promise<void>;
   onTrash: (note: BoardNote) => Promise<void>;
   onRestore: (note: BoardNote) => Promise<void>;
   onFilter: (patch: Partial<{ project: string; group: string; kind: string; status: string; priority: string; tag: string; callerId: string; assignedToId: string }>) => void;
@@ -53,19 +55,24 @@ export function RecordDrawer({
   const [linkKind, setLinkKind] = useState<"blocked_by" | "related_to">("blocked_by");
   const [conflict, setConflict] = useState<BoardNote | null>(null);
   const [confirmPurge, setConfirmPurge] = useState("");
-  const baselineUpdatedAt = useRef(note.updatedAt);
   const editingRef = useRef(false);
   const openRecordId = useRef(note.id);
-  const baseVersion = useRef<number | undefined>(note.version ?? Date.parse(note.updatedAt));
+  const [baseVersion, setBaseVersion] = useState(note.version ?? 1);
+  const draftActive = editing || Boolean(comment.trim());
 
   useEffect(() => {
     editingRef.current = editing;
   }, [editing]);
 
   useEffect(() => {
-    if (openRecordId.current === note.id && editingRef.current) return;
+    if (openRecordId.current === note.id && editingRef.current) {
+      if (note.version !== baseVersion) {
+        setConflict(note);
+        setError("");
+      }
+      return;
+    }
     openRecordId.current = note.id;
-    baseVersion.current = note.version ?? Date.parse(note.updatedAt);
     setTitle(note.title);
     setBody(note.body);
     setTagsText(note.tags.join(", "));
@@ -75,11 +82,16 @@ export function RecordDrawer({
     setError("");
     setConflict(null);
     setConfirmPurge("");
-  }, [note.id, note.updatedAt, note.title, note.body, note.tags, editing, conflict]);
+    setBaseVersion(note.version);
+  }, [note.id, note.version, note.updatedAt, note.title, note.body, note.tags, baseVersion]);
 
   useEffect(() => {
-    baselineUpdatedAt.current = note.updatedAt;
-  }, [note.id]);
+    if (!draftActive || editing) return;
+    if (note.version !== baseVersion) {
+      setConflict(note);
+      setError("");
+    }
+  }, [draftActive, editing, note, baseVersion]);
 
   useEffect(() => {
     let cancelled = false;
@@ -102,19 +114,37 @@ export function RecordDrawer({
     };
   }, [note.id, note.updatedAt]);
 
-  async function patch(fields: Record<string, unknown>) {
+  async function patch(fields: Record<string, unknown>): Promise<boolean> {
     try {
-      await onPatch(note.id, { ...fields, actor_id: actorId || undefined, version: baseVersion.current ?? note.version ?? Date.parse(note.updatedAt) });
+      await onPatch(note.id, { ...fields, actor_id: actorId || undefined }, baseVersion);
       setConflict(null);
+      return true;
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
         const current = (err.body as { current?: BoardNote } | null)?.current;
         if (current) setConflict(current);
         setError("");
-        return;
+        return false;
       }
-      throw err;
+      setError(err instanceof Error ? err.message : "Save failed");
+      return false;
     }
+  }
+
+  async function refreshAfterOwnLink(ownVersion: number): Promise<void> {
+    setBaseVersion(ownVersion);
+    await onReload();
+    const data = await apiFetch<{ note: BoardNote }>(`/api/board/${note.id}`);
+    if (data.note.version !== ownVersion) {
+      setConflict(data.note);
+      setError("");
+      return;
+    }
+    setConflict(null);
+  }
+
+  function linkVersion(): number {
+    return draftActive ? baseVersion : (note.version ?? 1);
   }
 
   async function saveEdits() {
@@ -122,19 +152,17 @@ export function RecordDrawer({
     setError("");
     try {
       const latest = await apiFetch<{ note: BoardNote }>(`/api/board/${note.id}`);
-      if (latest.note.updatedAt !== baselineUpdatedAt.current) {
+      if (latest.note.version !== baseVersion) {
         setConflict(latest.note);
         setError("");
         return;
       }
-      await patch({
+      const ok = await patch({
         title,
         body,
         tags: tagsText.split(",").map((t) => t.trim()).filter(Boolean),
       });
-      setEditing(false);
-      const saved = await apiFetch<{ note: BoardNote }>(`/api/board/${note.id}`);
-      baselineUpdatedAt.current = saved.note.updatedAt;
+      if (ok) setEditing(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Save failed");
     } finally {
@@ -200,9 +228,11 @@ export function RecordDrawer({
               onReload={() => {
                 setTitle(conflict.title);
                 setBody(conflict.body);
-                baselineUpdatedAt.current = conflict.updatedAt;
+                setTagsText(conflict.tags.join(", "));
+                setBaseVersion(conflict.version);
                 setConflict(null);
                 setError("");
+                void onReload();
               }}
               onOverwrite={async () => {
                 await onPatch(note.id, {
@@ -210,9 +240,8 @@ export function RecordDrawer({
                   body,
                   tags: tagsText.split(",").map((t) => t.trim()).filter(Boolean),
                   actor_id: actorId || undefined,
-                  version: conflict.version,
-                  overwrite: true,
-                });
+                }, conflict.version ?? baseVersion);
+                setBaseVersion((conflict.version ?? baseVersion) + 1);
                 setConflict(null);
                 setEditing(false);
               }}
@@ -362,7 +391,7 @@ export function RecordDrawer({
                   <button
                     type="button"
                     className="secondary sm"
-                    onClick={() => void apiFetch(`/api/board/${note.id}/unlink`, { method: "POST", body: JSON.stringify({ toId: item.id, kind: "blocked_by", actor_id: actorId || undefined }) }).then(() => patch({}))}
+                    onClick={() => void apiFetch<{ version: number }>(`/api/board/${note.id}/unlink`, { method: "POST", headers: versionHeaders(linkVersion()), body: JSON.stringify({ toId: item.id, kind: "blocked_by", actor_id: actorId || undefined }) }).then((result) => refreshAfterOwnLink(result.version)).catch((err) => setError(err instanceof Error ? err.message : "Failed to unlink"))}
                   >
                     Remove
                   </button>
@@ -377,7 +406,7 @@ export function RecordDrawer({
                   <button
                     type="button"
                     className="secondary sm"
-                    onClick={() => void apiFetch(`/api/board/${note.id}/unlink`, { method: "POST", body: JSON.stringify({ toId: item.id, kind: "related_to", actor_id: actorId || undefined }) }).then(() => patch({}))}
+                    onClick={() => void apiFetch<{ version: number }>(`/api/board/${note.id}/unlink`, { method: "POST", headers: versionHeaders(linkVersion()), body: JSON.stringify({ toId: item.id, kind: "related_to", actor_id: actorId || undefined }) }).then((result) => refreshAfterOwnLink(result.version)).catch((err) => setError(err instanceof Error ? err.message : "Failed to unlink"))}
                   >
                     Remove
                   </button>
@@ -400,12 +429,13 @@ export function RecordDrawer({
                 className="secondary sm"
                 disabled={!linkTarget}
                 onClick={() => {
-                  void apiFetch(`/api/board/${note.id}/links`, {
+                  void apiFetch<{ version: number }>(`/api/board/${note.id}/links`, {
                     method: "POST",
+                    headers: versionHeaders(linkVersion()),
                     body: JSON.stringify({ toId: linkTarget, kind: linkKind, actor_id: actorId || undefined }),
-                  }).then(() => {
+                  }).then((result) => {
                     setLinkTarget("");
-                    return patch({});
+                    return refreshAfterOwnLink(result.version);
                   }).catch((err) => setError(err instanceof Error ? err.message : "Failed to link"));
                 }}
               >
@@ -417,10 +447,10 @@ export function RecordDrawer({
           <div className="row space-between mb-8">
             <strong>Description</strong>
             {!editing ? (
-              <button type="button" className="secondary sm" onClick={() => { baselineUpdatedAt.current = note.updatedAt; baseVersion.current = note.version ?? Date.parse(note.updatedAt); setEditing(true); }}>Edit</button>
+              <button type="button" className="secondary sm" onClick={() => { setBaseVersion(note.version); setEditing(true); }}>Edit</button>
             ) : (
               <div className="row">
-                <button id="record-save" type="button" className="sm record-save" onClick={() => void saveEdits()} disabled={saving}>
+                <button id="record-save" type="button" className="sm record-save" onClick={() => void saveEdits()} disabled={saving || Boolean(conflict)}>
                   <Save size={13} /> Save
                 </button>
                 <button type="button" className="secondary sm" onClick={() => { setEditing(false); setTitle(note.title); setBody(note.body); }}>
@@ -486,7 +516,9 @@ export function RecordDrawer({
               className="secondary sm"
               disabled={!comment.trim()}
               onClick={() => {
-                void patch({ comment }).then(() => setComment(""));
+                void patch({ comment }).then((ok) => {
+                  if (ok) setComment("");
+                });
               }}
             >
               Add comment
@@ -545,7 +577,7 @@ export function RecordDrawer({
                 className="danger"
                 disabled={confirmPurge !== note.title}
                 onClick={() => {
-                  void apiFetch(`/api/board/${note.id}`, { method: "DELETE" }).then(onClose);
+                  void apiFetch(`/api/board/${note.id}`, { method: "DELETE", headers: versionHeaders(note.version ?? 1) }).then(onClose);
                 }}
               >
                 {strings.deletePermanently}

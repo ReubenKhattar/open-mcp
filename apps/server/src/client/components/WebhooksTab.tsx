@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Plus, Send, Trash2, Webhook } from "lucide-react";
-import { apiFetch, type NoteHookRecord } from "../api";
+import { apiFetch, versionHeaders, type NoteHookRecord } from "../api";
 
 export function WebhooksTab() {
   const [hooks, setHooks] = useState<NoteHookRecord[]>([]);
@@ -47,7 +47,8 @@ export function WebhooksTab() {
   async function handleDelete(id: string) {
     setError("");
     try {
-      await apiFetch(`/api/hooks/${id}`, { method: "DELETE" });
+      const hook = hooks.find((item) => item.id === id);
+      await apiFetch(`/api/hooks/${id}`, { method: "DELETE", headers: versionHeaders(hook?.version) });
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to delete webhook");

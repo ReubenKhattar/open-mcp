@@ -59,6 +59,7 @@ export interface DirectoryMember extends MemberSummary {
   webhookLabels: string[];
   webhookEvents: RoutingEvent[];
   lanHttpGrandfathered: boolean;
+  version: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -107,13 +108,13 @@ export interface BoardNote {
   parentId: string;
   dueAt: string;
   slaAt: string;
-  version?: number;
   dueOn?: string;
   dueDateOnly?: boolean;
   slaOn?: string;
   slaDateOnly?: boolean;
   dueEscalatedAt: string;
   slaEscalatedAt: string;
+  version: number;
   blockedBy: LinkedRecordRef[];
   blocking: LinkedRecordRef[];
   relatedTo: LinkedRecordRef[];
@@ -134,6 +135,7 @@ export interface ProjectRecord {
   slug: string;
   description: string;
   archivedAt: string | null;
+  version: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -149,6 +151,7 @@ export interface AssignmentGroup {
   webhookLabels: string[];
   lanHttpGrandfathered: boolean;
   members: MemberSummary[];
+  version: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -252,6 +255,7 @@ export interface NoteHookRecord {
   hasSigningSecret: boolean;
   webhookLabels: string[];
   lanHttpGrandfathered: boolean;
+  version: number;
   updatedAt: string;
 }
 
@@ -278,6 +282,10 @@ export function setApiSpaceId(id: string): void {
 
 export function getApiSpaceId(): string {
   return currentSpaceId;
+}
+
+export function versionHeaders(version: number | undefined): Record<string, string> {
+  return version ? { "If-Match": `"${version}"` } : {};
 }
 
 export function setUnauthorizedHandler(handler: (() => void) | null): void {
@@ -332,14 +340,18 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> 
     credentials: "same-origin",
     headers,
   });
-  const data = await res.json().catch(() => ({}));
+  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
   if (!res.ok) {
     if (res.status === 401 && !path.startsWith("/api/auth/") && path !== "/api/config") {
       onUnauthorized?.();
     }
     const payload = data as { error?: string; text?: string; code?: string };
+    const message =
+      res.status === 409
+        ? "This record changed while you were editing."
+        : payload.error || payload.text || `Request failed (${res.status})`;
     throw new ApiError(
-      payload.error || payload.text || `Request failed (${res.status})`,
+      message,
       res.status,
       payload.code ?? "",
       res.headers.get("Retry-After"),

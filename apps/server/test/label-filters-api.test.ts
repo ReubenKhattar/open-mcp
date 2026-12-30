@@ -22,11 +22,8 @@ describe("global hook label filter REST and MCP", () => {
   });
 
   async function json(path: string, init?: RequestInit) {
-    const res = await instance.app.request(`http://127.0.0.1:3000${path}`, {
-      ...init,
-      headers: { ...adminHeaders(), ...(init?.headers ?? {}) },
-    });
-    return { res, body: await res.json() as Record<string, unknown> };
+    const { adminRequest } = await import("./if-match.js");
+    return adminRequest(instance, path, init);
   }
 
   it("round-trips include and exclude filters over REST", async () => {
@@ -81,13 +78,13 @@ describe("global hook label filter REST and MCP", () => {
         method: "POST",
         headers: {
           "content-type": "application/json",
-          authorization: `Bearer ${apiKey}`,
+          authorization: `Bearer ${TEST_ADMIN_PASSWORD}`,
         },
         body: JSON.stringify({
           jsonrpc: "2.0",
           id: 1,
           method: "tools/call",
-          params: { name, arguments: args },
+          params: { name, arguments: { ...args, space: "spc_default" } },
         }),
       });
       return await res.json() as { result?: { content?: { text?: string }[] }; error?: unknown };

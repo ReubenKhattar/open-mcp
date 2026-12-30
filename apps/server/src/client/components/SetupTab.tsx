@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { apiFetch, deriveHandle, ROUTING_EVENTS, type ApiKeyRecord, type AppConfig, type DirectoryMember, type MemberKind } from "../api";
+import { apiFetch, deriveHandle, ROUTING_EVENTS, versionHeaders, type ApiKeyRecord, type AppConfig, type DirectoryMember, type MemberKind } from "../api";
 
 type ClientKind = "generic" | "cursor" | "claude";
 
@@ -69,11 +69,14 @@ export function SetupTab({
     setError("");
     setNotice("");
     try {
+      const handle = botHandle || deriveHandle(botName);
+      const existing = members.find((member) => member.handle === handle);
       await apiFetch("/api/directory", {
         method: "POST",
+        headers: versionHeaders(existing?.version),
         body: JSON.stringify({
           name: botName,
-          handle: botHandle || deriveHandle(botName),
+          handle,
           kind: botKind,
           role: botRole,
           webhookUrl: botWebhook,

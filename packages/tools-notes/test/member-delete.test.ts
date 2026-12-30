@@ -46,7 +46,7 @@ describe("directory member removal", () => {
       webhookLabels: ["for:local-agent"],
     });
     const group = await store.createGroup({ name: "Local Runtime" });
-    await store.addGroupMember(group.id, bot.id);
+    await store.addGroupMember(group.id, bot.id, group.version);
     const bound = await keys.createKey({ label: "rakazo-local-alfred", memberId: bot.id });
     const note = await store.createNote({
       title: "Assigned work",
@@ -78,7 +78,7 @@ describe("directory member removal", () => {
     expect(preview?.hasWebhookSecret).toBe(true);
     expect(preview?.hasWebhookSigningSecret).toBe(true);
 
-    const deleted = await store.deleteMember(bot.id, { revokeKeys: true, actor: { actorId: owner.id } });
+    const deleted = await store.deleteMember(bot.id, { revokeKeys: true, expectedVersion: bot.version, actor: { actorId: owner.id } });
     expect(deleted?.member.id).toBe(bot.id);
     expect(await store.getMemberById(bot.id)).toBeNull();
 
@@ -113,7 +113,7 @@ describe("directory member removal", () => {
   it("unbinds keys when revoke_keys is false and  returns null for unknown members", async () => {
     const bot = await store.createMember({ name: "Unbind Bot", handle: "unbind-bot", kind: "bot" });
     const bound = await keys.createKey({ label: "unbind-bot", memberId: bot.id });
-    const deleted = await store.deleteMember("unbind-bot", { revokeKeys: false });
+    const deleted = await store.deleteMember("unbind-bot", { revokeKeys: false, expectedVersion: bot.version });
     expect(deleted?.revokeKeys).toBe(false);
     const key = (await keys.listKeys()).find((item) => item.id === bound.key.id);
     expect(key?.status).toBe("active");
@@ -146,7 +146,7 @@ describe("directory member removal", () => {
       const bot = await store.createMember({ name: "Hook Bot", handle: "hook-bot", kind: "bot" });
       const preview = await registry.callTool("preview_delete_directory_member", { handle: "hook-bot" }, ctx);
       expect(preview.text).toContain("Delete preview for Hook Bot");
-      const removed = await registry.callTool("delete_directory_member", { id: bot.id, revoke_keys: true }, ctx);
+      const removed = await registry.callTool("delete_directory_member", { id: bot.id, revoke_keys: true, expected_version: bot.version }, ctx);
       expect(removed.text).toContain("Deleted Directory member Hook Bot");
       await store.flushNotifications();
       expect(received.some((body) => body.event === "member.deleted")).toBe(true);

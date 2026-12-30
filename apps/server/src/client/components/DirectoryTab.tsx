@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Bot, Pencil, Plus, Send, Trash2, UserRound, Webhook } from "lucide-react";
 import {
   apiFetch,
+  versionHeaders,
   deriveHandle,
   ROUTING_EVENTS,
   type BoardSettings,
@@ -157,11 +158,17 @@ export function DirectoryTab({
         upsert: true,
       };
       if (editingId) {
-        const saved = await apiFetch<{ member: DirectoryMember; signingSecret?: string }>(`/api/directory/${editingId}`, { method: "PATCH", body: JSON.stringify(payload) });
+        const current = members.find((member) => member.id === editingId);
+        const saved = await apiFetch<{ member: DirectoryMember; signingSecret?: string }>(`/api/directory/${editingId}`, { method: "PATCH", headers: versionHeaders(current?.version), body: JSON.stringify(payload) });
         if (saved.signingSecret) setShownSecret(saved.signingSecret);
         setNotice(`Updated ${form.name}. They are selectable as Caller, Assigned To, and Watch List immediately.`);
       } else {
-        const saved = await apiFetch<{ member: DirectoryMember; signingSecret?: string }>("/api/directory", { method: "POST", body: JSON.stringify(payload) });
+        const existing = members.find((member) => member.handle === payload.handle);
+        const saved = await apiFetch<{ member: DirectoryMember; signingSecret?: string }>("/api/directory", {
+          method: "POST",
+          headers: versionHeaders(existing?.version),
+          body: JSON.stringify(payload),
+        });
         if (saved.signingSecret) setShownSecret(saved.signingSecret);
         setNotice(`Onboarded ${form.name}. They now appear in Caller, Assigned To, Watch List, and Acting as.`);
       }
@@ -200,6 +207,7 @@ export function DirectoryTab({
     try {
       await apiFetch(`/api/directory/${removing.id}?revoke_keys=${revokeKeys ? "true" : "false"}`, {
         method: "DELETE",
+        headers: versionHeaders(removing.version),
         body: JSON.stringify({ actor_id: actorId || undefined, revoke_keys: revokeKeys }),
       });
       if (editingId === removing.id) resetForm();
@@ -481,7 +489,7 @@ export function DirectoryTab({
                   <span key={label} className={`pill ${label.startsWith("-") ? "danger" : "accent"} ml-6`}>{label}</span>
                 ))}
               </span>
-              <button type="button" className="danger sm" onClick={() => void apiFetch(`/api/hooks/${hook.id}`, { method: "DELETE" }).then(loadHooks)}>Delete</button>
+              <button type="button" className="danger sm" onClick={() => void apiFetch(`/api/hooks/${hook.id}`, { method: "DELETE", headers: versionHeaders(hook.version) }).then(loadHooks)}>Delete</button>
             </li>
           ))}
         </ul>

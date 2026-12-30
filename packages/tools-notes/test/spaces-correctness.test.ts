@@ -35,7 +35,7 @@ describe("Space correctness: groups, members, projects, and title lookup", () =>
     const { db, store } = await currentStore();
     const member = await store.createMember({ name: "Casey", handle: "casey", kind: "user" });
     const group = await store.createGroup({ name: "Ops" });
-    await store.addGroupMember(group.id, member.id);
+    await store.addGroupMember(group.id, member.id, group.version);
     const note = await store.createNote({
       title: "Grouped work",
       body: "keep",
@@ -44,7 +44,8 @@ describe("Space correctness: groups, members, projects, and title lookup", () =>
       audience: group.name,
     });
 
-    const deleted = await store.deleteGroup(group.id);
+    const currentGroup = await store.getGroup(group.id);
+    const deleted = await store.deleteGroup(group.id, currentGroup!.version);
     expect(deleted?.id).toBe(group.id);
     expect(await store.findGroup(group.id)).toBeNull();
     const roster = await db.query("select id from group_members where group_id = $1", [group.id]);
@@ -66,7 +67,8 @@ describe("Space correctness: groups, members, projects, and title lookup", () =>
     expect(watchers.rows.map((row) => row.member_id)).toContain(seeded.memberId);
 
     const store = new NotesStore(db, { hookSecret: HOOK, defaultProject: "Inbox" });
-    const deleted = await store.deleteMember(seeded.memberId, { revokeKeys: true });
+    const seededMember = await store.getMemberById(seeded.memberId);
+    const deleted = await store.deleteMember(seeded.memberId, { revokeKeys: true, expectedVersion: seededMember!.version });
     expect(deleted?.member.id).toBe(seeded.memberId);
     expect(await store.getMemberById(seeded.memberId)).toBeNull();
     const leftover = await db.query("select member_id from record_watchers where member_id = $1", [seeded.memberId]);
@@ -98,7 +100,7 @@ describe("Space correctness: groups, members, projects, and title lookup", () =>
       for each row execute function fail_member_delete();
     `);
 
-    await expect(store.deleteMember(member.id, { revokeKeys: true })).rejects.toThrow(/member delete blocked|Failed query|blocked/i);
+    await expect(store.deleteMember(member.id, { revokeKeys: true, expectedVersion: member.version })).rejects.toThrow(/member delete blocked|Failed query|blocked/i);
     expect(await store.getMemberById(member.id)).not.toBeNull();
     const after = readDenylist(stateDir);
     expect(after?.entries ?? []).toEqual([]);
