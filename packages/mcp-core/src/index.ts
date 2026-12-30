@@ -9,3 +9,5 @@ export * from "./state-dir.js";
 export * from "./denylist.js";
 export * from "./backup.js";
 export * from "./handler.js";
+export * from "./admin-password.js";
+export * from "./admin-store.js";

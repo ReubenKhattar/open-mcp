@@ -119,8 +119,9 @@ Keep the new module's public name distinct from `open-mcp` and from Board.
 | `OPEN_MCP_WEBHOOK_MAX_AGE_MS` | `86400000` | Max age of a queued delivery before it is marked dead |
 | `OPEN_MCP_ALLOW_LAN_HTTP` | `false` | Allow plain HTTP webhook targets on RFC1918, link-local, `.local`, and `host.docker.internal`. Loopback HTTP is always allowed. Public hosts still require HTTPS. |
 | `OPEN_MCP_REVOKE_GRANDFATHERED_LAN_HTTP` | `false` | Stop delivering to already-stored LAN HTTP targets after LAN HTTP is turned off. Default keeps those grandfathered targets working. |
-| `ADMIN_PASSWORD` / `ADMIN_TOKEN` | *(unset)* | Web UI and admin API protection. Required. If both are unset, admin routes stay locked. Setup generates `ADMIN_PASSWORD` when it is missing. |
-| `OPEN_MCP_INSECURE_OPEN_ADMIN` | *(unset)* | Dangerous last resort. Set to `1` to reopen the admin UI and API with no password. Loopback is not a safe exception. |
+| `ADMIN_PASSWORD` / `ADMIN_TOKEN` | *(unset)* | `ADMIN_PASSWORD` is the login fallback when no UI password hash is stored. `ADMIN_TOKEN` is a machine credential for admin routes and is not accepted on the login form. Setup generates `ADMIN_PASSWORD` when it is missing. |
+| `OPEN_MCP_ALLOWED_HOSTS` | *(unset)* | Extra allowed `Host` values. Loopback, `host.docker.internal`, and the Public URL host are allowed automatically. |
+| `OPEN_MCP_INSECURE_OPEN_ADMIN` | *(unset)* | Dangerous last resort. Opens admin with no password only while open admin has never been disabled and no password exists. Saving a password turns it off permanently. |
 | `OPEN_MCP_TRUST_PROXY` | *(unset)* | Set to `1` only behind a trusted reverse proxy. Admin rate limits then use the rightmost `X-Forwarded-For` hop. Leave off for Tailscale Serve and most local proxies, which connect from loopback. |
 | `OPEN_MCP_ADMIN_LOGIN_MAX_FAILURES` | `10` | Failed admin password/token attempts allowed per client IP in the window |
 | `OPEN_MCP_ADMIN_LOGIN_GLOBAL_MAX_FAILURES` | `30` | Failed admin password/token attempts allowed across all IPs in the window. Then login, OAuth authorize, and invalid admin credentials return 429 with `Retry-After`. A valid session cookie or `ADMIN_TOKEN` still works during that lockout. |
@@ -130,7 +131,7 @@ Keep the new module's public name distinct from `open-mcp` and from Board.
 
 ## Security
 
-Admin login, OAuth authorize, and invalid admin tokens are rate-limited. During a lockout, `POST /api/auth/login` returns 429 even if the password is correct, so the endpoint is not a password oracle. An already-logged-in session cookie or a valid `ADMIN_TOKEN` keeps working and is the recovery path. Agents continue to use `omcp_` API keys on `/mcp`.
+Admin login, setup-code attempts, OAuth authorize, and invalid admin tokens are rate-limited. During a lockout, `POST /api/auth/login` returns 429 even if the password is correct, so the endpoint is not a password oracle. An already-logged-in session cookie or a valid `ADMIN_TOKEN` keeps working. Browser mutations require a matching `Origin`. A `Host` outside the allowlist returns 400. Sessions are stored on the server and expire after 14 days. Set or change the UI password from the Board; the hash is Argon2id. If the Board is locked, a local request may set the password, and a phone uses `pnpm run admin:setup-code`. `pnpm run admin:recover` clears the UI hash and signs out every session. Recovery does not turn open admin back on. Agents continue to use `omcp_` API keys on `/mcp`.
 
 ## Upgrading
 

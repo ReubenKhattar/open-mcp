@@ -26,6 +26,7 @@ export interface McpHandlerOptions {
   publicOrigin?: string;
   staticToken?: string;
   allowQueryToken?: boolean;
+  trustProxy?: boolean;
 }
 
 function rpcResult(id: JsonRpcId, result: unknown) {
@@ -124,7 +125,7 @@ export function createMcpHttpHandler(options: McpHandlerOptions) {
   }
 
   function unauthorizedResponse(request: Request): Response {
-    const origin = publicOriginFromRequest(request, options.publicOrigin);
+    const origin = publicOriginFromRequest(request, options.publicOrigin, Boolean(options.trustProxy));
     return encodeResponse({ error: "unauthorized" }, request, 401, {
       "WWW-Authenticate": `Bearer realm="open-mcp", resource_metadata="${origin}/.well-known/oauth-protected-resource"`,
     });
