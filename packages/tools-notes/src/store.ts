@@ -3404,6 +3404,8 @@ export class NotesStore {
       members,
       notes: notes.map((n): ExportedBoardNote => ({
         id: n.id,
+        spaceId: n.spaceId,
+        spaceSlug: n.spaceSlug,
         title: n.title,
         body: n.body,
         project: n.project,

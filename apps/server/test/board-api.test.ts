@@ -86,6 +86,45 @@ describe("board admin REST API", () => {
     expect((reopened.body.note as { claimedBy: string }).claimedBy).toBe("");
   });
 
+  it("includes spaceId and spaceSlug on trash, restore, bulk, copy, and export payloads", async () => {
+    const created = await json("/api/board", {
+      method: "POST",
+      body: JSON.stringify({ title: "Space payload card", kind: "task", body: "payload" }),
+    });
+    const id = (created.body.note as { id: string }).id;
+
+    const trashed = await json(`/api/board/${id}/trash`, { method: "POST", body: "{}" });
+    expect(trashed.body.note).toMatchObject({ spaceId: "spc_default", spaceSlug: "default" });
+
+    const restored = await json(`/api/board/${id}/restore`, { method: "POST", body: "{}" });
+    expect(restored.body.note).toMatchObject({ spaceId: "spc_default", spaceSlug: "default" });
+
+    const bulk = await json("/api/board/bulk", {
+      method: "POST",
+      body: JSON.stringify({ ids: [id], status: "done" }),
+    });
+    expect((bulk.body.notes as { spaceId: string; spaceSlug: string }[])[0]).toMatchObject({
+      spaceId: "spc_default",
+      spaceSlug: "default",
+    });
+
+    const exported = await json("/api/board/export");
+    const exportedNote = (exported.body.notes as { id: string; spaceId: string; spaceSlug: string }[]).find((note) => note.id === id);
+    expect(exportedNote).toMatchObject({ spaceId: "spc_default", spaceSlug: "default" });
+
+    const space = await json("/api/spaces", {
+      method: "POST",
+      body: JSON.stringify({ name: "Copy Target", slug: "copy-target" }),
+    });
+    const targetId = (space.body.space as { id: string }).id;
+    const copied = await json(`/api/board/${id}/copy`, {
+      method: "POST",
+      body: JSON.stringify({ target_space_id: targetId }),
+    });
+    expect(copied.res.status).toBe(201);
+    expect(copied.body.note).toMatchObject({ spaceId: targetId, spaceSlug: "copy-target" });
+  });
+
   it("saves interactive checklist body updates", async () => {
     const listed = await json("/api/board");
     const notes = listed.body.notes as { id: string; title: string; body: string }[];

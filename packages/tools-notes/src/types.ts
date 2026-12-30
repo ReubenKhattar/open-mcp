@@ -311,6 +311,8 @@ export interface MemberWebhookPayload {
 
 export interface ExportedBoardNote {
   id: string;
+  spaceId: string;
+  spaceSlug: string;
   title: string;
   body: string;
   project: string;

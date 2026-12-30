@@ -156,6 +156,7 @@ export function isBoardWideApiPath(path: string): boolean {
     path.startsWith("/api/sessions") ||
     path === "/api/allowed-hosts" ||
     path.startsWith("/api/allowed-hosts/") ||
-    path === "/api/public-url"
+    path === "/api/public-url" ||
+    path === "/api/webhooks/revoke-grandfathered-lan-http"
   );
 }

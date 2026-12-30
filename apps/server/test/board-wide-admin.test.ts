@@ -33,7 +33,12 @@ describe("install-wide admin routes", () => {
     expect(isBoardWideApiPath("/api/allowed-hosts")).toBe(true);
     expect(isBoardWideApiPath("/api/public-url")).toBe(true);
     expect(isBoardWideApiPath("/api/settings")).toBe(true);
+    expect(isBoardWideApiPath("/api/spaces")).toBe(true);
+    expect(isBoardWideApiPath("/api/sessions")).toBe(true);
+    expect(isBoardWideApiPath("/api/first-run")).toBe(true);
+    expect(isBoardWideApiPath("/api/webhooks/revoke-grandfathered-lan-http")).toBe(true);
     expect(isBoardWideApiPath("/api/directory")).toBe(false);
+    expect(isBoardWideApiPath("/api/board/reset")).toBe(false);
   });
 
   it("lets an admin read and write allowed hosts and Public URL with no Space header", async () => {
@@ -71,5 +76,52 @@ describe("install-wide admin routes", () => {
       headers: withoutSpace(browserHeaders()),
       body: JSON.stringify({ publicUrl: "https://board.tailnet.ts.net", confirmPublicUrl: true }),
     })).status).toBe(401);
+  });
+
+  it("keeps the remaining install-wide routes admin-only, CSRF-protected, and board-wide", async () => {
+    const instance = await start();
+    const reads = ["/api/settings", "/api/spaces", "/api/sessions", "/api/first-run", "/api/allowed-hosts"];
+    for (const path of reads) {
+      expect((await instance.app.request(`http://127.0.0.1:3000${path}`)).status, path).toBe(401);
+      const listed = await instance.app.request(`http://127.0.0.1:3000${path}`, {
+        headers: withoutSpace(adminHeaders()),
+      });
+      expect(listed.status, path).toBe(200);
+    }
+
+    const mutations: { path: string; method: string; body: unknown }[] = [
+      { path: "/api/settings", method: "PATCH", body: { allowLanHttp: false } },
+      { path: "/api/spaces", method: "POST", body: { name: "Audit Space", slug: "audit-space" } },
+      { path: "/api/first-run", method: "PATCH", body: { status: "skipped" } },
+      { path: "/api/webhooks/revoke-grandfathered-lan-http", method: "POST", body: {} },
+      { path: "/api/allowed-hosts", method: "POST", body: { host: "phone.tailnet.ts.net", confirm: true } },
+      { path: "/api/public-url", method: "PATCH", body: { publicUrl: "https://phone.tailnet.ts.net", confirmPublicUrl: true } },
+    ];
+    for (const call of mutations) {
+      const anonymous = await instance.app.request(`http://127.0.0.1:3000${call.path}`, {
+        method: call.method,
+        headers: withoutSpace(browserHeaders()),
+        body: JSON.stringify(call.body),
+      });
+      expect(anonymous.status, `${call.path} anonymous`).toBe(401);
+
+      const noOrigin = await instance.app.request(`http://127.0.0.1:3000${call.path}`, {
+        method: call.method,
+        headers: withoutSpace({
+          "content-type": "application/json",
+          cookie: "omcp_admin=missing",
+        }),
+        body: JSON.stringify(call.body),
+      });
+      expect(noOrigin.status, `${call.path} missing origin`).toBe(403);
+
+      const ok = await instance.app.request(`http://127.0.0.1:3000${call.path}`, {
+        method: call.method,
+        headers: withoutSpace(adminHeaders({ origin: TEST_ORIGIN })),
+        body: JSON.stringify(call.body),
+      });
+      expect(ok.status, `${call.path} admin`).toBeLessThan(400);
+      expect(await ok.clone().json().catch(() => ({}))).not.toMatchObject({ code: "space_required" });
+    }
   });
 });

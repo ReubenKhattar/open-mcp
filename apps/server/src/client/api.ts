@@ -308,6 +308,7 @@ const BOARD_WIDE_PREFIXES = [
   "/api/first-run",
   "/api/allowed-hosts",
   "/api/public-url",
+  "/api/webhooks/revoke-grandfathered-lan-http",
   "/api/health",
   "/api/auth/login",
   "/api/auth/logout",
