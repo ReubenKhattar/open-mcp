@@ -187,6 +187,7 @@ const REST_SCOPES: Record<string, RequiredScope> = {
 };
 
 const MCP_SCOPES: Record<string, RequiredScope> = {
+  echo_text: "write",
   list_directory: "read",
   list_groups: "read",
   list_group_members: "read",

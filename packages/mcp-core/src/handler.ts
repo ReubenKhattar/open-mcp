@@ -237,12 +237,11 @@ export function createMcpHttpHandler(options: McpHandlerOptions) {
         if (identity.kind === "admin" && !spaceArg) {
           return rpcError(id, -32602, "Space required.", { code: "space_required" });
         }
-        const ownSpace = identity.spaceId || DEFAULT_SPACE_ID;
-        if (identity.kind !== "admin" && spaceArg && spaceArg !== ownSpace && !(ownSpace === DEFAULT_SPACE_ID && spaceArg === "default")) {
+        const boundSpace = identity.kind === "admin" ? spaceArg : identity.spaceId || DEFAULT_SPACE_ID;
+        if (identity.kind !== "admin" && spaceArg && !spaceArgMatches(boundSpace, spaceArg)) {
           return rpcError(id, MCP_NOT_FOUND, "Not found.");
         }
-        const spaceId = identity.kind === "admin" ? spaceArg : ownSpace;
-        const result = await runWithSpace(spaceId, () =>
+        const result = await runWithSpace(boundSpace, () =>
           options.registry.callTool(toolName, args, { identity, request }),
         );
         if (result.rpcCode) {
