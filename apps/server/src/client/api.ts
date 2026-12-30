@@ -8,6 +8,12 @@ export interface AppConfig {
   authenticated: boolean;
   adminLocked?: boolean;
   insecureOpenAdmin?: boolean;
+  hasUiPassword?: boolean;
+  passwordConfigured?: boolean;
+  openAdminDisabled?: boolean;
+  localRequest?: boolean;
+  setupCodeRequired?: boolean;
+  canSetPassword?: boolean;
   defaultProject: string;
   toolCount: number;
   modules: { name: string; version: string; description: string; toolCount: number }[];

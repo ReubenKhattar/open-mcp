@@ -321,6 +321,9 @@ async function main() {
         mirrorDir: process.env.OPEN_MCP_BACKUP_MIRROR_DIR || fileEnv.OPEN_MCP_BACKUP_MIRROR_DIR,
       });
 
+      const adminStore = new coreMod.AdminStore(db);
+      await coreMod.registerAllowedHostFromUrl(adminStore, effectiveBaseUrl);
+
       notesStore = new notesMod.NotesStore(db, { hookSecret: effectiveHookKey });
       const ownerMember = await notesStore.ensureOwnerMember({
         name: owner.trim() || "Owner",
@@ -399,8 +402,9 @@ async function main() {
       console.log(`Health check    : ${effectiveBaseUrl}/api/health`);
       console.log(`MCP endpoint    : ${mcpUrl}`);
       console.log("Bind default    : HOST=127.0.0.1 (set HOST=0.0.0.0 for LAN/Docker; ADMIN_PASSWORD is always required for the UI)");
-      console.log("Admin UI        : sign in with ADMIN_PASSWORD from the env file. Agents use the omcp_ API key on /mcp.");
+      console.log("Admin UI        : sign in with ADMIN_PASSWORD, or set a UI password from a local request. Phone setup uses pnpm run admin:setup-code. Recovery is pnpm run admin:recover. Agents use the omcp_ API key on /mcp.");
       console.log("Spaces          : existing data lives in the default Space (spc_default). Add Space stays disabled until the v2 screens land.");
+      console.log(`Allowed host    : registered ${effectiveBaseUrl} for Board, plus loopback and host.docker.internal.`);
       console.log("Trust proxy     : leave OPEN_MCP_TRUST_PROXY off unless a trusted reverse proxy sets X-Forwarded-For. Tailscale Serve and most local proxies connect from loopback.");
       console.log(`API key label   : ${key.label}`);
       console.log(`API key (once)  : ${token}`);

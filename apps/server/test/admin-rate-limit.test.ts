@@ -1,12 +1,12 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createDbClient } from "@open-mcp/core";
 import { createOpenMcpApp, type OpenMcpAppInstance } from "../src/server/app.js";
-import { TEST_ADMIN_PASSWORD } from "./admin-auth.js";
+import { TEST_ADMIN_PASSWORD, browserHeaders } from "./admin-auth.js";
 
 async function failedLogin(instance: OpenMcpAppInstance, headers: Record<string, string> = {}) {
   return instance.app.request("http://127.0.0.1:3000/api/auth/login", {
     method: "POST",
-    headers: { "content-type": "application/json", ...headers },
+    headers: browserHeaders(headers),
     body: JSON.stringify({ password: "wrong-password" }),
   });
 }
@@ -75,7 +75,7 @@ describe("admin login rate limits", () => {
 
     const ok = await trust.app.request("http://127.0.0.1:3000/api/auth/login", {
       method: "POST",
-      headers: { "content-type": "application/json", "x-forwarded-for": "203.0.113.11" },
+      headers: browserHeaders({ "x-forwarded-for": "203.0.113.11" }),
       body: JSON.stringify({ password: TEST_ADMIN_PASSWORD }),
     });
     expect(ok.status).toBe(200);
@@ -107,14 +107,14 @@ describe("admin login rate limits", () => {
       for (let i = 0; i < 2; i += 1) {
         const res = await oauthApp.app.request("http://127.0.0.1:3000/oauth/authorize", {
           method: "POST",
-          headers: { "content-type": "application/json", "x-forwarded-for": `192.0.2.${i}` },
+          headers: browserHeaders({ "x-forwarded-for": `192.0.2.${i}` }),
           body: JSON.stringify({ password: "wrong-password" }),
         });
         expect(res.status).toBe(401);
       }
       const limited = await oauthApp.app.request("http://127.0.0.1:3000/oauth/authorize", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: browserHeaders(),
         body: JSON.stringify({ password: "wrong-password" }),
       });
       expect(limited.status).toBe(429);
@@ -162,7 +162,7 @@ describe("admin login rate limits", () => {
     try {
       const login = await app.app.request("http://127.0.0.1:3000/api/auth/login", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: browserHeaders(),
         body: JSON.stringify({ password: TEST_ADMIN_PASSWORD }),
       });
       expect(login.status).toBe(200);
@@ -190,7 +190,7 @@ describe("admin login rate limits", () => {
 
       const correctLogin = await app.app.request("http://127.0.0.1:3000/api/auth/login", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: browserHeaders(),
         body: JSON.stringify({ password: TEST_ADMIN_PASSWORD }),
       });
       expect(correctLogin.status).toBe(429);
