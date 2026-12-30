@@ -26,7 +26,11 @@ describe("POST /api/board/reset", () => {
     const instance = await start();
     const missingSpace = await instance.app.request("http://127.0.0.1/api/board/reset", {
       method: "POST",
-      headers: adminHeaders(),
+      headers: (() => {
+        const headers = adminHeaders();
+        delete headers["X-Open-MCP-Space"];
+        return headers;
+      })(),
       body: JSON.stringify({ scope: "space", confirm: "Default" }),
     });
     expect(missingSpace.status).toBe(400);
@@ -69,7 +73,7 @@ describe("POST /api/board/reset", () => {
       body: JSON.stringify({ scope: "space", confirm: "Default" }),
     });
     expect(reset.status).toBe(200);
-    const listed = await instance.app.request("http://127.0.0.1/api/board", { headers: adminHeaders() });
+    const listed = await instance.app.request("http://127.0.0.1/api/board", { headers: adminHeaders({ "x-open-mcp-space": "spc_default" }) });
     const body = await listed.json() as { notes: { title: string }[] };
     expect(body.notes.some((note) => note.title === "Reset me")).toBe(false);
 

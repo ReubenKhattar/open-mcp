@@ -79,6 +79,8 @@ export interface MemberDeletePreview {
 
 export interface BoardNote {
   id: string;
+  spaceId: string;
+  spaceSlug: string;
   title: string;
   body: string;
   project: string;

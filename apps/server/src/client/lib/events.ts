@@ -3,6 +3,8 @@ import { SPACE_HEADER } from "./space";
 export interface LiveEvent {
   type: string;
   recordId?: string;
+  spaceId?: string;
+  spaceSlug?: string;
   at?: string;
 }
 

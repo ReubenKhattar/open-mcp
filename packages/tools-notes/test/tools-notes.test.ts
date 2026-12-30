@@ -216,6 +216,8 @@ describe("@open-mcp/tools-notes", () => {
     const got = await registry.callTool("get_note", { id }, ctxBotA);
     expect(got.text).toContain("Added section 3.");
     expect(got.text).toContain("Engineering");
+    expect(got.text).toContain("space_id: spc_default");
+    expect(got.text).toContain("space_slug: default");
 
     const readRes = await registry.callTool("read_note", { name: "Architecture Plan" }, ctxBotA);
     expect(readRes.text).toContain("Architecture Plan");

@@ -89,6 +89,8 @@ export interface ActorRef {
 
 export interface BoardNote {
   id: string;
+  spaceId: string;
+  spaceSlug: string;
   title: string;
   body: string;
   project: string;
@@ -157,6 +159,7 @@ export interface ChangeEvent {
   type: ChangeTopic;
   recordId?: string;
   spaceId: string;
+  spaceSlug: string;
   at: string;
 }
 

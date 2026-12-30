@@ -69,12 +69,17 @@ describe("Space isolation", () => {
     return { res, body };
   }
 
-  it("keeps the current UI working when the Space header is omitted", async () => {
-    const listed = await json("/api/board");
-    expect(listed.res.status).toBe(200);
-    const notes = listed.body.notes as { id: string; title: string }[];
+  it("requires X-Open-MCP-Space on Space-scoped record lists", async () => {
+    const listed = await json("/api/board", { headers: { "X-Open-MCP-Space": "" } });
+    expect(listed.res.status).toBe(400);
+    expect(listed.body).toMatchObject({ code: "space_required" });
+    const scoped = await json("/api/board", { space: "spc_default" });
+    expect(scoped.res.status).toBe(200);
+    const notes = scoped.body.notes as { id: string; title: string; spaceId: string; spaceSlug: string }[];
     expect(notes.some((note) => note.id === defaultNoteId)).toBe(true);
     expect(notes.some((note) => note.id === workNoteId)).toBe(false);
+    expect(notes.find((note) => note.id === defaultNoteId)?.spaceId).toBe("spc_default");
+    expect(notes.find((note) => note.id === defaultNoteId)?.spaceSlug).toBe("default");
   });
 
   it("cross-Space record id returns 404 not_found", async () => {
@@ -147,6 +152,7 @@ describe("Space isolation", () => {
     await reader!.cancel();
     expect(buffer.includes("Default SSE")).toBe(false);
     expect(buffer.includes("event: hello") || buffer.includes("hello")).toBe(true);
+    expect(buffer.includes("\"spaceId\":\"spc_work\"") || buffer.includes("\"spaceSlug\":\"work\"")).toBe(true);
   });
 
   it("binds MCP_TOKEN to one Space and rejects a different space argument", async () => {
@@ -168,12 +174,12 @@ describe("Space isolation", () => {
     expect(body.error?.message).toBe("Not found.");
   });
 
-  it("keeps Add Space disabled", async () => {
+  it("creates a Space from Add Space", async () => {
     const created = await json("/api/spaces", {
       method: "POST",
       body: JSON.stringify({ name: "Nope", slug: "nope" }),
     });
-    expect(created.res.status).toBe(403);
-    expect(created.body.code).toBe("add_space_disabled");
+    expect(created.res.status).toBe(201);
+    expect((created.body.space as { slug: string }).slug).toBe("nope");
   });
 });

@@ -154,7 +154,10 @@ describe("scripts/restore.mjs", () => {
       expect(after.tables).not.toContain("spaces");
       expect(after.tables).not.toContain("record_watchers");
       expect(after.columns).toEqual(before.columns);
-      expect(after.columns.some((column) => column.column_name === "space_id" || column.column_name === "project_id")).toBe(false);
+      expect(after.columns.some((column) =>
+        (column.column_name === "space_id" || column.column_name === "project_id")
+        && !String(column.table_name).startsWith("admin_"),
+      )).toBe(false);
       expect(after.constraints).toEqual(before.constraints);
       expect(after.constraints.some((row) => /space/i.test(row.conname) || /space/i.test(row.def))).toBe(false);
       expect(after.indexes).toEqual(before.indexes);

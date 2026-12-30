@@ -21,7 +21,7 @@ import {
   seedIsolatedSpaces,
 } from "./spaces-fixture.js";
 
-type SpaceIdRequired = ChangeEvent extends { spaceId: string } ? true : false;
+type SpaceIdRequired = ChangeEvent extends { spaceId: string; spaceSlug: string } ? true : false;
 const spaceIdRequired: SpaceIdRequired = true;
 
 const HOOK = "unit-test-secret-encryption-key-2026";

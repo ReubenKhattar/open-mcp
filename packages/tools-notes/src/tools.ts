@@ -67,13 +67,15 @@ function lineFor(note: BoardNote): string {
   const watch = note.watchers.length ? `\n  watch_list: ${note.watchers.map((m) => m.handle).join(", ")}` : "";
   const claimed = note.claimedBy ? `\n  claimed_by: ${note.claimedBy}` : "";
   const status = note.kind === "note" && !note.status ? "" : `\n  status: ${note.status || "open"}`;
-  return `- ${titleOf(note)}\n  id: ${note.id}\n  project: ${note.project || "Unsorted"}\n  folder: ${note.folder || "Notes"}\n  source: ${note.source || "Unknown"}${caller ? `\n  caller: ${caller}` : ""}${assigned ? `\n  assigned_to: ${assigned}` : ""}${who}${status}${claimed}${watch}${tags}\n  updated: ${note.updatedAt}\n  preview: ${snippet(note.body) || "Empty"}`;
+  return `- ${titleOf(note)}\n  id: ${note.id}\n  space_id: ${note.spaceId}\n  space_slug: ${note.spaceSlug}\n  project: ${note.project || "Unsorted"}\n  folder: ${note.folder || "Notes"}\n  source: ${note.source || "Unknown"}${caller ? `\n  caller: ${caller}` : ""}${assigned ? `\n  assigned_to: ${assigned}` : ""}${who}${status}${claimed}${watch}${tags}\n  updated: ${note.updatedAt}\n  preview: ${snippet(note.body) || "Empty"}`;
 }
 
 function formatFullNote(note: BoardNote): string {
   const lines = [
     `# ${titleOf(note)}`,
     `id: ${note.id}`,
+    `space_id: ${note.spaceId}`,
+    `space_slug: ${note.spaceSlug}`,
     `project: ${note.project || "Unsorted"}`,
     `folder: ${note.folder || "Notes"}`,
     `kind: ${note.kind}`,
@@ -554,7 +556,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     {
       name: "list_notes",
       description:
-        "List notes newest first. Skips trash unless include_trashed is true. Pass 'for' to list only open handoffs/tasks assigned to that group.",
+        "List notes newest first. Skips trash unless include_trashed is true. Pass 'for' to list only open handoffs/tasks assigned to that group. Each note includes spaceId and spaceSlug.",
       inputSchema: schema({
         project: str,
         folder: str,
@@ -632,7 +634,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     // 13. get_note
     {
       name: "get_note",
-      description: "Read one note by id, including metadata and tags.",
+      description: "Read one note by id, including metadata, tags, spaceId, and spaceSlug.",
       inputSchema: schema({ id: str }, ["id"]),
       async handler(args): Promise<McpToolResult> {
         const id = need(args, "id", 120);

@@ -33,7 +33,7 @@ export async function adminJson(baseURL: string, path: string, init?: RequestIni
   const cookie = await loginAdmin(baseURL);
   const res = await fetch(`${baseURL}${path}`, {
     ...init,
-    headers: { "content-type": "application/json", cookie, origin: baseURL, ...(init?.headers ?? {}) },
+    headers: { "content-type": "application/json", cookie, origin: baseURL, "X-Open-MCP-Space": "spc_default", ...(init?.headers ?? {}) },
   });
   return { res, body: await res.json() };
 }

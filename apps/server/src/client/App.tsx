@@ -732,7 +732,10 @@ export function App() {
               onSearch={(value) => setFilters((prev) => ({ ...prev, search: value }))}
               onFilters={setFilters}
               onViewMode={setViewMode}
-              onOpen={(id) => navigate({ ...route, area: "work", recordId: id })}
+              onOpen={(id) => {
+                const note = notes.find((item) => item.id === id);
+                navigate({ ...route, area: "work", recordId: id, spaceSlug: note?.spaceSlug || route.spaceSlug });
+              }}
               onSelectedIds={setSelectedIds}
               onSelectMode={setSelectMode}
               onBulk={async (action) => {
@@ -850,7 +853,10 @@ export function App() {
           onPatch={patchNote}
           onTrash={trashNote}
           onRestore={restoreNote}
-          onOpen={(id) => navigate({ ...route, recordId: id })}
+          onOpen={(id) => {
+            const note = notes.find((item) => item.id === id);
+            navigate({ ...route, recordId: id, spaceSlug: note?.spaceSlug || route.spaceSlug });
+          }}
           onFilter={(patch) => {
             setFilters((prev) => ({ ...prev, ...patch, slice: "" }));
             selectArea("work");
@@ -881,7 +887,10 @@ export function App() {
             onPatch={patchNote}
             onTrash={trashNote}
             onRestore={restoreNote}
-            onOpen={(id) => navigate({ ...route, recordId: id })}
+            onOpen={(id) => {
+            const note = notes.find((item) => item.id === id);
+            navigate({ ...route, recordId: id, spaceSlug: note?.spaceSlug || route.spaceSlug });
+          }}
             onFilter={(patch) => {
               setFilters((prev) => ({ ...prev, ...patch, slice: "" }));
               selectArea("work");

@@ -140,7 +140,7 @@ export async function createOpenMcpApp(
     globalWebhookUrl: config.globalWebhookUrl,
     allowLanHttp: config.allowLanHttp,
     revokeGrandfatheredLanHttp: config.revokeGrandfatheredLanHttp,
-    onChange: (event) => bus.emit(event.type, event.recordId, event.spaceId),
+    onChange: (event) => bus.emit(event.type, event.recordId, event.spaceId, event.spaceSlug),
   });
   const membersBeforeSeed = await notesStore.listMembers();
   const notesBeforeSeed = await notesStore.listAllNotes(true);

@@ -204,6 +204,12 @@ export function RecordDrawer({
             />
           )}
           <div className="drawer-meta">
+            {note.spaceSlug ? (
+              <div className="meta-block">
+                <label>Space</label>
+                <p>{note.spaceSlug}</p>
+              </div>
+            ) : null}
             <div className="meta-block">
               <label>Status</label>
               <select

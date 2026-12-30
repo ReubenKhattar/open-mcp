@@ -80,6 +80,7 @@ import {
 
 type NoteRow = {
   id: string;
+  space_id?: string | null;
   title: string;
   body: string;
   project: string;
@@ -296,6 +297,8 @@ function toNote(row: NoteRow, members: Map<string, DirectoryMember> = new Map())
     .filter((item): item is MemberSummary => Boolean(item));
   return {
     id: row.id,
+    spaceId: row.space_id || currentSpaceId(),
+    spaceSlug: "",
     title: row.title ?? "",
     body: row.body ?? "",
     project: row.project ?? "",
@@ -620,16 +623,42 @@ export class NotesStore {
   }
 
   emitChange(type: ChangeTopic, recordId?: string): void {
+    const spaceId = currentSpaceId();
     this.onChange?.({
       type,
       ...(recordId ? { recordId } : {}),
-      spaceId: currentSpaceId(),
+      spaceId,
+      spaceSlug: this.spaceSlugs.get(spaceId) ?? "",
       at: new Date().toISOString(),
     });
+    if (!this.spaceSlugs.has(spaceId)) {
+      void this.slugForSpace(spaceId);
+    }
   }
+
+  private readonly spaceSlugs = new Map<string, string>();
 
   private spaceId(): string {
     return currentSpaceId();
+  }
+
+  private async slugForSpace(spaceId: string): Promise<string> {
+    const cached = this.spaceSlugs.get(spaceId);
+    if (cached) return cached;
+    const space = await resolveSpaceRef(this.db, spaceId);
+    const slug = space?.slug ?? "";
+    if (slug) this.spaceSlugs.set(spaceId, slug);
+    return slug;
+  }
+
+  private async attachSpaceFields(notes: BoardNote[]): Promise<BoardNote[]> {
+    const ids = [...new Set(notes.map((note) => note.spaceId).filter(Boolean))];
+    await Promise.all(ids.map((id) => this.slugForSpace(id)));
+    for (const note of notes) {
+      if (!note.spaceId) note.spaceId = this.spaceId();
+      note.spaceSlug = this.spaceSlugs.get(note.spaceId) ?? "";
+    }
+    return notes;
   }
 
   private scopedSpace(): string | null {
@@ -722,13 +751,13 @@ export class NotesStore {
   }
 
   private async hydrate(row: NoteRow): Promise<BoardNote> {
-    const [note] = await this.attachGraph([toNote(row, await this.memberMap())]);
+    const [note] = await this.attachSpaceFields(await this.attachGraph([toNote(row, await this.memberMap())]));
     return note;
   }
 
   private async hydrateMany(rows: NoteRow[]): Promise<BoardNote[]> {
     const members = await this.memberMap();
-    return this.attachGraph(rows.map((row) => toNote(row, members)));
+    return this.attachSpaceFields(await this.attachGraph(rows.map((row) => toNote(row, members))));
   }
 
   private async attachGraph(notes: BoardNote[]): Promise<BoardNote[]> {
