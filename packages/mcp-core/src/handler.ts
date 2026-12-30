@@ -254,18 +254,24 @@ export function createMcpHttpHandler(options: McpHandlerOptions) {
         if (result.isError && /not found|no matching|foreign key|violates foreign key/i.test(result.text)) {
           return rpcError(id, -32004, "Not found.");
         }
+        if (result.isError && /duplicate key|unique constraint|23505|already exists/i.test(result.text)) {
+          result.text = "record id already exists";
+        }
 
         if (identity.kind === "api_key") {
-          await options.keyStore.logEvent({
-            keyId: identity.id,
-            keyLabel: identity.label,
-            kind: "tool_call",
-            tool: toolName,
-            ok: !result.isError,
-            error: result.isError ? result.text.slice(0, 300) : "",
-            target: result.target ?? "",
-            actor: identity.label,
-          }).catch(() => undefined);
+          await runWithSpace(boundSpace, () =>
+            options.keyStore.logEvent({
+              keyId: identity.id,
+              keyLabel: identity.label,
+              kind: "tool_call",
+              tool: toolName,
+              ok: !result.isError,
+              error: result.isError ? result.text.slice(0, 300) : "",
+              target: result.target ?? "",
+              actor: identity.label,
+              spaceId: boundSpace,
+            }),
+          ).catch(() => undefined);
         }
 
         return rpcResult(id, {
