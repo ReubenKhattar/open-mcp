@@ -1,4 +1,5 @@
 import { useEffect, useRef, type ReactNode } from "react";
+import { confirmDiscardUnsaved } from "../../lib/dirty-close";
 
 export function Sheet({
   title,
@@ -39,7 +40,7 @@ export function Sheet({
   }, []);
 
   function requestClose() {
-    if (dirty && !window.confirm("Discard unsaved changes?")) return;
+    if (!confirmDiscardUnsaved(Boolean(dirty))) return;
     onClose();
   }
 

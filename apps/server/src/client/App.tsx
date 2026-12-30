@@ -34,6 +34,7 @@ import {
   type AreaId,
   type WorkView,
 } from "./lib/routes";
+import { confirmDiscardUnsaved } from "./lib/dirty-close";
 import { clearClientSession } from "./lib/session-cleanup";
 import {
   DEFAULT_SPACE_ID,
@@ -100,6 +101,8 @@ export function App() {
   const [movedNote, setMovedNote] = useState(false);
   const [spaceSheet, setSpaceSheet] = useState(false);
   const [recordDirty, setRecordDirty] = useState(false);
+  const recordDirtyRef = useRef(false);
+  const routeRef = useRef<AppRoute | null>(null);
   const [passwordSheet, setPasswordSheet] = useState(false);
   const [firstRunIncomplete, setFirstRunIncomplete] = useState(false);
   const [firstRunReady, setFirstRunReady] = useState(false);
@@ -112,8 +115,25 @@ export function App() {
   const currentSpace = spaces.find((space) => space.id === spaceId || space.slug === spaceId) ?? spaces[0];
   const showSwitcher = spaces.length > 1;
   const selected = notes.find((note) => note.id === route.recordId) ?? (openedRecord?.id === route.recordId ? openedRecord : null);
+  routeRef.current = route;
+
+  function markRecordDirty(dirty: boolean) {
+    recordDirtyRef.current = dirty;
+    setRecordDirty(dirty);
+  }
+
+  function allowLeavingRecord(nextRecordId: string | null): boolean {
+    const currentId = routeRef.current?.recordId ?? null;
+    if (!currentId || nextRecordId === currentId) return true;
+    if (!confirmDiscardUnsaved(recordDirtyRef.current)) return false;
+    recordDirtyRef.current = false;
+    setRecordDirty(false);
+    return true;
+  }
 
   function navigate(next: AppRoute, mode: "push" | "replace" = "push") {
+    if (!allowLeavingRecord(next.recordId)) return;
+    routeRef.current = next;
     setRoute(next);
     writeRoute(next, mode);
   }
@@ -284,6 +304,11 @@ export function App() {
     void loadConfig();
     const onHash = () => {
       const applied = applyHashRedirect(firstRunIncompleteRef.current);
+      if (!allowLeavingRecord(applied.route.recordId)) {
+        if (routeRef.current) writeRoute(routeRef.current, "replace");
+        return;
+      }
+      routeRef.current = applied.route;
       setRoute(applied.route);
       if (applied.movedNote && localStorage.getItem(MOVED_NOTE_KEY) !== "1") setMovedNote(true);
     };
@@ -925,6 +950,7 @@ export function App() {
           groups={groups}
           members={members}
           actorId={actingAsId}
+          onDirtyChange={markRecordDirty}
           onClose={() => navigate({ ...route, recordId: null })}
           onPatch={patchNote}
           onTrash={trashNote}
@@ -945,6 +971,7 @@ export function App() {
           title={selected.title}
           dirty={recordDirty}
           onClose={() => {
+            recordDirtyRef.current = false;
             setRecordDirty(false);
             navigate({ ...route, recordId: null });
           }}
@@ -957,7 +984,7 @@ export function App() {
             members={members}
             actorId={actingAsId}
             inline
-            onDirtyChange={setRecordDirty}
+            onDirtyChange={markRecordDirty}
             onClose={() => navigate({ ...route, recordId: null })}
             onPatch={patchNote}
             onTrash={trashNote}
