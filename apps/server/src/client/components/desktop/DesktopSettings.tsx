@@ -7,6 +7,12 @@ import type { SpaceRecord } from "../../lib/space";
 import type { ThemePreference } from "../../lib/theme";
 import { strings } from "../../strings";
 
+function spaceVersion(space: SpaceRecord | null | undefined): number | undefined {
+  if (!space) return undefined;
+  const version = (space as SpaceRecord & { version?: number }).version;
+  return typeof version === "number" ? version : undefined;
+}
+
 interface SessionRow {
   id: string;
   createdAt?: string;
@@ -211,9 +217,12 @@ function SpacesSection({
           className="row"
           onSubmit={(e) => {
             e.preventDefault();
-            void apiFetch(`/api/spaces/${renameId}`, { method: "PATCH", body: JSON.stringify({ name: renameName }) })
+            void apiFetch(`/api/spaces/${renameId}`, { method: "PATCH", headers: versionHeaders(spaceVersion(spaces.find((space) => space.id === renameId))), body: JSON.stringify({ name: renameName }) })
               .then(() => { setRenameId(""); return onChanged(); })
-              .catch((err) => onError(errorMessage(err, "Could not rename Space")));
+              .catch((err) => {
+                if (err instanceof ApiError && err.status === 409) void onChanged();
+                onError(errorMessage(err, "Could not rename Space"));
+              });
           }}
         >
           <input value={renameName} onChange={(e) => setRenameName(e.target.value)} aria-label="Rename Space" />
@@ -230,9 +239,12 @@ function SpacesSection({
             disabled={deleteTyped !== deleting.name}
             onClick={() => {
               void apiFetch(`/api/spaces/${deleting.id}/delete-preview`)
-                .then(() => apiFetch(`/api/spaces/${deleting.id}`, { method: "DELETE", body: JSON.stringify({ confirm: deleteTyped }) }))
+                .then(() => apiFetch(`/api/spaces/${deleting.id}`, { method: "DELETE", headers: versionHeaders(spaceVersion(deleting)), body: JSON.stringify({ confirm: deleteTyped }) }))
                 .then(() => { setDeleteId(""); return onChanged(); })
-                .catch((err) => onError(errorMessage(err, "Could not delete Space")));
+                .catch((err) => {
+                  if (err instanceof ApiError && err.status === 409) void onChanged();
+                  onError(errorMessage(err, "Could not delete Space"));
+                });
             }}
           >
             Delete Space
@@ -618,7 +630,10 @@ function HooksSection() {
                 <button type="button" className="secondary sm" onClick={() => void apiFetch(`/api/hooks/${hook.id}/test`, { method: "POST", body: "{}" })}>Test</button>
                 <button type="button" className="danger sm" onClick={() => {
                   if (!window.confirm(`Delete global hook ${hook.name}? Board stops sending events to ${hook.url} and cancels its queued deliveries. Delivery history for this hook stays.`)) return;
-                  void apiFetch(`/api/hooks/${hook.id}`, { method: "DELETE", headers: versionHeaders(hook.version) }).then(load).catch((err) => setError(errorMessage(err, "Delete failed")));
+                  void apiFetch(`/api/hooks/${hook.id}`, { method: "DELETE", headers: versionHeaders(hook.version) }).then(load).catch((err) => {
+                    if (err instanceof ApiError && err.status === 409) void load();
+                    setError(errorMessage(err, "Delete failed"));
+                  });
                 }}>Delete</button>
               </span>
             </li>
