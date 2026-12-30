@@ -286,9 +286,9 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> 
       unauthorizedHandler?.();
     }
     const message =
-      res.status === 409
+      res.status === 409 && data.code !== "restore_conflict"
         ? "This record changed while you were editing."
-        : (data.error as string) || (data.text as string) || `Request failed (${res.status})`;
+        : (typeof data.message === "string" && data.message) || (data.error as string) || (data.text as string) || `Request failed (${res.status})`;
     throw new ApiError(message, res.status, data);
   }
   return data as T;

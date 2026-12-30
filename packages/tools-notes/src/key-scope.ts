@@ -153,6 +153,64 @@ export function redactConflictPayload(
   return walk(value);
 }
 
+export function redactWebhookPayload(
+  payload: unknown,
+  scope: KeyScope | null | undefined,
+  projects: ProjectRecord[],
+  allNotes: BoardNote[],
+): unknown {
+  const redacted = redactConflictPayload(payload, scope, projects, allNotes);
+  if (!scope || !keyIsRestricted(scope) || !isRecord(redacted)) return redacted;
+  const visibleIds = visibleNoteIds(allNotes, scope, projects);
+  const hideRecord = (value: unknown): unknown => {
+    if (!isRecord(value) || typeof value.id !== "string") return value;
+    if (visibleIds.has(value.id)) return value;
+    const note = allNotes.find((item) => item.id === value.id);
+    if (note && noteVisible(note, scope, projects)) return value;
+    return { id: value.id, ...(typeof value.version === "number" ? { version: value.version } : {}) };
+  };
+  const out: Record<string, unknown> = { ...redacted };
+  const recordHidden = (value: unknown): boolean => {
+    if (!isRecord(value) || typeof value.id !== "string") return false;
+    if (visibleIds.has(value.id)) return false;
+    const note = allNotes.find((item) => item.id === value.id);
+    return !(note && noteVisible(note, scope, projects));
+  };
+  if ("record" in out && recordHidden(out.record)) {
+    delete out.comment;
+    delete out.changes;
+    delete out.tags;
+    out.record = hideRecord(out.record);
+  } else if ("record" in out) {
+    out.record = hideRecord(out.record);
+  }
+  if (typeof out.id === "string" && typeof out.title === "string" && !visibleIds.has(out.id)) {
+    return { id: out.id, ...(typeof out.version === "number" ? { version: out.version } : {}) };
+  }
+  if (typeof out.id === "string" && recordHidden({ id: out.id })) {
+    delete out.comment;
+    delete out.changes;
+    delete out.tags;
+    delete out.title;
+    delete out.body;
+  }
+  return out;
+}
+
+export function redactDeliveryPayloadJson(
+  payloadJson: string,
+  scope: KeyScope | null | undefined,
+  projects: ProjectRecord[],
+  allNotes: BoardNote[],
+): string {
+  if (!scope || !keyIsRestricted(scope)) return payloadJson;
+  try {
+    return JSON.stringify(redactWebhookPayload(JSON.parse(payloadJson) as unknown, scope, projects, allNotes));
+  } catch {
+    return payloadJson;
+  }
+}
+
 export function redactVisibleNotes(
   notes: BoardNote[],
   scope: KeyScope | null | undefined,

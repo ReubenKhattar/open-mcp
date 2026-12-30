@@ -132,6 +132,40 @@ try {
     rollbackPreV2: flag("--rollback-pre-v2"),
     migrations: [...core.CORE_MIGRATIONS, ...notes.NOTES_MIGRATIONS],
   });
+  let boardReady = false;
+  try {
+    await db.query("select 1 from note_hooks limit 1");
+    boardReady = true;
+  } catch {
+    boardReady = false;
+  }
+  if (boardReady && !flag("--rollback-pre-v2")) {
+    const notes = await import(pathToFileURL(resolve(ROOT, "packages/tools-notes/dist/index.js")).href);
+    const store = new notes.NotesStore(db, {
+      hookSecret: hookKey,
+      publicUrl: process.env.OPEN_MCP_BASE_URL || envFile.OPEN_MCP_BASE_URL || process.env.OPEN_MCP_PUBLIC_URL || envFile.OPEN_MCP_PUBLIC_URL || process.env.PUBLIC_URL || envFile.PUBLIC_URL || "",
+      globalWebhookUrl: process.env.OPEN_MCP_WEBHOOK_URL || envFile.OPEN_MCP_WEBHOOK_URL || "",
+      startQueueWorker: false,
+    });
+    try {
+      await store.afterBackupRestore();
+    } finally {
+      await store.close();
+    }
+  }
+  if (flag("--rollback-pre-v2")) {
+    await db.query("drop index if exists webhook_deliveries_space_due_idx");
+    await db.query("alter table if exists directory_members drop column if exists webhook_signing_secret_previous_encrypted");
+    await db.query("alter table if exists directory_members drop column if exists webhook_signing_rotated_at");
+    await db.query("alter table if exists directory_members drop column if exists webhook_enabled");
+    await db.query("alter table if exists assignment_groups drop column if exists webhook_signing_secret_previous_enc");
+    await db.query("alter table if exists assignment_groups drop column if exists webhook_signing_rotated_at");
+    await db.query("alter table if exists assignment_groups drop column if exists webhook_enabled");
+    await db.query("alter table if exists note_hooks drop column if exists signing_secret_previous_enc");
+    await db.query("alter table if exists note_hooks drop column if exists signing_rotated_at");
+    await db.query("alter table if exists note_hooks drop column if exists enabled");
+    await db.query("delete from open_mcp_migrations where id = 'notes_0013_webhook_space'");
+  }
   console.log("Restore complete.");
 } finally {
   await db.close();

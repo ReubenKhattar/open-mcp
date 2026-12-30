@@ -13,7 +13,7 @@ import {
 import { parseWatchList, parseWebhookEvents } from "./directory.js";
 import { parseLabelFilters } from "./labels.js";
 import { alreadyShipped, namesPerson, normalizeTags, slugify, titleScore } from "./match.js";
-import type { NotesStore } from "./store.js";
+import { ImportValidationError, type NotesStore } from "./store.js";
 import type { BoardNote, MutationActorInput } from "./types.js";
 import { parseVersionValue, VersionConflictError, VersionRequiredError } from "./versions.js";
 import {
@@ -22,6 +22,7 @@ import {
   assertNoteVisible,
   noteVisible,
   redactConflictPayload,
+  redactDeliveryPayloadJson,
   redactNoteGraph,
   redactVisibleNotes,
   scopeFromIdentity,
@@ -1126,14 +1127,37 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     {
       name: "import_board",
       description:
-        "Import notes from a board export array. Matches by id. Same id and higher incoming version updates the row. Same id and lower incoming version keeps the existing row. Same id, same version, and different content is a conflict and keeps the existing row.",
+        "Import notes from a board export array. Matches by id. Same id and higher incoming version updates the row. Same id and lower incoming version keeps the existing row. Same id, same version, and different content is a conflict and keeps the existing row. Import suppresses per-record webhooks and emits one import.completed event after commit.",
       inputSchema: schema({ notes: { type: "array", items: { type: "object" } } }, ["notes"]),
       async handler(args): Promise<McpToolResult> {
-        const list = Array.isArray(args.notes) ? (args.notes as Record<string, unknown>[]) : [];
-        const result = await store.importBoard(list);
-        return {
-          text: `Import complete: ${result.imported} imported, ${result.updated} updated, ${result.skipped} skipped, ${result.conflicts.length} conflicts.`,
-        };
+        try {
+          const list = Array.isArray(args.notes) ? (args.notes as Record<string, unknown>[]) : [];
+          const result = await store.importBoard(list);
+          return {
+            text: `Import complete: ${result.imported} imported, ${result.updated} updated, ${result.skipped} skipped, ${result.conflicts.length} conflicts.`,
+          };
+        } catch (err) {
+          if (err instanceof ImportValidationError && err.code === "import_member_not_found") {
+            return {
+              text: "Not found.",
+              isError: true,
+              rpcError: { code: -32004, message: "Not found.", data: { code: "not_found" } },
+            };
+          }
+          if (err instanceof ImportValidationError && err.code !== "import_failed") {
+            return {
+              text: err.message,
+              isError: true,
+              rpcError: { code: -32602, message: err.message, data: { code: err.code } },
+            };
+          }
+          console.error("[open-mcp] Import failed:", err);
+          return {
+            text: "import_failed",
+            isError: true,
+            rpcError: { code: -32000, message: "import_failed", data: { code: "import_failed" } },
+          };
+        }
       },
     },
 
@@ -1227,7 +1251,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     // 28. update_group
     {
       name: "update_group",
-      description: "Update an existing assignment group's name, description, or webhook settings. Requires expected_version.",
+      description: "Update an existing assignment group's name, description, or webhook settings. Requires expected_version. A cleared signing secret stays cleared on later edits. Setting a URL on a group that had none turns the webhook on unless webhook_enabled is false.",
       inputSchema: schema(
         {
           id: { ...str, description: "Group id, name, or slug." },
@@ -1237,6 +1261,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
           webhook_bearer: str,
           webhook_signing_secret: str,
           generate_signing_secret: { type: "boolean" },
+          webhook_enabled: { type: "boolean", description: "Turn the group webhook on or off. Setting a URL on a group that had none turns it on unless this is false." },
           webhook_labels: { type: "array", items: str },
           expected_version: { type: "integer" },
         },
@@ -1254,6 +1279,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
           ...(args.webhook_bearer !== undefined ? { webhookBearer: cut(args.webhook_bearer, 500) } : {}),
           ...(args.webhook_signing_secret !== undefined ? { webhookSigningSecret: cut(args.webhook_signing_secret, 500) } : {}),
           ...(args.generate_signing_secret === true ? { generateSigningSecret: true } : {}),
+          ...(args.webhook_enabled !== undefined ? { webhookEnabled: args.webhook_enabled === true } : {}),
           ...(args.webhook_labels !== undefined ? { webhookLabels: parseLabelFilters(args.webhook_labels, { strict: true }).entries } : {}),
         });
         return {
@@ -1350,7 +1376,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     {
       name: "create_directory_member",
       description:
-        "Onboard a Directory user or bot in one step: name, handle, kind, role, webhook URL, Bearer secret, optional HMAC signing secret, label subscriptions, and event preferences. Creating a new handle needs no version. Upserting an existing handle requires expected_version. Secrets are encrypted at rest and never returned except a generated signing secret shown once.",
+        "Onboard a Directory user or bot in one step: name, handle, kind, role, webhook URL, Bearer secret, HMAC signing secret, label subscriptions, and event preferences. A new webhook URL generates an HMAC secret by default and returns it once. Signed payloads include space_id, slug, and record_url. Creating a new handle needs no version. Upserting an existing handle requires expected_version. Secrets are encrypted at rest and never returned except a generated signing secret shown once.",
       inputSchema: schema(
         {
           name: str,
@@ -1406,7 +1432,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     // 34. update_directory_member
     {
       name: "update_directory_member",
-      description: "Update a Directory member's name, handle, kind, role, webhook URL, Bearer secret, signing secret, label subscriptions, or event preferences. Requires expected_version. Secrets are never returned except a generated signing secret shown once.",
+      description: "Update a Directory member's name, handle, kind, role, webhook URL, Bearer secret, signing secret, webhook_enabled, label subscriptions, or event preferences. Requires expected_version. generate_signing_secret rotates the HMAC secret: for 24 hours Board sends X-Open-MCP-Signature for the new secret and X-Open-MCP-Signature-Previous for the old secret, both sha256=<hex>. A cleared signing secret stays cleared on later edits. Setting a URL on a member that had none turns the webhook on unless webhook_enabled is false. Disabling or clearing the webhook cancels queued deliveries. Secrets are never returned except a generated signing secret shown once.",
       inputSchema: schema(
         {
           id: { ...str, description: "Member id, handle, or name." },
@@ -1418,6 +1444,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
           webhook_secret: str,
           webhook_signing_secret: str,
           generate_signing_secret: { type: "boolean" },
+          webhook_enabled: { type: "boolean", description: "Turn the member webhook on or off. Setting a URL on a member that had none turns it on unless this is false." },
           webhook_labels: { type: "array", items: str },
           webhook_events: { type: "array", items: str },
           expected_version: { type: "integer" },
@@ -1438,6 +1465,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
           ...(args.webhook_secret !== undefined ? { webhookSecret: cut(args.webhook_secret, 500) } : {}),
           ...(args.webhook_signing_secret !== undefined ? { webhookSigningSecret: cut(args.webhook_signing_secret, 500) } : {}),
           ...(args.generate_signing_secret === true ? { generateSigningSecret: true } : {}),
+          ...(args.webhook_enabled !== undefined ? { webhookEnabled: args.webhook_enabled === true } : {}),
           ...(args.webhook_labels !== undefined ? { webhookLabels: parseLabelFilters(args.webhook_labels, { strict: true }).entries } : {}),
           ...(args.webhook_events !== undefined ? { webhookEvents: parseWebhookEvents(args.webhook_events) } : {}),
         });
@@ -1553,7 +1581,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
         record_id: str,
         limit: { type: "number" },
       }),
-      async handler(args): Promise<McpToolResult> {
+      async handler(args, ctx): Promise<McpToolResult> {
         const ok = args.ok === true ? true : args.ok === false ? false : undefined;
         const deliveries = await store.listDeliveries({
           ok,
@@ -1565,6 +1593,9 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
           limit: typeof args.limit === "number" ? args.limit : 50,
         });
         if (deliveries.length === 0) return { text: "No webhook deliveries recorded yet." };
+        const scope = scopeFromIdentity(ctx.identity);
+        const projects = await store.listProjects(true);
+        const all = await store.listAllNotes(true);
         return {
           text: deliveries
             .map((d) => {
@@ -1572,7 +1603,8 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
               const err = d.errorMessage ? ` | ${d.errorMessage}` : "";
               const next = d.nextAttemptAt ? ` next=${d.nextAttemptAt}` : "";
               const grandfathered = d.lanHttpGrandfathered ? " lan_http_grandfathered=true" : "";
-              return `- ${d.id} [${d.status}] event_id=${d.eventId || "n/a"} ${d.targetType}:${d.targetName || d.targetId} ${d.event} HTTP ${http} ${d.latencyMs}ms attempts=${d.attemptCount}${next}${grandfathered}${err}`;
+              const payload = redactDeliveryPayloadJson(d.payloadJson, scope, projects, all);
+              return `- ${d.id} [${d.status}] event_id=${d.eventId || "n/a"} ${d.targetType}:${d.targetName || d.targetId} ${d.event} HTTP ${http} ${d.latencyMs}ms attempts=${d.attemptCount}${next}${grandfathered}${err} payload=${payload}`;
             })
             .join("\n"),
         };
@@ -1581,7 +1613,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
 
     {
       name: "retry_webhook_delivery",
-      description: "Manually retry a failed webhook delivery by id. Does not retry successful deliveries unless forced.",
+      description: "Manually retry a failed webhook delivery by id. Retry checks that the delivery and the destination still share a Space; a mismatch is marked dead with reason space_mismatch. A missing or disabled destination is marked dead with reason destination_unavailable.",
       inputSchema: schema({ id: str }, ["id"]),
       async handler(args): Promise<McpToolResult> {
         const updated = await store.retryDelivery(need(args, "id", 120));
@@ -1595,7 +1627,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     {
       name: "replay_failed_webhook_deliveries",
       description:
-        "Replay dead/failed webhook deliveries. Optionally limit to one target_id. Delivery ids stay stable so receivers can drop duplicates. At-least-once delivery.",
+        "Replay dead/failed webhook deliveries. Optionally limit to one target_id. Replay checks that the delivery and the destination still share a Space. Delivery ids stay stable so receivers can drop duplicates. At-least-once delivery.",
       inputSchema: schema({
         target_id: { ...str, description: "Optional Directory member, group, or global webhook id." },
       }),
@@ -1873,7 +1905,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
 
     {
       name: "create_global_webhook",
-      description: "Create or update a global firehose webhook. Updating an existing hook requires expected_version. webhook_labels accepts include labels such as for:alfred and exclude labels such as -watchdog. Empty filters fire for every record. Excludes win over includes. Secrets are encrypted at rest and never returned.",
+      description: "Create or update a global firehose webhook in the current Space. Updating an existing hook requires expected_version. A new hook generates an HMAC secret by default. A cleared signing secret stays cleared on later edits. webhook_enabled turns the hook on or off; setting a URL on a hook that had none turns it on unless webhook_enabled is false. webhook_labels accepts include labels such as for:alfred and exclude labels such as -watchdog. Empty filters fire for every record in that Space. Excludes win over includes. A hook cannot receive another Space's events. Secrets are encrypted at rest and never returned.",
       inputSchema: schema(
         {
           name: str,
@@ -1881,6 +1913,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
           bearer: str,
           signing_secret: str,
           generate_signing_secret: { type: "boolean" },
+          webhook_enabled: { type: "boolean", description: "Turn the global hook on or off." },
           webhook_labels: { type: "array", items: str, description: "Include labels, or excludes prefixed with -, e.g. for:alfred or -watchdog." },
           environment: { ...str, description: "all, preview, or production." },
           id: str,
@@ -1906,6 +1939,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
           bearer: optional(args, "bearer", 500) || undefined,
           signingSecret: optional(args, "signing_secret", 500) || undefined,
           generateSigningSecret: args.generate_signing_secret === true,
+          webhookEnabled: args.webhook_enabled !== undefined ? args.webhook_enabled === true : undefined,
           webhookLabels: args.webhook_labels !== undefined ? parseLabelFilters(args.webhook_labels, { strict: true }).entries : undefined,
           environment,
         });
@@ -1922,7 +1956,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
 
     {
       name: "delete_global_webhook",
-      description: "Delete a global firehose webhook by id. Requires expected_version.",
+      description: "Delete a global firehose webhook by id and cancel its queued deliveries. Requires expected_version.",
       inputSchema: schema({ id: str, expected_version: { type: "integer" } }, ["id"]),
       async handler(args): Promise<McpToolResult> {
         const id = need(args, "id", 120);
@@ -2126,7 +2160,8 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
         const current = labels.find((item) => item.name === name) ?? null;
         const expectedVersion = await requireEntityVersion(current, args, `Label not found: ${name}`);
         await store.deleteLabel(name, expectedVersion);
-        return { text: `Deleted label ${name}.` };
+        const warning = store.lastLabelDeleteWarning ? ` ${store.lastLabelDeleteWarning}` : "";
+        return { text: `Deleted label ${name}.${warning}` };
       },
     },
     {
