@@ -409,4 +409,33 @@ export const NOTES_MIGRATIONS: DbMigration[] = [
       create index if not exists record_watchers_member_idx on record_watchers (space_id, member_id);
     `,
   },
+  {
+    id: "notes_0011_labels",
+    sql: `
+      create table if not exists labels (
+        id text primary key,
+        space_id text not null default 'spc_default',
+        name text not null,
+        version integer not null default 1,
+        created_at timestamptz not null default now(),
+        updated_at timestamptz not null default now()
+      );
+
+      create unique index if not exists labels_space_name_uidx on labels (space_id, name);
+      create index if not exists labels_space_id_idx on labels (space_id);
+
+      insert into labels (id, space_id, name, version)
+      select md5(coalesce(n.space_id, 'spc_default') || ':' || lower(trim(tag))),
+             coalesce(n.space_id, 'spc_default'),
+             lower(trim(tag)),
+             1
+        from (
+          select space_id, unnest(string_to_array(tags, ',')) as tag
+            from board_notes
+           where coalesce(tags, '') <> ''
+        ) n
+       where trim(tag) <> ''
+      on conflict do nothing;
+    `,
+  },
 ];

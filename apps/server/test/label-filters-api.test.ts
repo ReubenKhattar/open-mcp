@@ -81,7 +81,7 @@ describe("global hook label filter REST and MCP", () => {
         method: "POST",
         headers: {
           "content-type": "application/json",
-          authorization: `Bearer ${apiKey}`,
+          authorization: `Bearer ${TEST_ADMIN_PASSWORD}`,
         },
         body: JSON.stringify({
           jsonrpc: "2.0",

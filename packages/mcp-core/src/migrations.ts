@@ -76,4 +76,44 @@ export const CORE_MIGRATIONS: DbMigration[] = [
       create index if not exists mcp_keys_member_id_idx on mcp_keys (member_id);
     `,
   },
+  {
+    id: "core_0006_key_scopes",
+    sql: `
+      alter table mcp_keys add column if not exists space_id text not null default 'spc_default';
+      alter table mcp_oauth_tokens add column if not exists space_id text not null default 'spc_default';
+      alter table mcp_oauth_codes add column if not exists space_id text not null default 'spc_default';
+      alter table mcp_keys add column if not exists access text not null default 'write';
+      alter table mcp_keys add column if not exists project_ids text not null default '[]';
+      alter table mcp_keys add column if not exists label_names text not null default '[]';
+      alter table mcp_keys add column if not exists restriction_mode text not null default 'open';
+
+      update mcp_keys
+         set access = 'write',
+             project_ids = coalesce(nullif(project_ids, ''), '[]'),
+             label_names = coalesce(nullif(label_names, ''), '[]'),
+             restriction_mode = 'open'
+       where access is null
+          or access = ''
+          or project_ids is null
+          or label_names is null
+          or restriction_mode is null
+          or restriction_mode = '';
+
+      create table if not exists admin_audit_log (
+        id text primary key,
+        space_id text not null default 'board',
+        at timestamptz not null default now(),
+        actor_type text not null,
+        actor_id text not null default '',
+        actor_label text not null default '',
+        action text not null,
+        entity_type text not null default '',
+        entity_id text not null default '',
+        summary text not null default ''
+      );
+
+      create index if not exists admin_audit_log_at_idx on admin_audit_log (at desc);
+      create index if not exists admin_audit_log_space_idx on admin_audit_log (space_id, at desc);
+    `,
+  },
 ];

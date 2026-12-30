@@ -10,6 +10,9 @@ export function KeysConnectTab({ mcpUrl, serverName, members, refreshToken = 0 }
   const [label, setLabel] = useState("");
   const [note, setNote] = useState("");
   const [memberId, setMemberId] = useState("");
+  const [access, setAccess] = useState<"read" | "write">("write");
+  const [projectIds, setProjectIds] = useState("");
+  const [labelNames, setLabelNames] = useState("");
   const [newToken, setNewToken] = useState("");
   const [clientKind, setClientKind] = useState<ClientKind>("generic");
   const [copied, setCopied] = useState("");
@@ -36,12 +39,22 @@ export function KeysConnectTab({ mcpUrl, serverName, members, refreshToken = 0 }
     try {
       const res = await apiFetch<{ key: ApiKeyRecord; token: string }>("/api/keys", {
         method: "POST",
-        body: JSON.stringify({ label, note, memberId: memberId || undefined }),
+        body: JSON.stringify({
+          label,
+          note,
+          memberId: memberId || undefined,
+          access,
+          projectIds: projectIds.split(",").map((item) => item.trim()).filter(Boolean),
+          labelNames: labelNames.split(",").map((item) => item.trim()).filter(Boolean),
+        }),
       });
       setNewToken(res.token);
       setLabel("");
       setNote("");
       setMemberId("");
+      setAccess("write");
+      setProjectIds("");
+      setLabelNames("");
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to create key");
@@ -109,6 +122,21 @@ export function KeysConnectTab({ mcpUrl, serverName, members, refreshToken = 0 }
                 ))}
               </select>
             </div>
+            <div className="field">
+              <label htmlFor="key-access">Access</label>
+              <select id="key-access" value={access} onChange={(e) => setAccess(e.target.value === "read" ? "read" : "write")}>
+                <option value="write">Read-write</option>
+                <option value="read">Read-only</option>
+              </select>
+            </div>
+            <div className="field">
+              <label htmlFor="key-projects">Project ids (optional, comma-separated)</label>
+              <input id="key-projects" value={projectIds} onChange={(e) => setProjectIds(e.target.value)} placeholder="Leave empty for every project" />
+            </div>
+            <div className="field">
+              <label htmlFor="key-labels">Label names (optional, comma-separated)</label>
+              <input id="key-labels" value={labelNames} onChange={(e) => setLabelNames(e.target.value)} placeholder="Leave empty for every label" />
+            </div>
             <button type="submit">Generate Key</button>
           </form>
           {newToken && (
@@ -146,6 +174,7 @@ export function KeysConnectTab({ mcpUrl, serverName, members, refreshToken = 0 }
                 <th>Label</th>
                 <th>Prefix</th>
                 <th>Member</th>
+                <th>Access</th>
                 <th>Status</th>
                 <th>Last Used</th>
                 <th />
@@ -153,7 +182,7 @@ export function KeysConnectTab({ mcpUrl, serverName, members, refreshToken = 0 }
             </thead>
             <tbody>
               {keys.length === 0 ? (
-                <tr><td colSpan={6} className="muted">No API keys created yet.</td></tr>
+                <tr><td colSpan={7} className="muted">No API keys created yet.</td></tr>
               ) : keys.map((k) => {
                 const bound = members.find((m) => m.id === k.memberId);
                 return (
@@ -186,6 +215,26 @@ export function KeysConnectTab({ mcpUrl, serverName, members, refreshToken = 0 }
                       <span className="muted">Unbound</span>
                     )}
                     {bound && k.status === "active" && <div className="muted" style={{ marginTop: 4 }}><span className="pill accent">{bound.name}</span></div>}
+                  </td>
+                  <td>
+                    <div>{k.access === "read" ? "read-only" : "read-write"}</div>
+                    <div className="muted">{(k.projectIds ?? []).length ? `projects: ${(k.projectIds ?? []).join(", ")}` : "all projects"}</div>
+                    <div className="muted">{(k.labelNames ?? []).length ? `labels: ${(k.labelNames ?? []).join(", ")}` : k.restrictionMode === "deny_all" ? "no matching labels" : "all labels"}</div>
+                    {k.status === "active" && (
+                      <button
+                        type="button"
+                        className="secondary sm"
+                        onClick={() => {
+                          const nextAccess = k.access === "read" ? "write" : "read";
+                          void apiFetch(`/api/keys/${k.id}`, {
+                            method: "PATCH",
+                            body: JSON.stringify({ access: nextAccess }),
+                          }).then(() => load()).catch((err) => setError(err instanceof Error ? err.message : "Failed to edit scopes"));
+                        }}
+                      >
+                        Toggle access
+                      </button>
+                    )}
                   </td>
                   <td><span className={`pill ${k.status === "active" ? "ok" : "danger"}`}>{k.status}</span></td>
                   <td className="muted">{k.lastUsedAt ? new Date(k.lastUsedAt).toLocaleString() : "Never"}</td>

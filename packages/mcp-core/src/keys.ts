@@ -2,6 +2,12 @@ import { randomUUID } from "node:crypto";
 import { randomToken, sha256Hex } from "./crypto.js";
 import type { DbClient } from "./db.js";
 import { currentSpaceId, DEFAULT_SPACE_ID } from "./space.js";
+import {
+  parseJsonStringArray,
+  serializeJsonStringArray,
+  type KeyAccess,
+  type RestrictionMode,
+} from "./scopes.js";
 
 export interface ApiKeyRecord {
   id: string;
@@ -15,6 +21,17 @@ export interface ApiKeyRecord {
   revokedAt: string | null;
   memberId: string | null;
   spaceId: string;
+  access: KeyAccess;
+  projectIds: string[];
+  labelNames: string[];
+  restrictionMode: RestrictionMode;
+}
+
+export interface KeyScopePatch {
+  access?: KeyAccess;
+  projectIds?: string[];
+  labelNames?: string[];
+  restrictionMode?: RestrictionMode;
 }
 
 export interface CreatedApiKey {
@@ -47,6 +64,10 @@ type KeyRow = {
   revoked_at: string | Date | null;
   member_id?: string | null;
   space_id?: string | null;
+  access?: string | null;
+  project_ids?: string | null;
+  label_names?: string | null;
+  restriction_mode?: string | null;
 };
 
 type EventRow = {
@@ -80,7 +101,21 @@ function toKeyRecord(row: KeyRow): ApiKeyRecord {
     revokedAt: row.revoked_at ? iso(row.revoked_at) : null,
     memberId: row.member_id?.trim() ? row.member_id : null,
     spaceId: row.space_id?.trim() || DEFAULT_SPACE_ID,
+    access: row.access === "read" ? "read" : "write",
+    projectIds: parseJsonStringArray(row.project_ids),
+    labelNames: parseJsonStringArray(row.label_names),
+    restrictionMode: row.restriction_mode === "deny_all" ? "deny_all" : "open",
   };
+}
+
+function normalizeAccess(value: unknown): KeyAccess {
+  return value === "read" ? "read" : "write";
+}
+
+function normalizeRestrictionMode(projectIds: string[], labelNames: string[], requested?: RestrictionMode): RestrictionMode {
+  if (requested === "deny_all") return "deny_all";
+  if (requested === "open") return "open";
+  return "open";
 }
 
 const KEY_COLUMNS = "*";
@@ -106,12 +141,27 @@ export class ApiKeyStore {
     private readonly revocation?: { stateDir: string; hookKey?: string; mirrorDir?: string },
   ) {}
 
-  async createKey(input: { label: string; note?: string; createdBy?: string; memberId?: string | null }): Promise<CreatedApiKey> {
+  async createKey(input: {
+    label: string;
+    note?: string;
+    createdBy?: string;
+    memberId?: string | null;
+    spaceId?: string;
+    access?: KeyAccess;
+    projectIds?: string[];
+    labelNames?: string[];
+    restrictionMode?: RestrictionMode;
+  }): Promise<CreatedApiKey> {
     const label = input.label.trim().slice(0, 80);
     if (!label) throw new Error("Key label is required");
     const note = (input.note ?? "").trim().slice(0, 240);
     const createdBy = (input.createdBy ?? "").trim().slice(0, 120);
     const memberId = (input.memberId ?? "").trim().slice(0, 120) || null;
+    const spaceId = (input.spaceId ?? currentSpaceId()).trim() || DEFAULT_SPACE_ID;
+    const access = normalizeAccess(input.access);
+    const projectIds = parseJsonStringArray(input.projectIds);
+    const labelNames = parseJsonStringArray(input.labelNames);
+    const restrictionMode = input.restrictionMode === "deny_all" ? "deny_all" : normalizeRestrictionMode(projectIds, labelNames);
 
     const id = randomUUID();
     const token = randomToken("omcp_", 24);
@@ -119,10 +169,10 @@ export class ApiKeyStore {
     const tokenPrefix = token.slice(0, 12);
 
     const res = await this.db.query<KeyRow>(
-      `insert into mcp_keys (id, label, note, token_hash, token_prefix, status, created_by, member_id)
-       values ($1, $2, $3, $4, $5, 'active', $6, $7)
+      `insert into mcp_keys (id, label, note, token_hash, token_prefix, status, created_by, member_id, space_id, access, project_ids, label_names, restriction_mode)
+       values ($1, $2, $3, $4, $5, 'active', $6, $7, $8, $9, $10, $11, $12)
        returning ${KEY_COLUMNS}`,
-      [id, label, note, tokenHash, tokenPrefix, createdBy, memberId],
+      [id, label, note, tokenHash, tokenPrefix, createdBy, memberId, spaceId, access, serializeJsonStringArray(projectIds), serializeJsonStringArray(labelNames), restrictionMode],
     );
     const key = toKeyRecord(res.rows[0]);
     await this.logEvent({
@@ -195,7 +245,7 @@ export class ApiKeyStore {
 
   async updateKey(
     id: string,
-    input: { note?: string; memberId?: string | null },
+    input: { note?: string; memberId?: string | null } & KeyScopePatch,
     actor = "admin",
   ): Promise<ApiKeyRecord | null> {
     const existing = await this.db.query<KeyRow>(
@@ -207,12 +257,23 @@ export class ApiKeyStore {
     const nextNote = input.note !== undefined ? input.note.trim().slice(0, 240) : row.note;
     const nextMemberId =
       input.memberId !== undefined ? ((input.memberId ?? "").trim().slice(0, 120) || null) : (row.member_id ?? null);
+    const nextAccess = input.access !== undefined ? normalizeAccess(input.access) : (row.access === "read" ? "read" : "write");
+    const nextProjectIds = input.projectIds !== undefined ? parseJsonStringArray(input.projectIds) : parseJsonStringArray(row.project_ids);
+    const nextLabelNames = input.labelNames !== undefined ? parseJsonStringArray(input.labelNames) : parseJsonStringArray(row.label_names);
+    const nextMode =
+      input.restrictionMode !== undefined
+        ? input.restrictionMode
+        : input.projectIds !== undefined || input.labelNames !== undefined
+          ? "open"
+          : row.restriction_mode === "deny_all"
+            ? "deny_all"
+            : "open";
     const res = await this.db.query<KeyRow>(
       `update mcp_keys
-       set note = $2, member_id = $3
+       set note = $2, member_id = $3, access = $4, project_ids = $5, label_names = $6, restriction_mode = $7
        where id = $1
        returning ${KEY_COLUMNS}`,
-      [id, nextNote, nextMemberId],
+      [id, nextNote, nextMemberId, nextAccess, serializeJsonStringArray(nextProjectIds), serializeJsonStringArray(nextLabelNames), nextMode],
     );
     const key = toKeyRecord(res.rows[0]);
     await this.logEvent({
@@ -223,6 +284,76 @@ export class ApiKeyStore {
       ok: true,
     });
     return key;
+  }
+
+  async rotateKey(id: string, actor = "admin"): Promise<CreatedApiKey | null> {
+    const existing = await this.db.query<KeyRow>(
+      `select ${KEY_COLUMNS} from mcp_keys where id = $1 limit 1`,
+      [id],
+    );
+    const row = existing.rows[0];
+    if (!row || row.status !== "active") return null;
+    const current = toKeyRecord(row);
+    return this.createKey({
+      label: current.label,
+      note: current.note,
+      createdBy: actor,
+      memberId: current.memberId,
+      spaceId: current.spaceId,
+      access: current.access,
+      projectIds: current.projectIds,
+      labelNames: current.labelNames,
+      restrictionMode: current.restrictionMode,
+    });
+  }
+
+  async deleteRevokedKey(id: string): Promise<ApiKeyRecord | null> {
+    const existing = await this.db.query<KeyRow>(
+      `select ${KEY_COLUMNS} from mcp_keys where id = $1 limit 1`,
+      [id],
+    );
+    const row = existing.rows[0];
+    if (!row || row.status !== "revoked") return null;
+    await this.db.query("delete from mcp_keys where id = $1 and status = 'revoked'", [id]);
+    return toKeyRecord(row);
+  }
+
+  async renameRestrictedLabel(spaceId: string, from: string, to: string): Promise<void> {
+    const keys = await this.listKeys();
+    for (const key of keys) {
+      if (key.spaceId !== spaceId || !key.labelNames.includes(from)) continue;
+      const next = key.labelNames.map((name) => (name === from ? to : name));
+      await this.db.query(
+        "update mcp_keys set label_names = $2 where id = $1",
+        [key.id, serializeJsonStringArray(next)],
+      );
+    }
+  }
+
+  async removeRestrictedLabel(spaceId: string, name: string): Promise<void> {
+    const keys = await this.listKeys();
+    for (const key of keys) {
+      if (key.spaceId !== spaceId || !key.labelNames.includes(name)) continue;
+      const next = key.labelNames.filter((item) => item !== name);
+      const mode = next.length === 0 && key.labelNames.length > 0 ? "deny_all" : key.restrictionMode;
+      await this.db.query(
+        "update mcp_keys set label_names = $2, restriction_mode = $3 where id = $1",
+        [key.id, serializeJsonStringArray(next), mode],
+      );
+    }
+  }
+
+  async removeRestrictedProject(spaceId: string, projectId: string): Promise<void> {
+    const keys = await this.listKeys();
+    for (const key of keys) {
+      if (key.spaceId !== spaceId || !key.projectIds.includes(projectId)) continue;
+      const next = key.projectIds.filter((item) => item !== projectId);
+      const mode = next.length === 0 && key.projectIds.length > 0 ? "deny_all" : key.restrictionMode;
+      await this.db.query(
+        "update mcp_keys set project_ids = $2, restriction_mode = $3 where id = $1",
+        [key.id, serializeJsonStringArray(next), mode],
+      );
+    }
   }
 
   async unbindMember(memberId: string): Promise<void> {

@@ -3,6 +3,7 @@ import type { ApiKeyStore } from "./keys.js";
 import { publicOriginFromRequest, type OAuthStore } from "./oauth.js";
 import { AuthRateLimiter, clientIpFromRequest } from "./rate-limit.js";
 import { DEFAULT_SPACE_ID, mcpTokenSpaceId, runWithSpace } from "./space.js";
+import { authorizeScope, mcpScopeFor, MCP_NOT_FOUND, ScopeError } from "./scopes.js";
 import type { McpAuthIdentity, McpToolRegistry } from "./types.js";
 
 export const SUPPORTED_PROTOCOLS = ["2025-03-26", "2024-11-05"] as const;
@@ -27,6 +28,7 @@ export interface McpHandlerOptions {
   publicOrigin?: string;
   staticToken?: string;
   staticTokenSpace?: string;
+  adminToken?: string;
   allowQueryToken?: boolean;
 }
 
@@ -34,8 +36,8 @@ function rpcResult(id: JsonRpcId, result: unknown) {
   return { jsonrpc: "2.0", id, result };
 }
 
-function rpcError(id: JsonRpcId, code: number, message: string) {
-  return { jsonrpc: "2.0", id, error: { code, message } };
+function rpcError(id: JsonRpcId, code: number, message: string, data?: Record<string, unknown>) {
+  return { jsonrpc: "2.0", id, error: { code, message, ...(data ? { data } : {}) } };
 }
 
 export function mcpCorsHeaders(): Record<string, string> {
@@ -97,12 +99,20 @@ export function createMcpHttpHandler(options: McpHandlerOptions) {
   async function resolveIdentity(token: string | null): Promise<McpAuthIdentity | null> {
     if (!token) return null;
 
+    if (options.adminToken?.trim() && timingSafeEqualStr(token, options.adminToken.trim())) {
+      return { kind: "admin", id: "admin", label: "admin", access: "write" };
+    }
+
     if (options.staticToken?.trim() && timingSafeEqualStr(token, options.staticToken.trim())) {
       return {
         kind: "static_token",
         id: "static",
         label: "static-token",
         spaceId: options.staticTokenSpace?.trim() || mcpTokenSpaceId(),
+        access: "write",
+        projectIds: [],
+        labelNames: [],
+        restrictionMode: "open",
       };
     }
 
@@ -114,6 +124,10 @@ export function createMcpHttpHandler(options: McpHandlerOptions) {
           id: `oauth:${oauth.clientId}`,
           label: oauth.userId,
           spaceId: oauth.spaceId || DEFAULT_SPACE_ID,
+          access: "write",
+          projectIds: [],
+          labelNames: [],
+          restrictionMode: "open",
         };
       }
       return null;
@@ -127,6 +141,10 @@ export function createMcpHttpHandler(options: McpHandlerOptions) {
           id: key.id,
           label: key.label,
           spaceId: key.spaceId || DEFAULT_SPACE_ID,
+          access: key.access,
+          projectIds: key.projectIds,
+          labelNames: key.labelNames,
+          restrictionMode: key.restrictionMode,
           ...(key.memberId ? { memberId: key.memberId } : {}),
         };
       }
@@ -182,13 +200,50 @@ export function createMcpHttpHandler(options: McpHandlerOptions) {
             ? (params.arguments as Record<string, unknown>)
             : {};
 
-        const spaceArg = typeof args.space === "string" ? args.space.trim() : "";
-        if (spaceArg && spaceArg !== (identity.spaceId || DEFAULT_SPACE_ID) && spaceArg !== "default") {
-          return rpcError(id, -32004, "Not found.");
+        const required = mcpScopeFor(toolName);
+        if (required) {
+          try {
+            authorizeScope({
+              required,
+              admin: identity.kind === "admin",
+              key:
+                identity.kind === "admin"
+                  ? null
+                  : {
+                      access: identity.access === "read" ? "read" : "write",
+                      projectIds: identity.projectIds ?? [],
+                      labelNames: identity.labelNames ?? [],
+                      restrictionMode: identity.restrictionMode === "deny_all" ? "deny_all" : "open",
+                      spaceId: identity.spaceId || DEFAULT_SPACE_ID,
+                    },
+            });
+          } catch (err) {
+            if (err instanceof ScopeError) {
+              return rpcError(id, err.rpcCode, err.message, { code: err.code });
+            }
+            throw err;
+          }
         }
-        const result = await runWithSpace(identity.spaceId || DEFAULT_SPACE_ID, () =>
+
+        const spaceArg = typeof args.space === "string" ? args.space.trim() : "";
+        if (
+          identity.kind !== "admin" &&
+          spaceArg &&
+          spaceArg !== (identity.spaceId || DEFAULT_SPACE_ID) &&
+          spaceArg !== "default"
+        ) {
+          return rpcError(id, MCP_NOT_FOUND, "Not found.");
+        }
+        const spaceId =
+          identity.kind === "admin"
+            ? spaceArg || identity.spaceId || DEFAULT_SPACE_ID
+            : identity.spaceId || DEFAULT_SPACE_ID;
+        const result = await runWithSpace(spaceId, () =>
           options.registry.callTool(toolName, args, { identity, request }),
         );
+        if (result.rpcCode) {
+          return rpcError(id, result.rpcCode, result.text, result.rpcData);
+        }
 
         if (identity.kind === "api_key") {
           await options.keyStore.logEvent({

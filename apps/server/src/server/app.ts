@@ -26,12 +26,23 @@ import {
   DEFAULT_SPACE_ID,
   sha256Hex,
   timingSafeEqualStr,
+  authorizeScope,
+  restScopeFor,
+  ScopeError,
+  writeAdminAudit,
+  currentSpaceId,
+  type ApiKeyRecord,
   type DbClient,
+  type KeyScope,
 } from "@open-mcp/core";
 import {
   createNotesToolModule,
   NOTES_MIGRATIONS,
   NotesStore,
+  applyCreateDefaults,
+  assertMoveAllowed,
+  assertNoteVisible,
+  noteVisible,
 } from "@open-mcp/tools-notes";
 import { AdminAuthLimiter, adminClientIp } from "./admin-rate-limit.js";
 import { loadConfig, type ServerConfig } from "./config.js";
@@ -137,6 +148,7 @@ export async function createOpenMcpApp(
     publicOrigin: config.publicUrl,
     staticToken: config.staticToken,
     staticTokenSpace: config.mcpTokenSpace,
+    adminToken: config.adminToken || config.adminPassword,
     allowQueryToken: config.allowQueryToken,
   });
 
@@ -437,30 +449,81 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
     return c.json({ ok: true });
   });
 
-  // ---- Admin API Guard ----
-  // Public: /api/health, /api/config, /api/auth/login, /api/auth/logout.
-  // Every other /api route, including SSE, settings, hooks, keys, directory, and delivery replay, requires admin.
+  type CallerState = { admin: boolean; key: ApiKeyRecord | null };
+  const callers = new WeakMap<object, CallerState>();
+
+  function callerOf(c: object): CallerState {
+    return callers.get(c) ?? { admin: true, key: null };
+  }
+
+  function keyScopeOf(key: ApiKeyRecord | null): KeyScope | null {
+    if (!key) return null;
+    return {
+      access: key.access,
+      projectIds: key.projectIds,
+      labelNames: key.labelNames,
+      restrictionMode: key.restrictionMode,
+      spaceId: key.spaceId,
+    };
+  }
+
+  async function visibleNote(c: object, id: string) {
+    const note = await notesStore.getNoteById(id);
+    const caller = callerOf(c);
+    if (caller.admin) return note;
+    const projects = await notesStore.listProjects(true);
+    try {
+      return assertNoteVisible(note, keyScopeOf(caller.key), projects);
+    } catch {
+      return null;
+    }
+  }
+
+  // Public routes stay open. Every other /api route is deny-unlisted and
+  // accepts an admin session, ADMIN_TOKEN, or an omcp_ key whose scope allows it.
   app.use("/api/*", async (c, next) => {
     const path = c.req.path;
-    if (path === "/api/health" || path === "/api/config" || path === "/api/auth/login" || path === "/api/auth/logout") {
+    const required = restScopeFor(c.req.method, path);
+    if (required === "public") {
       await next();
       return;
     }
-    // Validate the session cookie or admin token before the limiter.
-    // A valid credential keeps working during a lockout and is not counted as a failure.
-    if (isAdminAuthorized(c)) {
-      await next();
-      return;
-    }
-    if (!adminLocked && presentedAdminCredential(c)) {
-      const ip = adminClientIp(c, Boolean(config.trustProxy));
-      if (loginLimiter.isLimited(ip)) {
-        loginLimiter.recordFailure(ip);
-        return rateLimited(c);
+    const admin = isAdminAuthorized(c);
+    let key: ApiKeyRecord | null = null;
+    if (!admin) {
+      const header = c.req.header("authorization") ?? "";
+      const bearer = /^Bearer\s+(\S+)$/i.exec(header)?.[1] ?? "";
+      if (bearer.startsWith("omcp_") && !bearer.startsWith("omcp_oauth_")) {
+        key = await keyStore.verifyToken(bearer);
       }
-      loginLimiter.recordFailure(ip);
     }
-    return adminDenied(c);
+    if (!admin && !key) {
+      if (!adminLocked && presentedAdminCredential(c)) {
+        const ip = adminClientIp(c, Boolean(config.trustProxy));
+        if (loginLimiter.isLimited(ip)) {
+          loginLimiter.recordFailure(ip);
+          return rateLimited(c);
+        }
+        loginLimiter.recordFailure(ip);
+      }
+      return adminDenied(c);
+    }
+    try {
+      authorizeScope({
+        required,
+        admin,
+        key: keyScopeOf(key),
+      });
+    } catch (err) {
+      if (err instanceof ScopeError) return c.json(err.toRestBody(), err.status as 403);
+      throw err;
+    }
+    callers.set(c, { admin, key });
+    if (key) {
+      await runWithSpace(key.spaceId, () => next());
+      return;
+    }
+    await next();
   });
 
   // Default-Space adapter: the current UI sends no Space header, so missing
@@ -471,7 +534,8 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       await next();
       return;
     }
-    const header = c.req.header("x-open-mcp-space")?.trim() || DEFAULT_SPACE_ID;
+    const caller = callerOf(c);
+    const header = caller.key?.spaceId || c.req.header("x-open-mcp-space")?.trim() || DEFAULT_SPACE_ID;
     if (header === "board") {
       return c.json({ error: "not_found", code: "not_found" }, 404);
     }
@@ -497,7 +561,17 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
           controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`));
         };
         send({ type: "hello", at: new Date().toISOString() }, "hello");
-        unsubscribe = bus.subscribe((change) => send(change, change.type));
+        const scope = keyScopeOf(callerOf(c).key);
+        unsubscribe = bus.subscribe((change) => {
+          if (!scope || !change.recordId) {
+            send(change, change.type);
+            return;
+          }
+          void notesStore.getNoteById(change.recordId).then(async (note) => {
+            const projects = await notesStore.listProjects(true);
+            if (note && noteVisible(note, scope, projects)) send(change, change.type);
+          }).catch(() => undefined);
+        });
         heartbeat = setInterval(() => {
           try {
             controller.enqueue(encoder.encode(`: ping\n\n`));
@@ -533,18 +607,37 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
   // ---- Board API ----
   app.get("/api/board", async (c) => {
     const includeTrashed = c.req.query("includeTrashed") === "true";
-    const [notes, projects, groups, members] = await Promise.all([
+    const [allNotes, projects, groups, members] = await Promise.all([
       notesStore.listAllNotes(includeTrashed),
       notesStore.listProjects(true),
       notesStore.listGroups(),
       notesStore.listMembers(),
     ]);
-    return c.json({ notes, projects, groups, members });
+    const scope = keyScopeOf(callerOf(c).key);
+    const notes = scope ? allNotes.filter((note) => noteVisible(note, scope, projects)) : allNotes;
+    const visibleProjects = scope?.projectIds.length
+      ? projects.filter((project) => scope.projectIds.includes(project.id))
+      : scope?.restrictionMode === "deny_all"
+        ? []
+        : projects;
+    return c.json({ notes, projects: visibleProjects, groups, members });
   });
 
   app.post("/api/board", async (c) => {
     try {
       const body = (await c.req.json()) as Record<string, unknown>;
+      const scope = keyScopeOf(callerOf(c).key);
+      const projects = await notesStore.listProjects(true);
+      const defaults = applyCreateDefaults(
+        scope,
+        {
+          project: body.project ? String(body.project) : undefined,
+          tags: Array.isArray(body.tags) ? body.tags.map(String) : undefined,
+        },
+        projects,
+      );
+      if (defaults.project) body.project = defaults.project;
+      if (defaults.tags) body.tags = defaults.tags;
       const note = await notesStore.createNote({
         title: String(body.title ?? ""),
         body: String(body.body ?? ""),
@@ -579,8 +672,12 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
         blockedBy: Array.isArray(body.blockedBy) ? body.blockedBy.map(String) : Array.isArray(body.blocked_by) ? body.blocked_by.map(String) : undefined,
         relatedTo: Array.isArray(body.relatedTo) ? body.relatedTo.map(String) : Array.isArray(body.related_to) ? body.related_to.map(String) : undefined,
       });
+      if (scope) {
+        assertMoveAllowed(scope, { project: note.project, tags: note.tags, audience: note.audience }, projects);
+      }
       return c.json({ note }, 201);
     } catch (err) {
+      if (err instanceof ScopeError) return c.json(err.toRestBody(), err.status as 403);
       return c.json({ error: err instanceof Error ? err.message : "Failed to create note" }, 400);
     }
   });
@@ -588,6 +685,8 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
   app.patch("/api/board/:id", async (c) => {
     try {
       const id = c.req.param("id");
+      const existing = await visibleNote(c, id);
+      if (!existing) return c.json({ error: "not_found", code: "not_found" }, 404);
       const body = (await c.req.json()) as Record<string, unknown>;
       const note = await notesStore.updateNote(id, {
         ...(body.title !== undefined ? { title: String(body.title) } : {}),
@@ -650,14 +749,22 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
         actor: body.actor ? String(body.actor) : undefined,
         actorHandle: body.actorHandle ? String(body.actorHandle) : body.actor_handle ? String(body.actor_handle) : undefined,
       });
+      const scope = keyScopeOf(callerOf(c).key);
+      if (scope) {
+        const projects = await notesStore.listProjects(true);
+        assertMoveAllowed(scope, { project: note.project, tags: note.tags, audience: note.audience }, projects);
+      }
       return c.json({ note });
     } catch (err) {
+      if (err instanceof ScopeError) return c.json(err.toRestBody(), err.status as 403);
       return c.json({ error: err instanceof Error ? err.message : "Failed to update note" }, 400);
     }
   });
 
   app.post("/api/board/:id/trash", async (c) => {
     try {
+      const existing = await visibleNote(c, c.req.param("id"));
+      if (!existing) return c.json({ error: "not_found", code: "not_found" }, 404);
       const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
       const note = await notesStore.trashNote(c.req.param("id"), {
         actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
@@ -671,6 +778,8 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
 
   app.post("/api/board/:id/restore", async (c) => {
     try {
+      const existing = await visibleNote(c, c.req.param("id"));
+      if (!existing) return c.json({ error: "not_found", code: "not_found" }, 404);
       const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
       const note = await notesStore.restoreNote(c.req.param("id"), {
         actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
@@ -725,6 +834,8 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
 
   app.get("/api/board/:id/activity", async (c) => {
     try {
+      const note = await visibleNote(c, c.req.param("id"));
+      if (!note) return c.json({ error: "not_found", code: "not_found" }, 404);
       const activity = await notesStore.listActivity(c.req.param("id"));
       return c.json({ activity });
     } catch (err) {
@@ -733,6 +844,8 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
   });
 
   app.get("/api/board/:id/links", async (c) => {
+    const visible = await visibleNote(c, c.req.param("id"));
+    if (!visible) return c.json({ error: "not_found", code: "not_found" }, 404);
     try {
       return c.json(await notesStore.listRecordLinks(c.req.param("id")));
     } catch (err) {
@@ -742,7 +855,12 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
 
   app.get("/api/board/:id/subtasks", async (c) => {
     try {
-      return c.json({ notes: await notesStore.listSubtasks(c.req.param("id")) });
+      const parent = await visibleNote(c, c.req.param("id"));
+      if (!parent) return c.json({ error: "not_found", code: "not_found" }, 404);
+      const scope = keyScopeOf(callerOf(c).key);
+      const projects = await notesStore.listProjects(true);
+      const notes = (await notesStore.listSubtasks(c.req.param("id"))).filter((note) => noteVisible(note, scope, projects));
+      return c.json({ notes });
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : "Not found" }, 404);
     }
@@ -785,9 +903,18 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
   });
 
   app.get("/api/board/:id", async (c) => {
-    const note = await notesStore.getNoteById(c.req.param("id"));
-    if (!note) return c.json({ error: "Note not found" }, 404);
+    const note = await visibleNote(c, c.req.param("id"));
+    if (!note) return c.json({ error: "not_found", code: "not_found" }, 404);
     return c.json({ note });
+  });
+
+  app.delete("/api/board/:id", async (c) => {
+    try {
+      await notesStore.purgeNote(c.req.param("id"));
+      return c.json({ ok: true });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Not found" }, 404);
+    }
   });
 
   app.post("/api/board/:id/reopen", async (c) => {
@@ -1051,7 +1178,14 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
   // ---- Projects API ----
   app.get("/api/projects", async (c) => {
     const includeArchived = c.req.query("includeArchived") !== "false";
-    return c.json({ projects: await notesStore.listProjects(includeArchived) });
+    const projects = await notesStore.listProjects(includeArchived);
+    const scope = keyScopeOf(callerOf(c).key);
+    const visible = scope?.projectIds.length
+      ? projects.filter((project) => scope.projectIds.includes(project.id))
+      : scope?.restrictionMode === "deny_all"
+        ? []
+        : projects;
+    return c.json({ projects: visible });
   });
 
   app.post("/api/projects", async (c) => {
@@ -1097,7 +1231,17 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
 
   app.post("/api/keys", async (c) => {
     try {
-      const body = (await c.req.json()) as { label?: string; note?: string; memberId?: string; member_id?: string };
+      const body = (await c.req.json()) as {
+        label?: string;
+        note?: string;
+        memberId?: string;
+        member_id?: string;
+        access?: string;
+        projectIds?: string[];
+        project_ids?: string[];
+        labelNames?: string[];
+        label_names?: string[];
+      };
       const memberRaw = (body.memberId ?? body.member_id ?? "").trim();
       let memberId: string | null = null;
       if (memberRaw) {
@@ -1110,6 +1254,10 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
         note: body.note,
         createdBy: "web-ui",
         memberId,
+        spaceId: currentSpaceId(),
+        access: body.access === "read" ? "read" : "write",
+        projectIds: body.projectIds ?? body.project_ids,
+        labelNames: body.labelNames ?? body.label_names,
       });
       bus.emit("keys", created.key.id);
       return c.json(created, 201);
@@ -1120,7 +1268,16 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
 
   app.patch("/api/keys/:id", async (c) => {
     try {
-      const body = (await c.req.json()) as { note?: string; memberId?: string | null; member_id?: string | null };
+      const body = (await c.req.json()) as {
+        note?: string;
+        memberId?: string | null;
+        member_id?: string | null;
+        access?: string;
+        projectIds?: string[];
+        project_ids?: string[];
+        labelNames?: string[];
+        label_names?: string[];
+      };
       let memberId: string | null | undefined;
       if (body.memberId !== undefined || body.member_id !== undefined) {
         const raw = body.memberId !== undefined ? body.memberId : body.member_id;
@@ -1131,11 +1288,36 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
           memberId = member.id;
         }
       }
+      const before = (await keyStore.listKeys()).find((item) => item.id === c.req.param("id"));
       const key = await keyStore.updateKey(c.req.param("id"), {
         ...(body.note !== undefined ? { note: String(body.note) } : {}),
         ...(memberId !== undefined ? { memberId } : {}),
+        ...(body.access !== undefined ? { access: body.access === "read" ? "read" as const : "write" as const } : {}),
+        ...(body.projectIds !== undefined || body.project_ids !== undefined
+          ? { projectIds: body.projectIds ?? body.project_ids ?? [] }
+          : {}),
+        ...(body.labelNames !== undefined || body.label_names !== undefined
+          ? { labelNames: body.labelNames ?? body.label_names ?? [] }
+          : {}),
       });
       if (!key) return c.json({ error: "API key not found" }, 404);
+      if (
+        before &&
+        (before.access !== key.access ||
+          JSON.stringify(before.projectIds) !== JSON.stringify(key.projectIds) ||
+          JSON.stringify(before.labelNames) !== JSON.stringify(key.labelNames) ||
+          before.restrictionMode !== key.restrictionMode)
+      ) {
+        await writeAdminAudit(db, {
+          spaceId: key.spaceId,
+          actorType: "admin_session",
+          actorLabel: "admin",
+          action: "scope change",
+          entityType: "api_key",
+          entityId: key.id,
+          summary: `Scope ${before.access}/${before.projectIds.join(",") || "all"}/${before.labelNames.join(",") || "all"} -> ${key.access}/${key.projectIds.join(",") || "all"}/${key.labelNames.join(",") || "all"}`,
+        });
+      }
       bus.emit("keys", key.id);
       return c.json({ key });
     } catch (err) {
@@ -1148,6 +1330,51 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
     if (!revoked) return c.json({ error: "Active key not found" }, 404);
     bus.emit("keys", revoked.id);
     return c.json({ key: revoked });
+  });
+
+  app.post("/api/keys/:id/rotate", async (c) => {
+    const rotated = await keyStore.rotateKey(c.req.param("id"), "web-ui");
+    if (!rotated) return c.json({ error: "Active key not found" }, 404);
+    bus.emit("keys", rotated.key.id);
+    return c.json(rotated, 201);
+  });
+
+  app.delete("/api/keys/:id", async (c) => {
+    const deleted = await keyStore.deleteRevokedKey(c.req.param("id"));
+    if (!deleted) return c.json({ error: "Revoked key not found" }, 404);
+    bus.emit("keys", deleted.id);
+    return c.json({ key: deleted });
+  });
+
+  app.get("/api/labels", async (c) => c.json({ labels: await notesStore.listLabels() }));
+
+  app.post("/api/labels", async (c) => {
+    try {
+      const body = (await c.req.json()) as { name?: string };
+      const label = await notesStore.createLabel(body.name ?? "");
+      return c.json({ label }, 201);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Failed to create label" }, 400);
+    }
+  });
+
+  app.patch("/api/labels/:name", async (c) => {
+    try {
+      const body = (await c.req.json()) as { name?: string; newName?: string; new_name?: string };
+      const next = String(body.name ?? body.newName ?? body.new_name ?? "");
+      const label = await notesStore.renameLabel(c.req.param("name"), next);
+      await keyStore.renameRestrictedLabel(currentSpaceId(), c.req.param("name").trim().toLowerCase(), label.name);
+      return c.json({ label });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Failed to rename label" }, 400);
+    }
+  });
+
+  app.delete("/api/labels/:name", async (c) => {
+    const name = c.req.param("name").trim().toLowerCase();
+    await notesStore.deleteLabel(name);
+    await keyStore.removeRestrictedLabel(currentSpaceId(), name);
+    return c.json({ ok: true });
   });
 
   // ---- Global Webhooks API ----
@@ -1253,6 +1480,16 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
         group: c.req.query("group") || c.req.query("group_id") || undefined,
         limit: c.req.query("limit") ? Number(c.req.query("limit")) : 50,
       });
+      const scope = keyScopeOf(callerOf(c).key);
+      if (scope) {
+        const projects = await notesStore.listProjects(true);
+        const visible = [];
+        for (const change of result.changes) {
+          const note = await notesStore.getNoteById(change.recordId);
+          if (note && noteVisible(note, scope, projects)) visible.push(change);
+        }
+        result.changes = visible;
+      }
       return c.json(result);
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : "Failed to list changes" }, 400);

@@ -11,6 +11,13 @@ import { parseLabelFilters } from "./labels.js";
 import { alreadyShipped, namesPerson, normalizeTags, slugify, titleScore } from "./match.js";
 import type { NotesStore } from "./store.js";
 import type { BoardNote, MutationActorInput } from "./types.js";
+import {
+  applyCreateDefaults,
+  assertMoveAllowed,
+  assertNoteVisible,
+  noteVisible,
+  scopeFromIdentity,
+} from "./key-scope.js";
 
 type Args = Record<string, unknown>;
 
@@ -557,7 +564,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
         caller: str,
         include_trashed: { type: "boolean" },
       }),
-      async handler(args): Promise<McpToolResult> {
+      async handler(args, ctx): Promise<McpToolResult> {
         const project = optional(args, "project", 80);
         const folder = optional(args, "folder", 80).toLowerCase();
         const targetFor = optional(args, "assigned_to", 80) || optional(args, "for", 80);
@@ -565,6 +572,11 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
         const includeTrashed = Boolean(args.include_trashed);
 
         let notes = await store.listAllNotes(includeTrashed);
+        const scope = scopeFromIdentity(ctx.identity);
+        if (scope) {
+          const projects = await store.listProjects(true);
+          notes = notes.filter((note) => noteVisible(note, scope, projects));
+        }
         if (project) {
           const pSlug = slugify(project);
           notes = notes.filter((n) => slugify(n.project) === pSlug);
@@ -596,12 +608,18 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
       inputSchema: schema({
         include_archived: { type: "boolean" },
       }),
-      async handler(args): Promise<McpToolResult> {
+      async handler(args, ctx): Promise<McpToolResult> {
         const includeArchived = Boolean(args.include_archived);
-        const [projects, notes] = await Promise.all([
+        const [allProjects, notes] = await Promise.all([
           store.listProjects(includeArchived),
           store.listAllNotes(false),
         ]);
+        const scope = scopeFromIdentity(ctx.identity);
+        const projects = scope?.projectIds.length
+          ? allProjects.filter((project) => scope.projectIds.includes(project.id))
+          : scope?.restrictionMode === "deny_all"
+            ? []
+            : allProjects;
 
         const counts = new Map<string, number>();
         for (const note of notes) {
@@ -628,11 +646,12 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
       name: "get_note",
       description: "Read one note by id, including metadata and tags.",
       inputSchema: schema({ id: str }, ["id"]),
-      async handler(args): Promise<McpToolResult> {
+      async handler(args, ctx): Promise<McpToolResult> {
         const id = need(args, "id", 120);
         const note = await store.getNoteById(id);
-        if (!note) throw new Error(`Note not found: ${id}`);
-        return { text: formatFullNote(note), target: note.id };
+        const projects = await store.listProjects(true);
+        assertNoteVisible(note, scopeFromIdentity(ctx.identity), projects);
+        return { text: formatFullNote(note!), target: note!.id };
       },
     },
 
@@ -641,9 +660,14 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
       name: "search_notes",
       description: "Search titles, bodies, projects, and tags across non-trashed notes.",
       inputSchema: schema({ query: str }, ["query"]),
-      async handler(args): Promise<McpToolResult> {
+      async handler(args, ctx): Promise<McpToolResult> {
         const query = need(args, "query", 200).toLowerCase();
-        const notes = await store.listAllNotes(false);
+        let notes = await store.listAllNotes(false);
+        const scope = scopeFromIdentity(ctx.identity);
+        if (scope) {
+          const projects = await store.listProjects(true);
+          notes = notes.filter((note) => noteVisible(note, scope, projects));
+        }
         const hits = notes.filter((n) => {
           const hay = `${n.title} ${n.body} ${n.project} ${n.folder} ${n.audience} ${n.claimedBy} ${n.caller?.name ?? ""} ${n.assignedTo?.name ?? ""} ${n.tags.join(" ")}`.toLowerCase();
           return hay.includes(query);
@@ -1374,7 +1398,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
         group: { ...str, description: "Optional assignment group id, name, or slug." },
         limit: { type: "number" },
       }),
-      async handler(args): Promise<McpToolResult> {
+      async handler(args, ctx): Promise<McpToolResult> {
         const result = await store.listChanges({
           cursor: optional(args, "cursor", 200) || undefined,
           assignedTo: optional(args, "assigned_to", 120) || undefined,
@@ -1382,6 +1406,14 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           group: optional(args, "group", 120) || undefined,
           limit: typeof args.limit === "number" ? args.limit : 50,
         });
+        const scope = scopeFromIdentity(ctx.identity);
+        const projects = await store.listProjects(true);
+        const visible = [];
+        for (const change of result.changes) {
+          const note = await store.getNoteById(change.recordId);
+          if (note && noteVisible(note, scope, projects)) visible.push(change);
+        }
+        result.changes = visible;
         const lines = result.changes.map(
           (change) =>
             `- seq=${change.seq} ${change.changeKind} ${change.recordId} "${change.title}" status=${change.status || "open"} assigned_to=${change.assignedToId || "none"} tags=${change.tags.join(",") || "none"}`,
@@ -1716,6 +1748,52 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     },
 
     {
+      name: "purge_note",
+      description: "Permanently delete a record. Admin only.",
+      inputSchema: schema({ id: str }, ["id"]),
+      async handler(args): Promise<McpToolResult> {
+        const id = need(args, "id", 120);
+        await store.purgeNote(id);
+        return { text: `Purged ${id}.`, target: id };
+      },
+    },
+    {
+      name: "create_label",
+      description: "Create a label in the current Space.",
+      inputSchema: schema({ name: str }, ["name"]),
+      async handler(args): Promise<McpToolResult> {
+        const label = await store.createLabel(need(args, "name", 48));
+        return { text: `Created label ${label.name}.` };
+      },
+    },
+    {
+      name: "rename_label",
+      description: "Rename a label. Key restrictions that used the old name are updated.",
+      inputSchema: schema({ name: str, new_name: str }, ["name", "new_name"]),
+      async handler(args): Promise<McpToolResult> {
+        const renamed = await store.renameLabel(need(args, "name", 48), need(args, "new_name", 48));
+        return { text: `Renamed label to ${renamed.name}.` };
+      },
+    },
+    {
+      name: "delete_label",
+      description: "Delete a label. Restricted keys that lose their last label stay restricted and match nothing.",
+      inputSchema: schema({ name: str }, ["name"]),
+      async handler(args): Promise<McpToolResult> {
+        await store.deleteLabel(need(args, "name", 48));
+        return { text: `Deleted label ${need(args, "name", 48)}.` };
+      },
+    },
+    {
+      name: "get_settings",
+      description: "Read Board settings visible to the caller.",
+      inputSchema: schema({}),
+      async handler(): Promise<McpToolResult> {
+        const settings = await store.getSettings();
+        return { text: JSON.stringify(settings) };
+      },
+    },
+    {
       name: "sweep_overdue",
       description:
         "Escalate overdue Board records once. Fires Assigned To, Caller, and Watch List webhooks with event escalated. Already-escalated records are skipped.",
@@ -1728,6 +1806,69 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
       },
     },
   ];
+
+  const recordTools = new Set([
+    "get_note",
+    "read_note",
+    "update_note",
+    "append_to_note",
+    "add_to_named_note",
+    "claim",
+    "complete",
+    "reopen_note",
+    "add_comment",
+    "set_project",
+    "set_tags",
+    "add_watcher",
+    "remove_watcher",
+    "link_records",
+    "unlink_records",
+    "delete_note",
+    "restore_note",
+    "list_activity",
+    "list_record_links",
+    "list_subtasks",
+    "purge_note",
+  ]);
+
+  for (const tool of tools) {
+    const inner = tool.handler;
+    tool.handler = async (args, ctx) => {
+      const scope = scopeFromIdentity(ctx.identity);
+      const projects = await store.listProjects(true);
+      if (tool.name === "create_note" || tool.name === "capture" || tool.name === "leave_handoff" || tool.name === "open_daily_note") {
+        const defaults = applyCreateDefaults(
+          scope,
+          {
+            project: typeof args.project === "string" ? args.project : undefined,
+            tags: Array.isArray(args.tags) ? args.tags.map(String) : undefined,
+          },
+          projects,
+        );
+        if (defaults.project) args.project = defaults.project;
+        if (defaults.tags) args.tags = defaults.tags;
+      }
+      if (recordTools.has(tool.name)) {
+        const rawId = String(args.id ?? args.from_id ?? args.record_id ?? "").trim();
+        if (rawId) {
+          const note = (await store.getNoteById(rawId)) ?? (await store.listAllNotes(true)).find((item) => item.title === rawId) ?? null;
+          if (note) assertNoteVisible(note, scope, projects);
+          else if (scope && (scope.restrictionMode === "deny_all" || scope.projectIds.length || scope.labelNames.length)) {
+            assertNoteVisible(null, scope, projects);
+          }
+        }
+      }
+      const result = await inner(args, ctx);
+      if (scope && (tool.name === "update_note" || tool.name === "set_project" || tool.name === "set_tags" || tool.name === "create_note")) {
+        const id = result.target;
+        if (id) {
+          const note = await store.getNoteById(id);
+          if (note) assertMoveAllowed(scope, { project: note.project, tags: note.tags, audience: note.audience }, projects);
+        }
+      }
+      return result;
+    };
+  }
 
   return defineToolModule({
     name: "notes",

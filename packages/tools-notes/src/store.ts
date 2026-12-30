@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { DbClient } from "@open-mcp/core";
+import { currentSpaceId, type DbClient } from "@open-mcp/core";
 import {
   deriveHandleFromName,
   memberMatchesQuery,
@@ -3542,5 +3542,100 @@ export class NotesStore {
       }
       this.emitChange("record_updated", dependent.id);
     }
+  }
+
+  async listLabels(): Promise<{ id: string; name: string; spaceId: string; version: number }[]> {
+    const res = await this.db.query<{ id: string; name: string; space_id: string; version: number }>(
+      "select id, name, space_id, version from labels order by name asc",
+    );
+    return res.rows.map((row) => ({
+      id: row.id,
+      name: row.name,
+      spaceId: row.space_id,
+      version: Number(row.version ?? 1) || 1,
+    }));
+  }
+
+  async createLabel(name: string): Promise<{ id: string; name: string; spaceId: string; version: number }> {
+    const normalized = name.trim().toLowerCase().slice(0, 48);
+    if (!normalized) throw new Error("Label name is required");
+    const spaceId = currentSpaceId();
+    const id = randomUUID();
+    await this.db.query(
+      `insert into labels (id, space_id, name, version) values ($1, $2, $3, 1)
+       on conflict (space_id, name) do nothing`,
+      [id, spaceId, normalized],
+    );
+    const existing = await this.db.query<{ id: string; name: string; space_id: string; version: number }>(
+      "select id, name, space_id, version from labels where space_id = $1 and name = $2 limit 1",
+      [spaceId, normalized],
+    );
+    const row = existing.rows[0];
+    if (!row) throw new Error("Failed to create label");
+    return { id: row.id, name: row.name, spaceId: row.space_id, version: Number(row.version ?? 1) || 1 };
+  }
+
+  async renameLabel(from: string, to: string): Promise<{ id: string; name: string }> {
+    const current = from.trim().toLowerCase();
+    const next = to.trim().toLowerCase();
+    if (!current || !next) throw new Error("Label name is required");
+    const spaceId = currentSpaceId();
+    const res = await this.db.query<{ id: string }>(
+      "update labels set name = $3, version = version + 1, updated_at = now() where space_id = $1 and name = $2 returning id",
+      [spaceId, current, next],
+    );
+    if (!res.rows[0]) throw new Error(`Label not found: ${current}`);
+    const notes = await this.listAllNotes(true);
+    for (const note of notes) {
+      if (!note.tags.includes(current) && note.audience !== current) continue;
+      const tags = note.tags.map((tag) => (tag === current ? next : tag));
+      await this.updateNote(note.id, { tags, audience: note.audience === current ? next : note.audience });
+    }
+    const keys = await this.db.query<{ id: string; label_names: string }>(
+      "select id, label_names from mcp_keys where space_id = $1",
+      [spaceId],
+    );
+    for (const key of keys.rows) {
+      const names = JSON.parse(key.label_names || "[]") as string[];
+      if (!names.includes(current)) continue;
+      const updated = names.map((name) => (name === current ? next : name));
+      await this.db.query("update mcp_keys set label_names = $2 where id = $1", [key.id, JSON.stringify(updated)]);
+    }
+    return { id: res.rows[0].id, name: next };
+  }
+
+  async deleteLabel(name: string): Promise<void> {
+    const current = name.trim().toLowerCase();
+    const spaceId = currentSpaceId();
+    await this.db.query("delete from labels where space_id = $1 and name = $2", [spaceId, current]);
+    const keys = await this.db.query<{ id: string; label_names: string; restriction_mode: string }>(
+      "select id, label_names, restriction_mode from mcp_keys where space_id = $1",
+      [spaceId],
+    );
+    for (const key of keys.rows) {
+      const names = JSON.parse(key.label_names || "[]") as string[];
+      if (!names.includes(current)) continue;
+      const updated = names.filter((item) => item !== current);
+      const mode = updated.length === 0 ? "deny_all" : key.restriction_mode;
+      await this.db.query(
+        "update mcp_keys set label_names = $2, restriction_mode = $3 where id = $1",
+        [key.id, JSON.stringify(updated), mode],
+      );
+    }
+    const notes = await this.listAllNotes(true);
+    for (const note of notes) {
+      if (!note.tags.includes(current)) continue;
+      await this.updateNote(note.id, { tags: note.tags.filter((tag) => tag !== current) });
+    }
+  }
+
+  async purgeNote(id: string): Promise<void> {
+    const existing = await this.getNoteById(id);
+    if (!existing) throw new Error(`Note not found: ${id}`);
+    await this.db.query("delete from record_activities where record_id = $1", [id]);
+    await this.db.query("delete from record_links where from_id = $1 or to_id = $1", [id]);
+    await this.db.query("delete from board_change_log where record_id = $1", [id]);
+    await this.db.query("delete from board_notes where id = $1", [id]);
+    this.emitChange("board", id);
   }
 }
