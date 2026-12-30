@@ -166,14 +166,14 @@ describe("upgrade host grace, Serve cookies, rate limits, and audit", () => {
       pgliteDataDir: "memory://",
       publicUrl: "https://board.tailnet.example",
       adminPassword: TEST_ADMIN_PASSWORD,
-      trustProxy: false,
+      trustProxy: true,
       adminLoginMaxFailures: 2,
       adminLoginGlobalMaxFailures: 30,
       adminLoginWindowMs: 60_000,
     });
     const bound = await listen(app);
     try {
-      const login = (ip: string) => new Promise<number>((resolve, reject) => {
+      const login = (ip: string, tailscaleLogin?: string) => new Promise<number>((resolve, reject) => {
         const req = httpRequest({
           hostname: "127.0.0.1",
           port: bound.port,
@@ -184,6 +184,7 @@ describe("upgrade host grace, Serve cookies, rate limits, and audit", () => {
             host: "board.tailnet.example",
             origin: "https://board.tailnet.example",
             "x-forwarded-for": ip,
+            ...(tailscaleLogin ? { "tailscale-user-login": tailscaleLogin } : {}),
           },
         }, (res) => {
           res.resume();
@@ -196,6 +197,9 @@ describe("upgrade host grace, Serve cookies, rate limits, and audit", () => {
       expect(await login("203.0.113.10")).toBe(401);
       expect(await login("203.0.113.10")).toBe(429);
       expect(await login("203.0.113.11")).toBe(401);
+      expect(await login("198.51.100.1", "phone@example.com")).toBe(401);
+      expect(await login("198.51.100.2", "phone@example.com")).toBe(401);
+      expect(await login("198.51.100.3", "phone@example.com")).toBe(429);
 
       const locked = await createOpenMcpApp({
         db: await createDbClient({ pgliteDataDir: "memory://" }),
