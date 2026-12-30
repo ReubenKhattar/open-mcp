@@ -58,9 +58,10 @@ test("logout clears in-memory Board state, drafts for the session, and live upda
   expect(eventFetches).toBe(0);
 
   const manifest = await page.request.get(`${origin}/manifest.webmanifest`);
-  expect([200, 404]).toContain(manifest.status());
-  if (manifest.ok()) {
-    const body = await manifest.json() as { start_url?: string; scope?: string };
-    expect(body.start_url === "./" || body.start_url === "." || body.start_url === "/").toBeTruthy();
-  }
+  expect(manifest.status()).toBe(200);
+  const body = await manifest.json() as { start_url?: string; scope?: string };
+  expect(body.start_url === "./" || body.start_url === "." || body.start_url === "/").toBeTruthy();
+  expect(body.scope === "./" || body.scope === "." || body.scope === "/").toBeTruthy();
+  const worker = await page.request.get(`${origin}/sw.js`);
+  expect(worker.status()).toBe(200);
 });
