@@ -1,7 +1,8 @@
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import type { DbClient } from "./db.js";
+import type { DbClient, DbMigration } from "./db.js";
+import { CORE_MIGRATIONS } from "./migrations.js";
 import {
   denylistHas,
   durableWriteJson,
@@ -186,6 +187,59 @@ function snapshotIsPreSpaces(snapshot: BackupSnapshot): boolean {
   return !note || !("space_id" in note);
 }
 
+function snapshotMigrationIds(snapshot: BackupSnapshot): Set<string> | null {
+  const rows = snapshot.tables.open_mcp_migrations;
+  if (!rows) return null;
+  return new Set(rows.map((row) => String(row.id ?? "")).filter(Boolean));
+}
+
+function snapshotMissingMigration(snapshot: BackupSnapshot, id: string): boolean {
+  const backupIds = snapshotMigrationIds(snapshot);
+  if (backupIds) return !backupIds.has(id);
+  if (id === "core_0006_key_scopes") {
+    const key = snapshot.tables.mcp_keys?.[0];
+    return !key || !("access" in key);
+  }
+  if (id === "notes_0011_labels") return !snapshot.tables.labels;
+  return false;
+}
+
+async function dropKeyScopeSchemaForRollback(tx: DbClient): Promise<void> {
+  await tx.query("drop table if exists labels");
+  await tx.query("drop table if exists admin_audit_log");
+  await tx.query("alter table if exists mcp_keys drop column if exists access");
+  await tx.query("alter table if exists mcp_keys drop column if exists project_ids");
+  await tx.query("alter table if exists mcp_keys drop column if exists label_names");
+  await tx.query("alter table if exists mcp_keys drop column if exists restriction_mode");
+  await tx.query("delete from open_mcp_migrations where id in ('core_0006_key_scopes', 'notes_0011_labels')");
+}
+
+async function rollbackMigrationsMissingFromBackup(
+  tx: DbClient,
+  snapshot: BackupSnapshot,
+  migrations: DbMigration[],
+): Promise<void> {
+  const backupIds = snapshotMigrationIds(snapshot);
+  if (backupIds) {
+    const applied = await tx.query<{ id: string }>("select id from open_mcp_migrations");
+    const appliedIds = new Set(applied.rows.map((row) => row.id));
+    const reversing = [...migrations]
+      .reverse()
+      .filter((migration) => migration.down && appliedIds.has(migration.id) && !backupIds.has(migration.id));
+    for (const migration of reversing) {
+      await tx.exec(migration.down!);
+      await tx.query("delete from open_mcp_migrations where id = $1", [migration.id]);
+    }
+  }
+  if (snapshotMissingMigration(snapshot, "notes_0011_labels")) {
+    await tx.query("drop table if exists labels");
+    await tx.query("delete from open_mcp_migrations where id = $1", ["notes_0011_labels"]);
+  }
+  if (snapshotMissingMigration(snapshot, "core_0006_key_scopes")) {
+    await dropKeyScopeSchemaForRollback(tx);
+  }
+}
+
 async function dropSpaceSchemaForRollback(tx: DbClient): Promise<void> {
   const spaces = await tx.query<{ table_name: string }>(
     `select table_name from information_schema.tables
@@ -235,6 +289,15 @@ async function dropSpaceSchemaForRollback(tx: DbClient): Promise<void> {
   await tx.query("drop index if exists assignment_groups_space_id_id_uidx");
   await tx.query("drop index if exists projects_space_id_id_uidx");
   await tx.query("drop index if exists board_notes_space_id_id_uidx");
+  const leftover = await tx.query<{ indexname: string }>(
+    `select indexname from pg_indexes
+      where schemaname = 'public' and indexname like '%space%'`,
+  );
+  for (const row of leftover.rows) {
+    if (/^[a-z_][a-z0-9_]*$/i.test(row.indexname)) {
+      await tx.query(`drop index if exists ${quoteIdent(row.indexname)}`);
+    }
+  }
   await tx.query("update board_notes set assigned_to_id = '' where assigned_to_id is null");
   await tx.query("update board_notes set group_id = '' where group_id is null");
   await tx.query("update board_notes set caller_id = '' where caller_id is null");
@@ -244,8 +307,11 @@ async function dropSpaceSchemaForRollback(tx: DbClient): Promise<void> {
   await tx.query("alter table board_notes alter column assigned_to_id set not null");
   await tx.query("alter table board_notes alter column group_id set not null");
   await tx.query("alter table board_notes alter column caller_id set not null");
-  await tx.query("create unique index if not exists projects_slug_idx on projects (slug)");
-  await tx.query("create unique index if not exists assignment_groups_slug_idx on assignment_groups (slug)");
+  await tx.query("alter table projects add constraint projects_slug_key unique (slug)");
+  await tx.query("alter table assignment_groups add constraint assignment_groups_slug_key unique (slug)");
+  await tx.query("alter table directory_members add constraint directory_members_handle_key unique (handle)");
+  await tx.query("create index if not exists projects_slug_idx on projects (slug)");
+  await tx.query("create index if not exists assignment_groups_slug_idx on assignment_groups (slug)");
   await tx.query("create unique index if not exists directory_members_handle_idx on directory_members (lower(handle))");
 }
 
@@ -399,6 +465,7 @@ export async function restoreBackup(options: {
   keepKeysInactive?: boolean;
   revokeAllRestoredKeys?: boolean;
   rollbackPreV2?: boolean;
+  migrations?: DbMigration[];
 }): Promise<RestorePreview> {
   const preview = await previewRestore(options);
   if (preview.inactiveKeys && !options.keepKeysInactive && !options.revokeAllRestoredKeys) {
@@ -427,7 +494,9 @@ export async function restoreBackup(options: {
   const local = readDenylist(options.stateDir);
   const installId = local?.installId || snapshot.installId;
 
+  const migrations = options.migrations ?? CORE_MIGRATIONS;
   await options.db.withTransaction(async (tx) => {
+    await rollbackMigrationsMissingFromBackup(tx, snapshot, migrations);
     if (snapshotIsPreSpaces(snapshot)) {
       await dropSpaceSchemaForRollback(tx);
     }

@@ -96,10 +96,24 @@ export async function listSpaces(db: DbClient): Promise<SpaceRecord[]> {
   return res.rows.map(toSpace);
 }
 
+type SpaceLookupCache = {
+  ready?: Promise<boolean>;
+  refs: Map<string, Promise<SpaceRecord | null>>;
+};
+
+const spaceLookupStorage = new AsyncLocalStorage<SpaceLookupCache>();
+
+export function runWithSpaceLookupCache<T>(fn: () => T): T {
+  return spaceLookupStorage.run({ refs: new Map() }, fn);
+}
+
 export async function resolveSpaceRef(db: DbClient, raw: string | null | undefined): Promise<SpaceRecord | null> {
   const value = (raw ?? "").trim();
   if (!value || value === AUDIT_BOARD_SCOPE) return null;
-  if (!(await spacesTableReady(db))) {
+  const cache = spaceLookupStorage.getStore();
+  const ready = cache?.ready ?? spacesTableReady(db);
+  if (cache && !cache.ready) cache.ready = ready;
+  if (!(await ready)) {
     if (value === DEFAULT_SPACE_ID || value === DEFAULT_SPACE_SLUG) {
       return {
         id: DEFAULT_SPACE_ID,
@@ -112,14 +126,17 @@ export async function resolveSpaceRef(db: DbClient, raw: string | null | undefin
     }
     return null;
   }
-  const res = await db.query<SpaceRow>(
+  const cached = cache?.refs.get(value);
+  if (cached) return cached;
+  const pending = db.query<SpaceRow>(
     `select id, name, slug, version, created_at, updated_at
      from spaces
      where id = $1 or slug = $2
      limit 1`,
     [value, value.toLowerCase()],
-  );
-  return res.rows[0] ? toSpace(res.rows[0]) : null;
+  ).then((res) => (res.rows[0] ? toSpace(res.rows[0]) : null));
+  cache?.refs.set(value, pending);
+  return pending;
 }
 
 export function isBoardWideApiPath(path: string): boolean {

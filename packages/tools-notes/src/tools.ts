@@ -132,9 +132,6 @@ async function resolveNoteByNameOrId(
 ): Promise<BoardNote> {
   const byId = await store.getNoteById(nameOrId);
   if (byId && !byId.trashedAt) return byId;
-  if (/^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(nameOrId) || /^(note|member|group|project|hook|key|del)-/i.test(nameOrId)) {
-    throw new Error(`Note not found: ${nameOrId}`);
-  }
 
   let notes = await store.listAllNotes(false);
   if (project) {
@@ -143,11 +140,12 @@ async function resolveNoteByNameOrId(
   }
   const exact = notes.find((note) => note.id === nameOrId || note.title.toLowerCase() === nameOrId.trim().toLowerCase());
   if (exact) return exact;
-  if (/^[a-z0-9]+(?:-[a-z0-9]+)+$/i.test(nameOrId.trim()) || /^[0-9a-f-]{36}$/i.test(nameOrId.trim())) {
-    throw new ScopeError(NOT_FOUND, 404, -32004);
+  const idShaped = /^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(nameOrId) || /^(note|member|group|project|hook|key|del)-/i.test(nameOrId);
+  if (idShaped) {
+    throw new Error(`Note not found: ${nameOrId}`);
   }
   const matches = matchesByName(notes, nameOrId);
-  if (matches.length === 0) throw new ScopeError(NOT_FOUND, 404, -32004);
+  if (matches.length === 0) throw new Error(`Note not found: ${nameOrId}`);
   return matches[0];
 }
 
@@ -1943,7 +1941,6 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
             ?? (await store.listAllNotes(true)).find((item) => item.title === rawId || item.id === rawId)
             ?? null;
           if (note) assertNoteVisible(note, scope, projects);
-          else assertNoteVisible(null, scope, projects);
         }
       }
       if (scope && (tool.name === "update_note" || tool.name === "set_project" || tool.name === "set_tags")) {

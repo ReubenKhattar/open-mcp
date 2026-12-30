@@ -251,6 +251,9 @@ export function createMcpHttpHandler(options: McpHandlerOptions) {
           }
           return rpcError(id, result.rpcCode, result.text, result.rpcData);
         }
+        if (result.isError && /not found|no matching|foreign key|violates foreign key/i.test(result.text)) {
+          return rpcError(id, -32004, "Not found.");
+        }
 
         if (identity.kind === "api_key") {
           await options.keyStore.logEvent({

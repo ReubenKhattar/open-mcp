@@ -156,7 +156,7 @@ export type ChangeTopic = (typeof CHANGE_TOPICS)[number];
 export interface ChangeEvent {
   type: ChangeTopic;
   recordId?: string;
-  spaceId?: string;
+  spaceId: string;
   at: string;
 }
 

@@ -24,8 +24,9 @@ import {
   listSpaces,
   isBoardWideApiPath,
   runWithSpace,
-  runAcrossSpaces,
+  runWithSpaceLookupCache,
   DEFAULT_SPACE_ID,
+  currentSpaceId,
   sha256Hex,
   timingSafeEqualStr,
   authorizeScope,
@@ -522,10 +523,12 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
     if (header === "board") {
       return c.json({ error: "not_found", code: "not_found" }, 404);
     }
-    const space = await resolveSpaceRef(db, header);
-    if (!space) return c.json({ error: "not_found", code: "not_found" }, 404);
-    c.header("X-Open-MCP-Space", space.id);
-    await runWithSpace(space.id, () => next());
+    return runWithSpaceLookupCache(async () => {
+      const space = await resolveSpaceRef(db, header);
+      if (!space) return c.json({ error: "not_found", code: "not_found" }, 404);
+      c.header("X-Open-MCP-Space", space.id);
+      await runWithSpace(space.id, () => next());
+    });
   });
 
   app.use("/api/*", async (c, next) => {
@@ -615,7 +618,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
         send({ type: "hello", at: new Date().toISOString() }, "hello");
         const scope = keyScopeOf((c as unknown as { get: (k: string) => unknown }).get("apiKey") as Parameters<typeof keyScopeOf>[0]);
         unsubscribe = bus.subscribe((change) => {
-          if (change.spaceId && change.spaceId !== spaceId) return;
+          if (!change.spaceId || change.spaceId !== spaceId) return;
           if (!change.recordId || !scope) {
             send(change, change.type);
             return;
@@ -850,7 +853,12 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       const result = await notesStore.importBoard(Array.isArray(body.notes) ? body.notes : []);
       return c.json(result);
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Import failed" }, 400);
+      const message = err instanceof Error ? err.message : "Import failed";
+      if (/not found|foreign key|violates|constraint|sql/i.test(message)) {
+        if (/not found|foreign key|violates/i.test(message)) return notFound(c);
+        return c.json({ error: "Import failed" }, 400);
+      }
+      return c.json({ error: message }, 400);
     }
   });
 
@@ -1351,7 +1359,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
         projectIds: body.projectIds ?? body.project_ids,
         labelNames: body.labelNames ?? body.label_names,
       });
-      bus.emit("keys", created.key.id);
+      bus.emit("keys", created.key.id, currentSpaceId());
       return c.json(created, 201);
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : "Failed to create key" }, 400);
@@ -1410,7 +1418,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
           summary: `Scope change on key ${key.label}`,
         });
       }
-      bus.emit("keys", key.id);
+      bus.emit("keys", key.id, currentSpaceId());
       return c.json({ key });
     } catch (err) {
       return routeError(c, err, "Failed to update key");
@@ -1429,7 +1437,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
         entityId: deleted.id,
         summary: `Deleted revoked key ${deleted.label} (${deleted.tokenPrefix})`,
       });
-      bus.emit("keys", deleted.id);
+      bus.emit("keys", deleted.id, currentSpaceId());
       return c.json({ key: deleted });
     } catch (err) {
       if (err instanceof Error && "reason" in err && (err as { reason: string }).reason === "active") {
@@ -1442,14 +1450,14 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
   app.post("/api/keys/:id/rotate", async (c) => {
     const rotated = await keyStore.rotateKey(c.req.param("id"), "web-ui");
     if (!rotated) return notFound(c);
-    bus.emit("keys", rotated.key.id);
+    bus.emit("keys", rotated.key.id, currentSpaceId());
     return c.json(rotated, 201);
   });
 
   app.post("/api/keys/:id/revoke", async (c) => {
     const revoked = await keyStore.revokeKey(c.req.param("id"), "web-ui");
     if (!revoked) return c.json({ error: "not_found", code: "not_found" }, 404);
-    bus.emit("keys", revoked.id);
+    bus.emit("keys", revoked.id, currentSpaceId());
     return c.json({ key: revoked });
   });
 
@@ -1676,7 +1684,11 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
   const sweepTimer =
     Number.isFinite(sweepMs) && sweepMs > 0
       ? setInterval(() => {
-          void runAcrossSpaces(() => notesStore.sweepOverdue()).catch(() => undefined);
+          void (async () => {
+            for (const space of await listSpaces(db)) {
+              await runWithSpace(space.id, () => notesStore.sweepOverdue());
+            }
+          })().catch(() => undefined);
         }, sweepMs)
       : undefined;
   if (sweepTimer && typeof sweepTimer === "object" && "unref" in sweepTimer) {
