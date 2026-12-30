@@ -144,10 +144,10 @@ test.describe("Board Directory workflow", () => {
       await expect(page.getByText("Platform")).toBeVisible();
       await page.getByText("Platform").click();
       await page.getByLabel("Add member to Platform").selectOption({ label: "Alfred (@alfred)" });
-      await page.getByRole("button", { name: "Add" }).click();
+      await page.getByRole("button", { name: "Add", exact: true }).click();
       await expect(page.locator(".plain-list").getByText("Alfred")).toBeVisible();
       await page.getByLabel("Add member to Platform").selectOption({ label: "Roob (@roob)" });
-      await page.getByRole("button", { name: "Add" }).click();
+      await page.getByRole("button", { name: "Add", exact: true }).click();
       await expect(page.locator(".plain-list").getByText("Roob")).toBeVisible();
 
       await json(origin, "/api/board", {
