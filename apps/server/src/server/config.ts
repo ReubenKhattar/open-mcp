@@ -14,6 +14,7 @@ export interface ServerConfig {
   databaseUrl?: string;
   pgliteDataDir: string;
   staticToken?: string;
+  mcpTokenSpace?: string;
   hookSecret?: string;
   globalWebhookUrl?: string;
   adminPassword?: string;
@@ -142,6 +143,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     databaseUrl: env.DATABASE_URL?.trim() || undefined,
     pgliteDataDir: env.PGLITE_DATA_DIR?.trim() || ".open-mcp-data",
     staticToken: env.MCP_TOKEN?.trim() || undefined,
+    mcpTokenSpace: env.OPEN_MCP_MCP_TOKEN_SPACE?.trim() || undefined,
     hookSecret: env.OPEN_MCP_HOOK_KEY?.trim() || env.NOTE_HOOK_KEY?.trim() || undefined,
     globalWebhookUrl: env.OPEN_MCP_WEBHOOK_URL?.trim() || undefined,
     adminPassword: env.ADMIN_PASSWORD?.trim() || undefined,
