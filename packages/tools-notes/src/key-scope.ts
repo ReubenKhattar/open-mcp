@@ -170,9 +170,29 @@ export function redactWebhookPayload(
     return { id: value.id, ...(typeof value.version === "number" ? { version: value.version } : {}) };
   };
   const out: Record<string, unknown> = { ...redacted };
-  if ("record" in out) out.record = hideRecord(out.record);
+  const recordHidden = (value: unknown): boolean => {
+    if (!isRecord(value) || typeof value.id !== "string") return false;
+    if (visibleIds.has(value.id)) return false;
+    const note = allNotes.find((item) => item.id === value.id);
+    return !(note && noteVisible(note, scope, projects));
+  };
+  if ("record" in out && recordHidden(out.record)) {
+    delete out.comment;
+    delete out.changes;
+    delete out.tags;
+    out.record = hideRecord(out.record);
+  } else if ("record" in out) {
+    out.record = hideRecord(out.record);
+  }
   if (typeof out.id === "string" && typeof out.title === "string" && !visibleIds.has(out.id)) {
     return { id: out.id, ...(typeof out.version === "number" ? { version: out.version } : {}) };
+  }
+  if (typeof out.id === "string" && recordHidden({ id: out.id })) {
+    delete out.comment;
+    delete out.changes;
+    delete out.tags;
+    delete out.title;
+    delete out.body;
   }
   return out;
 }

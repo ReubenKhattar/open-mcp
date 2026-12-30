@@ -864,6 +864,9 @@ export class NotesStore {
           const nestedId = String((nested as { id?: unknown }).id ?? "");
           if (nestedId && !(await allowed(nestedId))) {
             out[key] = { id: nestedId };
+            delete out.comment;
+            delete out.changes;
+            delete out.tags;
             continue;
           }
         }
@@ -880,6 +883,9 @@ export class NotesStore {
         delete stripped.record;
         delete stripped.title;
         delete stripped.body;
+        delete stripped.comment;
+        delete stripped.changes;
+        delete stripped.tags;
       }
       return stripped;
     }
@@ -2585,11 +2591,31 @@ export class NotesStore {
       ? await this.db.query("select id from note_hooks where id = $1 and space_id = $2", [id, space])
       : await this.db.query("select id from note_hooks where id = $1", [id]);
     if (!existing.rows[0]) return false;
-    await this.cancelQueuedDeliveries("global", id, "hook_deleted");
-    const res = space
-      ? await this.db.query("delete from note_hooks where id = $1 and space_id = $2 and version = $3", [id, space, expectedVersion])
-      : await this.db.query("delete from note_hooks where id = $1 and version = $2", [id, expectedVersion]);
-    if ((res.rowCount ?? 0) === 0) {
+    const deleted = await this.db.withTransaction(async () => {
+      const locked = space
+        ? await this.db.query<{ id: string }>(
+            "select id from note_hooks where id = $1 and space_id = $2 and version = $3 for update",
+            [id, space, expectedVersion],
+          )
+        : await this.db.query<{ id: string }>(
+            "select id from note_hooks where id = $1 and version = $2 for update",
+            [id, expectedVersion],
+          );
+      if (!locked.rows[0]) return false;
+      const gone = space
+        ? await this.db.query<{ id: string }>(
+            "delete from note_hooks where id = $1 and space_id = $2 and version = $3 returning id",
+            [id, space, expectedVersion],
+          )
+        : await this.db.query<{ id: string }>(
+            "delete from note_hooks where id = $1 and version = $2 returning id",
+            [id, expectedVersion],
+          );
+      if (!gone.rows[0]) return false;
+      await this.cancelQueuedDeliveries("global", id, "hook_deleted");
+      return true;
+    });
+    if (!deleted) {
       const latest = (await this.listHooks()).find((hook) => hook.id === id);
       if (!latest) return false;
       throw new VersionConflictError(latest, latest.version);
@@ -4450,7 +4476,14 @@ export class NotesStore {
     skipped: number;
     conflicts: { id: string; current: BoardNote; incoming: Record<string, unknown> }[];
   }> {
-    return this.suppressRecordWebhooks.run(true, () => this.db.withTransaction(() => this.importBoardInTx(notesInput)));
+    const result = await this.suppressRecordWebhooks.run(true, () => this.db.withTransaction(() => this.importBoardInTx(notesInput)));
+    if (result.imported || result.updated) this.emitChange("board");
+    await this.emitSpaceCompletion("import.completed", this.spaceId(), {
+      imported: result.imported,
+      updated: result.updated,
+      skipped: result.skipped,
+    });
+    return result;
   }
 
   private async importBoardInTx(notesInput: Record<string, unknown>[]): Promise<{
@@ -4569,8 +4602,6 @@ export class NotesStore {
       }
     }
 
-    if (imported || updated) this.emitChange("board");
-    await this.emitSpaceCompletion("import.completed", this.spaceId(), { imported, updated, skipped });
     return { imported, updated, skipped, conflicts };
     } catch (err) {
       this.importFailure(err);

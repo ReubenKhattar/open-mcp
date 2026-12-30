@@ -58,4 +58,33 @@ describe("webhook payload key-scope redaction", () => {
     expect(text).not.toContain(hidden.title);
     expect(text).toContain(hidden.id);
   });
+
+  it("strips sibling comment, changes, and tags when the record is hidden", () => {
+    const visible = note({ id: "pub-1", title: "Public card", tags: ["pub"] });
+    const hidden = note({ id: "hid-1", title: "payroll secret zebra", tags: ["payroll"] });
+    const scope = {
+      access: "write" as const,
+      projectIds: [],
+      labelNames: ["pub"],
+      restrictionMode: "open" as const,
+      spaceId: "spc_default",
+    };
+    for (const field of ["comment", "changes", "tags"] as const) {
+      const payload: Record<string, unknown> = {
+        event: "updated",
+        record: { id: hidden.id, title: hidden.title },
+        comment: "secret comment about payroll",
+        changes: { body: { from: "old secret", to: "new secret" } },
+        tags: ["payroll", "secret-tag"],
+      };
+      const redacted = redactWebhookPayload(payload, scope, [], [visible, hidden]) as Record<string, unknown>;
+      const text = JSON.stringify(redacted);
+      expect(text, field).not.toContain("secret comment about payroll");
+      expect(text, field).not.toContain("old secret");
+      expect(text, field).not.toContain("secret-tag");
+      expect(redacted.comment).toBeUndefined();
+      expect(redacted.changes).toBeUndefined();
+      expect(redacted.tags).toBeUndefined();
+    }
+  });
 });

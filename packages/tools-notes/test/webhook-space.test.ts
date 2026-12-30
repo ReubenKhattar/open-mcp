@@ -237,6 +237,44 @@ describe("Board webhook Space payload, signatures, and queues", () => {
     expect(delivery?.deadReason).toBe("space_mismatch");
   });
 
+  it("keeps a retrying delivery after a stale hook delete and cancels it on a matching delete", async () => {
+    await withHookServer(async (port, received) => {
+      const hook = await store.saveHook({ name: "Stale delete hook", url: `http://127.0.0.1:${port}/stale-delete` });
+      await db.query(
+        `insert into webhook_deliveries
+           (id, event_id, target_type, target_id, target_name, target_url, event, record_id, payload_json,
+            attempt_count, ok, status, route, next_attempt_at, space_id)
+         values ('del-stale-retry', 'evt-stale', 'global', $1, $2, $3, 'updated', '', '{}', 1, false, 'retrying', 'global', now(), 'spc_default')`,
+        [hook.id, hook.name, hook.url],
+      );
+      await store.saveHook({ id: hook.id, name: "Stale delete hook renamed", url: hook.url, expectedVersion: hook.version });
+      await expect(store.deleteHook(hook.id, hook.version)).rejects.toMatchObject({ code: "version_conflict" });
+      const still = (await store.listHooks()).find((item) => item.id === hook.id);
+      expect(still).toBeTruthy();
+      const retrying = await store.getDelivery("del-stale-retry");
+      expect(retrying?.status).toBe("retrying");
+      expect(retrying?.deadReason ?? "").not.toBe("hook_deleted");
+      received.length = 0;
+      await store.processDelivery("del-stale-retry", { force: true });
+      expect(received.some((item) => item.path === "/stale-delete")).toBe(true);
+      const delivered = await store.getDelivery("del-stale-retry");
+      expect(delivered?.status).toBe("delivered");
+
+      const current = (await store.listHooks()).find((item) => item.id === hook.id)!;
+      await db.query(
+        `insert into webhook_deliveries
+           (id, event_id, target_type, target_id, target_name, target_url, event, record_id, payload_json,
+            attempt_count, ok, status, route, next_attempt_at, space_id)
+         values ('del-ok-pending', 'evt-ok', 'global', $1, $2, $3, 'updated', '', '{}', 0, false, 'pending', 'global', now(), 'spc_default')`,
+        [current.id, current.name, current.url],
+      );
+      expect(await store.deleteHook(current.id, current.version)).toBe(true);
+      const cancelled = await store.getDelivery("del-ok-pending");
+      expect(cancelled?.status).toBe("dead");
+      expect(cancelled?.deadReason).toBe("hook_deleted");
+    });
+  });
+
   it("cancels queued deliveries when a hook is disabled", async () => {
     const member = await store.createMember({
       name: "Disable Bot",
@@ -577,6 +615,58 @@ describe("Board webhook Space payload, signatures, and queues", () => {
     });
   });
 
+  it("emits import.completed only after a committed import, and emits nothing when the import rolls back", async () => {
+    const boardEvents: string[] = [];
+    const watched = new NotesStore(db, {
+      defaultProject: "Inbox",
+      hookSecret: "unit-test-secret-encryption-key-2026",
+      environment: "production",
+      publicUrl: "https://board.example",
+      startQueueWorker: false,
+      onChange: (event) => {
+        if (event.type === "board") boardEvents.push(event.type);
+      },
+    });
+    try {
+      await withHookServer(async (port, received) => {
+        await watched.saveHook({ name: "Import completion", url: `http://127.0.0.1:${port}/import-complete` });
+        received.length = 0;
+        boardEvents.length = 0;
+        await expect(
+          watched.importBoard([
+            {
+              id: "imp-rollback-1",
+              title: "Rolled back import",
+              callerId: "missing-member-for-import",
+              updatedAt: new Date().toISOString(),
+            },
+          ]),
+        ).rejects.toThrow(/Directory member not found/);
+        await watched.flushNotifications();
+        expect(received.filter((item) => item.body.event === "import.completed")).toHaveLength(0);
+        expect(boardEvents).toHaveLength(0);
+        expect(await watched.getNoteById("imp-rollback-1")).toBeNull();
+
+        received.length = 0;
+        boardEvents.length = 0;
+        await watched.importBoard([
+          {
+            id: "imp-commit-1",
+            title: "Committed import",
+            updatedAt: new Date().toISOString(),
+          },
+        ]);
+        await watched.flushNotifications();
+        const completed = received.filter((item) => item.body.event === "import.completed");
+        expect(completed).toHaveLength(1);
+        expect(boardEvents.length).toBeGreaterThan(0);
+        expect(await watched.getNoteById("imp-commit-1")).toBeTruthy();
+      });
+    } finally {
+      await watched.close();
+    }
+  });
+
   it("lets two overlapping imports finish without suppressing each other", async () => {
     await withHookServer(async (port, received) => {
       await store.saveHook({ name: "Overlap audit", url: `http://127.0.0.1:${port}/overlap` });
@@ -638,6 +728,48 @@ describe("Board webhook Space payload, signatures, and queues", () => {
       const spaces = received.filter((item) => item.body.event === "restore.completed").map((item) => item.body.space_id);
       expect(spaces).toEqual(expect.arrayContaining(["spc_a", "spc_b"]));
     });
+  });
+
+  it("strips sibling comment, changes, and tags from a confined out-of-filter payload", async () => {
+    const hook = await store.saveHook({
+      name: "Confine filter",
+      url: "http://127.0.0.1:9/confine-filter",
+      webhookLabels: ["for:alfred"],
+    });
+    const hidden = await store.createNote({ title: "Confine hidden card", kind: "task", tags: ["watchdog"] });
+    const confine = (store as unknown as {
+      confineHookPayload: (
+        payload: unknown,
+        spaceId: string,
+        recordId: string,
+        targetType: "global",
+        targetId: string,
+        route?: string,
+      ) => Promise<Record<string, unknown>>;
+    }).confineHookPayload.bind(store);
+    for (const field of ["comment", "changes", "tags"] as const) {
+      const confined = await confine(
+        {
+          id: hidden.id,
+          title: hidden.title,
+          comment: "confine secret comment",
+          changes: { title: { from: "old-confine", to: "new-confine" } },
+          tags: ["watchdog", "confine-secret-tag"],
+        },
+        "spc_default",
+        hidden.id,
+        "global",
+        hook.id,
+        "global",
+      );
+      const text = JSON.stringify(confined);
+      expect(text, field).not.toContain("confine secret comment");
+      expect(text, field).not.toContain("old-confine");
+      expect(text, field).not.toContain("confine-secret-tag");
+      expect(confined.comment).toBeUndefined();
+      expect(confined.changes).toBeUndefined();
+      expect(confined.tags).toBeUndefined();
+    }
   });
 
   it("does not deliver a record that misses a hook filter, and keeps unmatched related ids out of the payload", async () => {

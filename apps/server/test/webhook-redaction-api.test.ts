@@ -47,6 +47,25 @@ describe("webhook routes redact scoped record echoes", () => {
     expect(mcp.body.error?.code === -32001 || mcp.res.status === 403 || /admin|denied|scope/i.test(mcp.text)).toBe(true);
   });
 
+  it("returns 409 for a stale hook delete and leaves the hook in place", async () => {
+    const created = await adminJson(instance, "/api/hooks", {
+      method: "POST",
+      body: JSON.stringify({ name: "Stale delete API hook", url: "http://127.0.0.1:9/stale-delete-api" }),
+    });
+    const hook = created.body.hook as { id: string; version: number; name: string; url: string };
+    await adminJson(instance, `/api/hooks/${hook.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ name: "Stale delete API hook renamed", url: hook.url }),
+    });
+    const stale = await adminJson(instance, `/api/hooks/${hook.id}`, {
+      method: "DELETE",
+      headers: { "If-Match": `"${hook.version}"` },
+    });
+    expect(stale.res.status).toBe(409);
+    const listed = await adminJson(instance, "/api/hooks");
+    expect(((listed.body.hooks as { id: string }[]) ?? []).some((item) => item.id === hook.id)).toBe(true);
+  });
+
   it("redacts a stale hook conflict current payload if a record is echoed", async () => {
     await adminJson(instance, `/api/hooks/${hookId}`, {
       method: "PATCH",
