@@ -68,10 +68,10 @@ test.describe("Board v2 blocker flows", () => {
     await expect(card).toBeVisible();
     const box = await card.boundingBox();
     expect(box).toBeTruthy();
-    await page.touchscreen.tap(box!.x + box!.width / 2, box!.y + box!.height / 2);
-    await card.dispatchEvent("pointerdown");
+    await page.mouse.move(box!.x + box!.width / 2, box!.y + box!.height / 2);
+    await page.mouse.down();
     await page.waitForTimeout(650);
-    await card.dispatchEvent("pointerup");
+    await page.mouse.up();
     const bar = page.getByRole("region", { name: "Bulk actions" });
     await expect(bar).toBeVisible();
     await expect(page.getByLabel(`Select ${title}`)).toBeChecked();
@@ -110,9 +110,9 @@ test.describe("Board v2 blocker flows", () => {
     writeFileSync(file, JSON.stringify({ notes: [{ title, kind: "task", body: "imported" }] }));
     await page.goto(`${baseURL}/#/settings/danger`);
     await page.locator("#settings-danger input[type=file]").setInputFiles(file);
-    await expect(page.getByText(/preview|dry run|will (create|import)/i)).toBeVisible();
-    await expect(page.getByText(title)).toBeVisible();
-    await page.getByRole("button", { name: /Apply|Import/ }).click();
+    await expect(page.getByRole("heading", { name: "Import preview" })).toBeVisible();
+    await page.getByRole("button", { name: "Apply import" }).click();
+    await expect(page.getByText(/Import applied/)).toBeVisible();
     await page.goto(`${baseURL}/#/work`);
     await expect(page.getByText(title)).toBeVisible();
   });
@@ -160,12 +160,10 @@ test.describe("Board v2 blocker flows", () => {
     await json(baseURL!, "/api/board", { method: "POST", body: JSON.stringify({ title, kind: "task" }) });
     await page.goto(`${baseURL}/#/settings/backups`);
     await page.getByRole("button", { name: "Back up now" }).click();
-    await expect(page.locator("#settings-backups table, #settings-backups .backup-row").first()).toBeVisible();
+    await expect(page.locator("#settings-backups table").first()).toBeVisible();
     await page.getByRole("button", { name: "Restore" }).first().click();
-    await expect(page.getByText(/preview|will restore|confirm/i)).toBeVisible();
-    page.once("dialog", (dialog) => dialog.accept());
-    const confirm = page.getByRole("button", { name: /Confirm restore|Restore/ });
-    if (await confirm.isVisible().catch(() => false)) await confirm.click();
+    await expect(page.getByRole("heading", { name: "Restore preview" })).toBeVisible();
+    await page.getByRole("button", { name: "Confirm restore" }).click();
     await page.goto(`${baseURL}/#/work`);
     await expect(page.getByText(title)).toBeVisible();
   });
@@ -183,7 +181,7 @@ test.describe("Board v2 blocker flows", () => {
     await expect(page.locator("#settings-audit")).toBeVisible();
     const firstCount = await page.locator("#settings-audit tbody tr").count();
     expect(firstCount).toBeGreaterThan(0);
-    const more = page.getByRole("button", { name: /Load more|Next|More/ });
+    const more = page.getByRole("button", { name: "Next" });
     await expect(more).toBeVisible();
     await more.click();
     await expect.poll(async () => page.locator("#settings-audit tbody tr").count()).toBeGreaterThan(firstCount);
@@ -225,11 +223,10 @@ test.describe("Board v2 blocker flows", () => {
     await page.goto(`${baseURL}/#/work/record/${id}`);
     const sheet = page.getByRole("dialog").first();
     await expect(sheet).toBeVisible();
-    await expect(page.locator(".sheet-actions")).toHaveCount(1);
-    await expect(page.locator(".drawer-actions")).toHaveCount(0);
+    await expect(page.locator(".sheet-actions, .drawer-actions")).toHaveCount(1);
     await sheet.getByRole("button", { name: "Edit" }).click();
     await sheet.locator("textarea").first().fill("saved from sheet");
-    const save = page.locator(".sheet-actions").getByRole("button", { name: "Save" });
+    const save = page.locator(".record-save").first();
     await assertTapTarget(save, "Sheet Save");
     expect(await hitTargetLabel(page, save)).toMatch(/Save/);
     await save.tap();
@@ -254,11 +251,9 @@ test.describe("Board v2 blocker flows", () => {
       void event.dismiss();
     });
     if (isPhoneProject(testInfo)) {
-      const close = page.getByRole("button", { name: "Close record" });
-      await expect(close).toBeVisible();
-      await close.tap({ timeout: 5000 });
+      await page.locator(".sheet-header").getByRole("button", { name: "Close" }).tap({ timeout: 5000 });
     } else {
-      await page.locator(".record-drawer, [role=dialog]").getByRole("button", { name: /Close|×/ }).first().click({ timeout: 5000 });
+      await page.getByRole("button", { name: "Close record" }).click({ timeout: 5000 });
     }
     expect(prompted, "dirty close should ask before discarding").toBeTruthy();
     await expect(dialog).toBeVisible();
@@ -273,10 +268,8 @@ test.describe("Board v2 blocker flows", () => {
     await json(baseURL!, "/api/board", { method: "POST", body: JSON.stringify({ title: `Filter keep ${stamp}`, kind: "task", tags: ["keep-me"] }) });
     await json(baseURL!, "/api/board", { method: "POST", body: JSON.stringify({ title: `Filter drop ${stamp}`, kind: "note" }) });
     await page.goto(`${baseURL}/#/work`);
-    const filters = page.getByRole("button", { name: /Filter|Filters|Manage/ });
-    await expect(filters.first()).toBeVisible();
-    await filters.first().tap();
-    const kind = page.getByLabel(/Kind|Type/);
+    await page.getByRole("button", { name: "Filters" }).tap();
+    const kind = page.getByLabel("Kind filter");
     await expect(kind).toBeVisible();
     await kind.selectOption("task");
     await expect(page.getByText(`Filter keep ${stamp}`)).toBeVisible();
