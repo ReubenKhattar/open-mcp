@@ -232,17 +232,13 @@ async function currentRevocationsOrEmpty(db: DbClient): Promise<DenylistEntry[]>
 }
 
 async function databaseLooksFresh(db: DbClient): Promise<boolean> {
-  try {
-    const tables = await listTables(db);
-    for (const table of tables) {
-      if (table === "open_mcp_migrations") continue;
-      const rows = await db.query(`select 1 as present from ${quoteIdent(table)} limit 1`);
-      if (rows.rows.length) return false;
-    }
-    return true;
-  } catch {
-    return true;
+  const tables = await listTables(db);
+  for (const table of tables) {
+    if (table === "open_mcp_migrations") continue;
+    const rows = await db.query(`select 1 as present from ${quoteIdent(table)} limit 1`);
+    if (rows.rows.length) return false;
   }
+  return true;
 }
 
 async function resetOwnedSequences(tx: DbClient): Promise<void> {
