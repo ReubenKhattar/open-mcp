@@ -5,10 +5,11 @@ import { adminJson as json, signInUi } from "./admin";
 test("global hook form and include/exclude chips", async ({ page, baseURL }) => {
   const origin = baseURL!;
   await signInUi(page, origin);
+  const hookName = `Filtered audit ${Date.now()}`;
   const created = await json(origin, "/api/hooks", {
     method: "POST",
     body: JSON.stringify({
-      name: "Filtered audit",
+      name: hookName,
       url: "http://127.0.0.1:9/audit",
       webhookLabels: ["for:alfred", "-watchdog"],
     }),
@@ -17,7 +18,7 @@ test("global hook form and include/exclude chips", async ({ page, baseURL }) => 
 
   await page.goto(`${origin}/#/settings/hooks`);
   await expect(page.getByRole("heading", { name: "Global hooks" })).toBeVisible();
-  await expect(page.getByText("Filtered audit")).toBeVisible();
+  await expect(page.getByText(hookName)).toBeVisible();
   await page.getByLabel("Label filters").fill("for:alfred, -watchdog");
   await expect(page.getByLabel("Label filters")).toHaveValue("for:alfred, -watchdog");
 

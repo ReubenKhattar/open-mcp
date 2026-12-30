@@ -48,7 +48,7 @@ export default defineConfig({
     },
   ],
   webServer: {
-    command: "node dist/server/index.js",
+    command: "sh -c 'rm -rf \"$PGLITE_DATA_DIR\" && node dist/server/index.js'",
     url: `http://127.0.0.1:${port}/api/health`,
     reuseExistingServer: false,
     timeout: 30000,
