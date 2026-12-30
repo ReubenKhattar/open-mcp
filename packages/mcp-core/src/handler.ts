@@ -2,6 +2,7 @@ import { parseBearer, timingSafeEqualStr } from "./crypto.js";
 import type { ApiKeyStore } from "./keys.js";
 import { publicOriginFromRequest, type OAuthStore } from "./oauth.js";
 import { AuthRateLimiter, clientIpFromRequest } from "./rate-limit.js";
+import { DEFAULT_SPACE_ID, mcpTokenSpaceId, runWithSpace } from "./space.js";
 import type { McpAuthIdentity, McpToolRegistry } from "./types.js";
 
 export const SUPPORTED_PROTOCOLS = ["2025-03-26", "2024-11-05"] as const;
@@ -25,6 +26,7 @@ export interface McpHandlerOptions {
   serverVersion?: string;
   publicOrigin?: string;
   staticToken?: string;
+  staticTokenSpace?: string;
   allowQueryToken?: boolean;
 }
 
@@ -34,6 +36,13 @@ function rpcResult(id: JsonRpcId, result: unknown) {
 
 function rpcError(id: JsonRpcId, code: number, message: string, data?: unknown) {
   return { jsonrpc: "2.0", id, error: data === undefined ? { code, message } : { code, message, data } };
+}
+
+function spaceArgMatches(boundSpace: string, spaceArg: string): boolean {
+  if (spaceArg === boundSpace) return true;
+  if (boundSpace === DEFAULT_SPACE_ID && spaceArg === "default") return true;
+  if (boundSpace.startsWith("spc_") && spaceArg === boundSpace.slice(4)) return true;
+  return false;
 }
 
 export function mcpCorsHeaders(): Record<string, string> {
@@ -96,13 +105,23 @@ export function createMcpHttpHandler(options: McpHandlerOptions) {
     if (!token) return null;
 
     if (options.staticToken?.trim() && timingSafeEqualStr(token, options.staticToken.trim())) {
-      return { kind: "static_token", id: "static", label: "static-token" };
+      return {
+        kind: "static_token",
+        id: "static",
+        label: "static-token",
+        spaceId: options.staticTokenSpace?.trim() || mcpTokenSpaceId(),
+      };
     }
 
     if (token.startsWith("omcp_oauth_") && options.oauthStore) {
       const oauth = await options.oauthStore.verifyAccessToken(token);
       if (oauth) {
-        return { kind: "oauth", id: `oauth:${oauth.clientId}`, label: oauth.userId };
+        return {
+          kind: "oauth",
+          id: `oauth:${oauth.clientId}`,
+          label: oauth.userId,
+          spaceId: oauth.spaceId || DEFAULT_SPACE_ID,
+        };
       }
       return null;
     }
@@ -114,6 +133,7 @@ export function createMcpHttpHandler(options: McpHandlerOptions) {
           kind: "api_key",
           id: key.id,
           label: key.label,
+          spaceId: key.spaceId || DEFAULT_SPACE_ID,
           ...(key.memberId ? { memberId: key.memberId } : {}),
         };
       }
@@ -169,19 +189,35 @@ export function createMcpHttpHandler(options: McpHandlerOptions) {
             ? (params.arguments as Record<string, unknown>)
             : {};
 
-        const result = await options.registry.callTool(toolName, args, { identity, request });
+        const spaceArg = typeof args.space === "string" ? args.space.trim() : "";
+        const boundSpace = identity.spaceId || DEFAULT_SPACE_ID;
+        if (spaceArg && !spaceArgMatches(boundSpace, spaceArg)) {
+          return rpcError(id, -32004, "Not found.");
+        }
+        const result = await runWithSpace(boundSpace, () =>
+          options.registry.callTool(toolName, args, { identity, request }),
+        );
+        if (result.isError && /not found|no matching|foreign key|violates foreign key/i.test(result.text)) {
+          return rpcError(id, -32004, "Not found.");
+        }
+        if (result.isError && /duplicate key|unique constraint|23505|already exists/i.test(result.text)) {
+          result.text = "record id already exists";
+        }
 
         if (identity.kind === "api_key") {
-          await options.keyStore.logEvent({
-            keyId: identity.id,
-            keyLabel: identity.label,
-            kind: "tool_call",
-            tool: toolName,
-            ok: !result.isError,
-            error: result.isError ? result.text.slice(0, 300) : "",
-            target: result.target ?? "",
-            actor: identity.label,
-          }).catch(() => undefined);
+          await runWithSpace(boundSpace, () =>
+            options.keyStore.logEvent({
+              keyId: identity.id,
+              keyLabel: identity.label,
+              kind: "tool_call",
+              tool: toolName,
+              ok: !result.isError,
+              error: result.isError ? result.text.slice(0, 300) : "",
+              target: result.target ?? "",
+              actor: identity.label,
+              spaceId: boundSpace,
+            }),
+          ).catch(() => undefined);
         }
 
         if (result.rpcError) {

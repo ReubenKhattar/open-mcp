@@ -32,7 +32,7 @@ export function storeError(c: Context, err: unknown, fallback: string, status: 4
   if (isVersionRequiredError(err)) return versionRequired(c);
   if (isInvalidIfMatchError(err)) return invalidIfMatch(c);
   const message = err instanceof Error ? err.message : fallback;
-  const notFound = /not found/i.test(message);
+  const notFound = /not found|foreign key|violates foreign key/i.test(message);
   return c.json({ error: notFound ? "not_found" : message, ...(notFound ? { code: "not_found" } : {}) }, notFound ? 404 : status);
 }
 

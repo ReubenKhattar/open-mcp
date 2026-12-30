@@ -126,8 +126,14 @@ async function resolveNoteByNameOrId(
     const pSlug = slugify(project);
     notes = notes.filter((n) => slugify(n.project) === pSlug);
   }
+  const idShaped = /^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(nameOrId) || /^(note|member|group|project|hook|key|del)-/i.test(nameOrId);
+  if (idShaped) {
+    const titled = notes.find((note) => !note.trashedAt && note.title.toLowerCase() === nameOrId.trim().toLowerCase());
+    if (titled) return titled;
+    throw new Error(`Note not found: ${nameOrId}`);
+  }
   const matches = matchesByName(notes, nameOrId);
-  if (matches.length === 0) throw new Error(`No matching note found for "${nameOrId}"`);
+  if (matches.length === 0) throw new Error(`Note not found: ${nameOrId}`);
   return matches[0];
 }
 
@@ -332,7 +338,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
         expected_version: { type: "integer", description: "Required when claiming by record id. Optional when claiming by title." },
       }, ["name"]),
       async handler(args, ctx): Promise<McpToolResult> {
-        const name = need(args, "name", 200);
+        const name = optional(args, "name", 200) || need(args, "id", 120);
         const project = optional(args, "project", 80);
         const byId = await store.getNoteById(name);
         const found = byId && !byId.trashedAt ? byId : await resolveNoteByNameOrId(store, name, project);
@@ -358,7 +364,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
       description: "Mark a handoff or task as done, optionally appending a short completion note. Requires expected_version. A missing expected_version returns JSON-RPC -32602 Version required. A stale expected_version returns JSON-RPC -32009.",
       inputSchema: schema({ name: str, note: str, project: str, actor: str, actor_id: str, expected_version: { type: "integer" } }, ["name"]),
       async handler(args, ctx): Promise<McpToolResult> {
-        const name = need(args, "name", 200);
+        const name = optional(args, "name", 200) || need(args, "id", 120);
         const project = optional(args, "project", 80);
         const completionNote = optional(args, "note", 10_000);
         const found = await resolveNoteByNameOrId(store, name, project);
@@ -793,8 +799,11 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
         const id = need(args, "id", 120);
         const existing = await store.getNoteById(id);
         if (!existing) throw new Error(`Note not found: ${id}`);
-        const expectedVersion = await requireNoteVersion(store, existing, args);
         const ownership = ownershipFrom(args);
+        for (const ref of [ownership.assignedTo, ownership.assignedToId, ownership.caller, ownership.callerId, ...(ownership.watchList ?? [])]) {
+          if (ref && !(await store.findMember(ref))) throw new Error(`Directory member not found: ${ref}`);
+        }
+        const expectedVersion = await requireNoteVersion(store, existing, args);
         const updated = await store.updateNote(id, {
           expectedVersion,
           ...(args.title !== undefined ? { title: cut(args.title, 200) } : {}),
@@ -1524,7 +1533,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
       description: "List Directory members on an assignment group roster.",
       inputSchema: schema({ id: { ...str, description: "Group id, name, or slug." } }, ["id"]),
       async handler(args): Promise<McpToolResult> {
-        const members = await store.listGroupMembers(need(args, "id", 120));
+        const members = await store.listGroupMembers(optional(args, "id", 120) || need(args, "group", 120));
         if (members.length === 0) return { text: "This assignment group has no members yet." };
         return { text: members.map((m) => `- ${m.name} (@${m.handle}) [${m.kind}] id: ${m.id}`).join("\n") };
       },
@@ -1613,8 +1622,10 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
       ),
       async handler(args, ctx): Promise<McpToolResult> {
         const found = await resolveNoteByNameOrId(store, need(args, "id", 200));
+        const member = need(args, "member", 120);
+        if (!(await store.findMember(member))) throw new Error(`Directory member not found: ${member}`);
         const expectedVersion = await requireNoteVersion(store, found, args);
-        const updated = await store.addWatcher(found.id, need(args, "member", 120), { ...actorFrom(args, ctx), expectedVersion });
+        const updated = await store.addWatcher(found.id, member, { ...actorFrom(args, ctx), expectedVersion });
         return {
           text: `Watch List for "${updated.title}": ${updated.watchers.map((m) => `@${m.handle}`).join(", ") || "(empty)"}`,
           target: updated.id,
@@ -1637,8 +1648,10 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
       ),
       async handler(args, ctx): Promise<McpToolResult> {
         const found = await resolveNoteByNameOrId(store, need(args, "id", 200));
+        const member = need(args, "member", 120);
+        if (!(await store.findMember(member))) throw new Error(`Directory member not found: ${member}`);
         const expectedVersion = await requireNoteVersion(store, found, args);
-        const updated = await store.removeWatcher(found.id, need(args, "member", 120), { ...actorFrom(args, ctx), expectedVersion });
+        const updated = await store.removeWatcher(found.id, member, { ...actorFrom(args, ctx), expectedVersion });
         return {
           text: `Watch List for "${updated.title}": ${updated.watchers.map((m) => `@${m.handle}`).join(", ") || "(empty)"}`,
           target: updated.id,
@@ -1774,8 +1787,10 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
         const toId = need(args, "to_id", 120);
         const kind = need(args, "kind", 20);
         const from = await store.getNoteById(fromId) ?? await resolveNoteByNameOrId(store, fromId);
+        const to = await store.getNoteById(toId) ?? await resolveNoteByNameOrId(store, toId);
+        if (!to) throw new Error(`Note not found: ${toId}`);
         const expectedVersion = await requireNoteVersion(store, from, args);
-        const link = await store.linkRecords(from.id, toId, kind, { ...actorFrom(args, ctx), expectedVersion });
+        const link = await store.linkRecords(from.id, to.id, kind, { ...actorFrom(args, ctx), expectedVersion });
         return { text: `Linked ${link.fromId} ${link.kind} ${link.toId}`, target: link.fromId };
       },
     },
@@ -1799,8 +1814,10 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
         const toId = need(args, "to_id", 120);
         const kind = need(args, "kind", 20);
         const from = await store.getNoteById(fromId) ?? await resolveNoteByNameOrId(store, fromId);
+        const to = await store.getNoteById(toId) ?? await resolveNoteByNameOrId(store, toId);
+        if (!to) throw new Error(`Note not found: ${toId}`);
         const expectedVersion = await requireNoteVersion(store, from, args);
-        const result = await store.unlinkRecords(from.id, toId, kind, { ...actorFrom(args, ctx), expectedVersion });
+        const result = await store.unlinkRecords(from.id, to.id, kind, { ...actorFrom(args, ctx), expectedVersion });
         return { text: result.removed ? `Unlinked ${fromId} ${kind} ${toId}` : "No matching link found.", target: fromId };
       },
     },
@@ -1848,11 +1865,21 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     },
   ];
 
+  for (const tool of tools) {
+    if (!tool.description.includes("caller's Space")) {
+      tool.description = `${tool.description} Results are limited to the caller's Space.`;
+    }
+    tool.inputSchema.properties.space = {
+      type: "string",
+      description: "Optional Space id or slug. A key may pass only its own Space. A different Space returns not found.",
+    };
+  }
+
   return defineToolModule({
     name: "notes",
     version: "0.2.0",
     description:
-      "Collaborative Board with Directory users/bots, caller/assigned_to/watch_list ownership, optional assignment groups and rosters, activity timeline, signed webhook delivery queue, label routing, changed-since polling, parent/subtask links, due dates, and webhook-first routing.",
+      "Collaborative Board with Directory users/bots, caller/assigned_to/watch_list ownership, optional assignment groups and rosters, activity timeline, signed webhook delivery queue, label routing, changed-since polling, parent/subtask links, due dates, and webhook-first routing. Results are limited to the caller's Space.",
     tools,
   });
 }

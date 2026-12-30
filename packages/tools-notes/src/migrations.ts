@@ -261,6 +261,335 @@ export const NOTES_MIGRATIONS: DbMigration[] = [
     `,
   },
   {
+    id: "notes_0009_spaces",
+    sql: `
+      create table if not exists spaces (
+        id text primary key,
+        name text not null,
+        slug text not null unique,
+        version integer not null default 1,
+        created_at timestamptz not null default now(),
+        updated_at timestamptz not null default now()
+      );
+
+      create unique index if not exists spaces_slug_idx on spaces (slug);
+
+      insert into spaces (id, name, slug, version)
+      values ('spc_default', 'Default', 'default', 1)
+      on conflict (id) do nothing;
+    `,
+  },
+  {
+    id: "notes_0010_space_columns",
+    sql: `
+      alter table board_notes add column if not exists space_id text not null default 'spc_default';
+      alter table directory_members add column if not exists space_id text not null default 'spc_default';
+      alter table assignment_groups add column if not exists space_id text not null default 'spc_default';
+      alter table group_members add column if not exists space_id text not null default 'spc_default';
+      alter table projects add column if not exists space_id text not null default 'spc_default';
+      alter table note_hooks add column if not exists space_id text not null default 'spc_default';
+      alter table webhook_deliveries add column if not exists space_id text not null default 'spc_default';
+      alter table board_change_log add column if not exists space_id text not null default 'spc_default';
+      alter table record_activities add column if not exists space_id text not null default 'spc_default';
+      alter table record_links add column if not exists space_id text not null default 'spc_default';
+      alter table mcp_keys add column if not exists space_id text not null default 'spc_default';
+      alter table mcp_key_events add column if not exists space_id text not null default 'spc_default';
+      alter table mcp_oauth_tokens add column if not exists space_id text not null default 'spc_default';
+      alter table mcp_oauth_codes add column if not exists space_id text not null default 'spc_default';
+      alter table board_notes add column if not exists project_id text;
+
+      update board_notes set space_id = 'spc_default' where space_id is null or space_id = '';
+      update directory_members set space_id = 'spc_default' where space_id is null or space_id = '';
+      update assignment_groups set space_id = 'spc_default' where space_id is null or space_id = '';
+      update group_members set space_id = 'spc_default' where space_id is null or space_id = '';
+      update projects set space_id = 'spc_default' where space_id is null or space_id = '';
+      update note_hooks set space_id = 'spc_default' where space_id is null or space_id = '';
+      update webhook_deliveries set space_id = 'spc_default' where space_id is null or space_id = '';
+      update board_change_log set space_id = 'spc_default' where space_id is null or space_id = '';
+      update record_activities set space_id = 'spc_default' where space_id is null or space_id = '';
+      update record_links set space_id = 'spc_default' where space_id is null or space_id = '';
+      update mcp_keys set space_id = 'spc_default' where space_id is null or space_id = '';
+      update mcp_key_events set space_id = 'spc_default' where space_id is null or space_id = '';
+      update mcp_oauth_tokens set space_id = 'spc_default' where space_id is null or space_id = '';
+      update mcp_oauth_codes set space_id = 'spc_default' where space_id is null or space_id = '';
+
+      update board_notes n
+         set project_id = p.id
+        from projects p
+       where n.project_id is null
+         and n.space_id = p.space_id
+         and (lower(n.project) = lower(p.name) or n.project = p.slug);
+
+      create index if not exists board_notes_space_id_idx on board_notes (space_id);
+      create index if not exists directory_members_space_id_idx on directory_members (space_id);
+      create index if not exists assignment_groups_space_id_idx on assignment_groups (space_id);
+      create index if not exists group_members_space_id_idx on group_members (space_id);
+      create index if not exists projects_space_id_idx on projects (space_id);
+      create index if not exists note_hooks_space_id_idx on note_hooks (space_id);
+      create index if not exists webhook_deliveries_space_id_idx on webhook_deliveries (space_id);
+      create index if not exists board_change_log_space_id_idx on board_change_log (space_id);
+      create index if not exists record_activities_space_id_idx on record_activities (space_id);
+      create index if not exists record_links_space_id_idx on record_links (space_id);
+      create index if not exists mcp_keys_space_id_idx on mcp_keys (space_id);
+      create index if not exists mcp_key_events_space_id_idx on mcp_key_events (space_id);
+      create index if not exists mcp_oauth_tokens_space_id_idx on mcp_oauth_tokens (space_id);
+      create index if not exists mcp_oauth_codes_space_id_idx on mcp_oauth_codes (space_id);
+      create index if not exists board_notes_project_id_idx on board_notes (project_id);
+
+      create unique index if not exists directory_members_space_id_id_uidx on directory_members (space_id, id);
+      create unique index if not exists assignment_groups_space_id_id_uidx on assignment_groups (space_id, id);
+      create unique index if not exists projects_space_id_id_uidx on projects (space_id, id);
+      create unique index if not exists board_notes_space_id_id_uidx on board_notes (space_id, id);
+
+      alter table projects drop constraint if exists projects_slug_key;
+      alter table assignment_groups drop constraint if exists assignment_groups_slug_key;
+      alter table directory_members drop constraint if exists directory_members_handle_key;
+      drop index if exists projects_slug_idx;
+      drop index if exists assignment_groups_slug_idx;
+      drop index if exists directory_members_handle_idx;
+
+      create unique index if not exists projects_space_slug_uidx on projects (space_id, slug);
+      create unique index if not exists assignment_groups_space_slug_uidx on assignment_groups (space_id, slug);
+      create unique index if not exists directory_members_space_handle_uidx on directory_members (space_id, lower(handle));
+
+      do $$
+      begin
+        if not exists (select 1 from pg_constraint where conname = 'board_notes_space_id_fkey') then
+          alter table board_notes add constraint board_notes_space_id_fkey foreign key (space_id) references spaces(id);
+        end if;
+        if not exists (select 1 from pg_constraint where conname = 'directory_members_space_id_fkey') then
+          alter table directory_members add constraint directory_members_space_id_fkey foreign key (space_id) references spaces(id);
+        end if;
+        if not exists (select 1 from pg_constraint where conname = 'assignment_groups_space_id_fkey') then
+          alter table assignment_groups add constraint assignment_groups_space_id_fkey foreign key (space_id) references spaces(id);
+        end if;
+        if not exists (select 1 from pg_constraint where conname = 'group_members_space_id_fkey') then
+          alter table group_members add constraint group_members_space_id_fkey foreign key (space_id) references spaces(id);
+        end if;
+        if not exists (select 1 from pg_constraint where conname = 'projects_space_id_fkey') then
+          alter table projects add constraint projects_space_id_fkey foreign key (space_id) references spaces(id);
+        end if;
+        if not exists (select 1 from pg_constraint where conname = 'note_hooks_space_id_fkey') then
+          alter table note_hooks add constraint note_hooks_space_id_fkey foreign key (space_id) references spaces(id);
+        end if;
+        if not exists (select 1 from pg_constraint where conname = 'webhook_deliveries_space_id_fkey') then
+          alter table webhook_deliveries add constraint webhook_deliveries_space_id_fkey foreign key (space_id) references spaces(id);
+        end if;
+        if not exists (select 1 from pg_constraint where conname = 'board_change_log_space_id_fkey') then
+          alter table board_change_log add constraint board_change_log_space_id_fkey foreign key (space_id) references spaces(id);
+        end if;
+        if not exists (select 1 from pg_constraint where conname = 'record_activities_space_id_fkey') then
+          alter table record_activities add constraint record_activities_space_id_fkey foreign key (space_id) references spaces(id);
+        end if;
+        if not exists (select 1 from pg_constraint where conname = 'record_links_space_id_fkey') then
+          alter table record_links add constraint record_links_space_id_fkey foreign key (space_id) references spaces(id);
+        end if;
+        if not exists (select 1 from pg_constraint where conname = 'mcp_keys_space_id_fkey') then
+          alter table mcp_keys add constraint mcp_keys_space_id_fkey foreign key (space_id) references spaces(id);
+        end if;
+        if not exists (select 1 from pg_constraint where conname = 'mcp_key_events_space_id_fkey') then
+          alter table mcp_key_events add constraint mcp_key_events_space_id_fkey foreign key (space_id) references spaces(id);
+        end if;
+        if not exists (select 1 from pg_constraint where conname = 'mcp_oauth_tokens_space_id_fkey') then
+          alter table mcp_oauth_tokens add constraint mcp_oauth_tokens_space_id_fkey foreign key (space_id) references spaces(id);
+        end if;
+        if not exists (select 1 from pg_constraint where conname = 'mcp_oauth_codes_space_id_fkey') then
+          alter table mcp_oauth_codes add constraint mcp_oauth_codes_space_id_fkey foreign key (space_id) references spaces(id);
+        end if;
+      end $$;
+
+      create table if not exists record_watchers (
+        space_id text not null references spaces(id),
+        record_id text not null,
+        member_id text not null,
+        created_at timestamptz not null default now(),
+        primary key (space_id, record_id, member_id)
+      );
+
+      create index if not exists record_watchers_member_idx on record_watchers (space_id, member_id);
+
+      alter table board_notes alter column assigned_to_id drop not null;
+      alter table board_notes alter column assigned_to_id drop default;
+      alter table board_notes alter column group_id drop not null;
+      alter table board_notes alter column group_id drop default;
+      alter table board_notes alter column caller_id drop not null;
+      alter table board_notes alter column caller_id drop default;
+      alter table mcp_keys alter column member_id drop not null;
+
+      update board_notes set assigned_to_id = null where assigned_to_id = '';
+      update board_notes set group_id = null where group_id = '';
+      update board_notes set caller_id = null where caller_id = '';
+      update board_notes set parent_id = null where parent_id = '';
+      update board_notes set project_id = null where project_id = '';
+      update mcp_keys set member_id = null where member_id = '';
+
+      do $$
+      declare
+        rec record;
+      begin
+        for rec in
+          select n.id, n.assigned_to_id
+            from board_notes n
+           where n.assigned_to_id is not null
+             and not exists (
+               select 1 from directory_members m
+                where m.id = n.assigned_to_id and m.space_id = n.space_id
+             )
+        loop
+          raise notice 'notes_0010 cleared dangling assignee note=% member=%', rec.id, rec.assigned_to_id;
+          update board_notes set assigned_to_id = null where id = rec.id;
+        end loop;
+        for rec in
+          select n.id, n.group_id
+            from board_notes n
+           where n.group_id is not null
+             and not exists (
+               select 1 from assignment_groups g
+                where g.id = n.group_id and g.space_id = n.space_id
+             )
+        loop
+          raise notice 'notes_0010 cleared dangling group note=% group=%', rec.id, rec.group_id;
+          update board_notes set group_id = null where id = rec.id;
+        end loop;
+        for rec in
+          select n.id, n.project_id
+            from board_notes n
+           where n.project_id is not null
+             and not exists (
+               select 1 from projects p
+                where p.id = n.project_id and p.space_id = n.space_id
+             )
+        loop
+          raise notice 'notes_0010 cleared dangling project note=% project=%', rec.id, rec.project_id;
+          update board_notes set project_id = null where id = rec.id;
+        end loop;
+        for rec in
+          select n.id, n.parent_id
+            from board_notes n
+           where n.parent_id is not null
+             and not exists (
+               select 1 from board_notes p
+                where p.id = n.parent_id and p.space_id = n.space_id
+             )
+        loop
+          raise notice 'notes_0010 cleared dangling parent note=% parent=%', rec.id, rec.parent_id;
+          update board_notes set parent_id = null where id = rec.id;
+        end loop;
+        for rec in
+          select l.id, l.from_id, l.to_id
+            from record_links l
+           where not exists (select 1 from board_notes n where n.id = l.from_id and n.space_id = l.space_id)
+              or not exists (select 1 from board_notes n where n.id = l.to_id and n.space_id = l.space_id)
+        loop
+          raise notice 'notes_0010 cleared dangling link id=% from=% to=%', rec.id, rec.from_id, rec.to_id;
+          delete from record_links where id = rec.id;
+        end loop;
+        for rec in
+          select gm.id, gm.group_id, gm.member_id
+            from group_members gm
+           where not exists (select 1 from assignment_groups g where g.id = gm.group_id and g.space_id = gm.space_id)
+              or not exists (select 1 from directory_members m where m.id = gm.member_id and m.space_id = gm.space_id)
+        loop
+          raise notice 'notes_0010 cleared dangling group member id=% group=% member=%', rec.id, rec.group_id, rec.member_id;
+          delete from group_members where id = rec.id;
+        end loop;
+        for rec in
+          select k.id, k.member_id
+            from mcp_keys k
+           where k.member_id is not null
+             and not exists (
+               select 1 from directory_members m
+                where m.id = k.member_id and m.space_id = k.space_id
+             )
+        loop
+          raise notice 'notes_0010 cleared dangling key member key=% member=%', rec.id, rec.member_id;
+          update mcp_keys set member_id = null where id = rec.id;
+        end loop;
+      end $$;
+
+      do $$
+      declare
+        note record;
+        raw text;
+        token text;
+        parsed jsonb;
+      begin
+        for note in select id, space_id, watch_list from board_notes loop
+          raw := coalesce(nullif(note.watch_list, ''), '[]');
+          begin
+            parsed := raw::jsonb;
+            if jsonb_typeof(parsed) <> 'array' then
+              parsed := to_jsonb(string_to_array(raw, ','));
+            end if;
+          exception when others then
+            parsed := to_jsonb(string_to_array(raw, ','));
+          end;
+          for token in select trim(both '"' from value) from jsonb_array_elements_text(parsed) as value loop
+            token := trim(token);
+            if token = '' then
+              continue;
+            end if;
+            if exists (select 1 from directory_members m where m.id = token and m.space_id = note.space_id) then
+              insert into record_watchers (space_id, record_id, member_id)
+              values (note.space_id, note.id, token)
+              on conflict do nothing;
+            else
+              raise notice 'notes_0010 cleared dangling watcher note=% member=%', note.id, token;
+            end if;
+          end loop;
+        end loop;
+      end $$;
+
+      do $$
+      begin
+        if not exists (select 1 from pg_constraint where conname = 'board_notes_assignee_space_fkey') then
+          alter table board_notes add constraint board_notes_assignee_space_fkey
+            foreign key (space_id, assigned_to_id) references directory_members(space_id, id);
+        end if;
+        if not exists (select 1 from pg_constraint where conname = 'board_notes_group_space_fkey') then
+          alter table board_notes add constraint board_notes_group_space_fkey
+            foreign key (space_id, group_id) references assignment_groups(space_id, id);
+        end if;
+        if not exists (select 1 from pg_constraint where conname = 'board_notes_project_space_fkey') then
+          alter table board_notes add constraint board_notes_project_space_fkey
+            foreign key (space_id, project_id) references projects(space_id, id);
+        end if;
+        if not exists (select 1 from pg_constraint where conname = 'board_notes_parent_space_fkey') then
+          alter table board_notes add constraint board_notes_parent_space_fkey
+            foreign key (space_id, parent_id) references board_notes(space_id, id);
+        end if;
+        if not exists (select 1 from pg_constraint where conname = 'record_links_from_space_fkey') then
+          alter table record_links add constraint record_links_from_space_fkey
+            foreign key (space_id, from_id) references board_notes(space_id, id);
+        end if;
+        if not exists (select 1 from pg_constraint where conname = 'record_links_to_space_fkey') then
+          alter table record_links add constraint record_links_to_space_fkey
+            foreign key (space_id, to_id) references board_notes(space_id, id);
+        end if;
+        if not exists (select 1 from pg_constraint where conname = 'record_watchers_record_space_fkey') then
+          alter table record_watchers add constraint record_watchers_record_space_fkey
+            foreign key (space_id, record_id) references board_notes(space_id, id);
+        end if;
+        if not exists (select 1 from pg_constraint where conname = 'record_watchers_member_space_fkey') then
+          alter table record_watchers add constraint record_watchers_member_space_fkey
+            foreign key (space_id, member_id) references directory_members(space_id, id);
+        end if;
+        if not exists (select 1 from pg_constraint where conname = 'group_members_group_space_fkey') then
+          alter table group_members add constraint group_members_group_space_fkey
+            foreign key (space_id, group_id) references assignment_groups(space_id, id);
+        end if;
+        if not exists (select 1 from pg_constraint where conname = 'group_members_member_space_fkey') then
+          alter table group_members add constraint group_members_member_space_fkey
+            foreign key (space_id, member_id) references directory_members(space_id, id);
+        end if;
+        if not exists (select 1 from pg_constraint where conname = 'mcp_keys_member_space_fkey') then
+          alter table mcp_keys add constraint mcp_keys_member_space_fkey
+            foreign key (space_id, member_id) references directory_members(space_id, id);
+        end if;
+      end $$;
+    `,
+  },
+  {
     id: "notes_0012_versions_and_dates",
     sql: `
       alter table board_notes add column if not exists version integer not null default 1;

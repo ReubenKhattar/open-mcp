@@ -73,7 +73,7 @@ test.describe("Board version UI", () => {
     await expect(page.getByText("This record changed while you were editing.")).toHaveCount(0);
     await expect(page.getByRole("dialog").locator("input").first()).toHaveValue(`Saved after link ${stamp}`);
     await page.getByRole("button", { name: "Save" }).click();
-    await expect(page.getByRole("dialog").getByText(`Saved after link ${stamp}`)).toBeVisible();
+    await expect(page.getByRole("dialog").getByRole("heading", { name: `Saved after link ${stamp}` })).toBeVisible();
     await expect(page.getByText("This record changed while you were editing.")).toHaveCount(0);
   });
 
