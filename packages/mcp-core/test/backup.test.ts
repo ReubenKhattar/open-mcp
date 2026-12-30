@@ -320,6 +320,49 @@ describe("encrypted backups", () => {
     expect(row.rows[0]?.hash).toBe("changed");
   });
 
+  it("rejects malformed snapshots during preview with a clean error", async () => {
+    const { db, stateDir, backupDir } = await openDb();
+    opened.push(db);
+    const file = await writeBackup({ db, stateDir, backupDir, hookKey: HOOK, reason: "manual" });
+    const snapshot = decryptBackup(readBackupFile(file), HOOK);
+    const fixtures: Array<{ name: string; mutate: (value: typeof snapshot) => unknown; match: RegExp }> = [
+      {
+        name: "tables-array",
+        mutate: (value) => ({ ...value, tables: [] }),
+        match: /malformed/i,
+      },
+      {
+        name: "row-string",
+        mutate: (value) => ({ ...value, tables: { ...value.tables, mcp_keys: ["bad-row"] } }),
+        match: /malformed row/i,
+      },
+      {
+        name: "row-null",
+        mutate: (value) => ({ ...value, tables: { ...value.tables, board_settings: [null] } }),
+        match: /malformed row/i,
+      },
+      {
+        name: "denylist-entries",
+        mutate: (value) => ({ ...value, denylist: { ...value.denylist, entries: "nope" } }),
+        match: /denylist entries/i,
+      },
+    ];
+    for (const fixture of fixtures) {
+      const header = encryptBackup(fixture.mutate(snapshot) as typeof snapshot, HOOK, "manual");
+      const path = join(backupDir, `${fixture.name}.json`);
+      writeFileSync(path, `${JSON.stringify(header)}\n`);
+      await expect(previewRestore({ db, stateDir, backupPath: path, hookKey: HOOK })).rejects.toThrow(fixture.match);
+      await expect(restoreBackup({
+        db,
+        stateDir,
+        backupPath: path,
+        backupDir,
+        hookKey: HOOK,
+        live: true,
+      })).rejects.toThrow(fixture.match);
+    }
+  });
+
   it("refuses to start when the denylist file is unreadable", async () => {
     const stateDir = mkdtempSync(join(tmpdir(), "omcp-bad-deny-"));
     writeFileSync(join(stateDir, "revoked-keys.json"), "{not-json");

@@ -106,7 +106,13 @@ describe("scripts/restore.mjs", () => {
     await db.query("update mcp_keys set label = 'changed' where id = $1", [created.key.id]);
     await db.close();
 
-    for (const args of [["--file", backupPath], ["--file", backupPath, "--yes", "false"], ["--file", backupPath, "--yes", "1"]]) {
+    for (const args of [
+      ["--file", backupPath],
+      ["--file", backupPath, "--yes", "false"],
+      ["--file", backupPath, "--yes", "true"],
+      ["--file", backupPath, "--yes=false"],
+      ["--file", backupPath, "--yes", "1"],
+    ]) {
       const result = await runRestore(args, {
         OPEN_MCP_HOOK_KEY: HOOK,
         PGLITE_DATA_DIR: dataDir,

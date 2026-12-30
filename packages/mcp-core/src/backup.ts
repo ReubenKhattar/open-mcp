@@ -9,7 +9,7 @@ import {
   ensureDenylist,
   hookKeyId,
   readDenylist,
-  readMirror,
+  readMirrorAsync,
   unionDenylist,
   usableHookKey,
   writeDenylist,
@@ -46,6 +46,44 @@ export interface BackupSnapshot {
   installId: string;
   denylist: DenylistFile;
   tables: Record<string, Record<string, unknown>[]>;
+}
+
+export function assertBackupSnapshot(value: unknown): BackupSnapshot {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("Backup snapshot is malformed.");
+  }
+  const snapshot = value as BackupSnapshot;
+  if (typeof snapshot.installId !== "string" || !snapshot.installId.trim()) {
+    throw new Error("Backup snapshot is missing an install id.");
+  }
+  if (!snapshot.denylist || typeof snapshot.denylist !== "object" || Array.isArray(snapshot.denylist)) {
+    throw new Error("Backup snapshot denylist is malformed.");
+  }
+  if (!Array.isArray(snapshot.denylist.entries)) {
+    throw new Error("Backup snapshot denylist entries are malformed.");
+  }
+  if (!snapshot.tables || typeof snapshot.tables !== "object" || Array.isArray(snapshot.tables)) {
+    throw new Error("Backup snapshot tables are malformed.");
+  }
+  for (const [table, rows] of Object.entries(snapshot.tables)) {
+    if (!/^[a-z_][a-z0-9_]*$/i.test(table)) {
+      throw new Error("Backup snapshot has an unsafe table name.");
+    }
+    if (!Array.isArray(rows)) {
+      throw new Error(`Backup table ${table} is malformed.`);
+    }
+    for (const row of rows) {
+      if (!row || typeof row !== "object" || Array.isArray(row)) {
+        throw new Error(`Backup table ${table} has a malformed row.`);
+      }
+      for (const column of Object.keys(row)) {
+        if (!/^[a-z_][a-z0-9_]*$/i.test(column)) {
+          throw new Error(`Backup table ${table} has an unsafe column name.`);
+        }
+      }
+    }
+  }
+  return snapshot;
 }
 
 export const BACKUP_MIRROR_TIMEOUT_MS = 1500;
@@ -123,7 +161,7 @@ export function decryptBackup(header: BackupHeader, hookKey: string): BackupSnap
         decipher.update(Buffer.from(header.ciphertext, "base64")),
         decipher.final(),
       ]).toString("utf8");
-      const snapshot = JSON.parse(plain) as BackupSnapshot;
+      const snapshot = assertBackupSnapshot(JSON.parse(plain));
       if (snapshot.installId !== header.install_id) {
         throw new Error("Backup header install_id does not match the decrypted snapshot");
       }
@@ -469,7 +507,15 @@ export async function previewRestore(options: {
   if (sameInstall && local) {
     const revoked = unionDenylist([...local.entries, ...snapshot.denylist.entries, ...dbRevoked]);
     const mirrorDir = options.mirrorDir?.trim() || process.env.OPEN_MCP_BACKUP_MIRROR_DIR?.trim();
-    const warning = mirrorDir && !readMirror(mirrorDir, options.hookKey)
+    let mirrorReadable = true;
+    if (mirrorDir) {
+      try {
+        mirrorReadable = Boolean(await readMirrorAsync(mirrorDir, options.hookKey));
+      } catch {
+        mirrorReadable = false;
+      }
+    }
+    const warning = mirrorDir && !mirrorReadable
       ? "Revocation mirror unavailable. Restore used the local list."
       : "";
     const keys = previewKeys(snapshot, revoked, false);
@@ -485,7 +531,14 @@ export async function previewRestore(options: {
     };
   }
   const mirrorDir = options.mirrorDir?.trim() || process.env.OPEN_MCP_BACKUP_MIRROR_DIR?.trim();
-  const mirror = mirrorDir ? readMirror(mirrorDir, options.hookKey) : null;
+  let mirror: DenylistFile | null = null;
+  if (mirrorDir) {
+    try {
+      mirror = await readMirrorAsync(mirrorDir, options.hookKey);
+    } catch {
+      mirror = null;
+    }
+  }
   const backupEntries = snapshot.denylist?.entries ?? revokedRows(snapshot);
   const revoked = unionDenylist([
     ...(local?.entries ?? []),

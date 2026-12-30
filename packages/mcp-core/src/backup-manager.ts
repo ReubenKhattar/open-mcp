@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { readFile, stat } from "node:fs/promises";
+import { readFile, stat, unlink } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import {
   BACKUP_MIRROR_TIMEOUT_MS,
@@ -148,6 +148,14 @@ export interface BackupRestoreHooks {
 
 export const DEFAULT_RESTORE_SPACE_ID = "spc_default";
 
+export class RestoreConflictError extends Error {
+  readonly status = 409;
+  constructor() {
+    super("This restore was already confirmed.");
+    this.name = "RestoreConflictError";
+  }
+}
+
 export async function restoredSpaceIds(db: DbClient): Promise<string[]> {
   try {
     const spaces = await db.query<{ id: string }>("select id from spaces order by id");
@@ -172,6 +180,8 @@ export class BackupManager {
   private running = false;
   private chain: Promise<unknown> = Promise.resolve();
   private heldIds = new Set<string>();
+  private consumedRestores = new Set<string>();
+  private mirrorUnavailable = false;
 
   constructor(
     private readonly options: {
@@ -190,19 +200,20 @@ export class BackupManager {
     return this.options.mirrorTimeoutMs ?? MIRROR_TIMEOUT_MS;
   }
 
-  private async listMirrorFiles(): Promise<{ files: string[]; timedOut: boolean }> {
+  private async listMirrorFiles(): Promise<{ files: string[]; unavailable: boolean }> {
     const mirrorDir = this.mirrorDir();
-    if (!mirrorDir) return { files: [], timedOut: false };
+    if (!mirrorDir) return { files: [], unavailable: false };
     try {
       if (this.options.mirrorIo) {
         const files = await withBackupTimeout(this.options.mirrorIo.list(mirrorDir), this.mirrorTimeout());
-        return { files, timedOut: false };
+        return { files, unavailable: false };
       }
+      const info = await withBackupTimeout(stat(mirrorDir), this.mirrorTimeout());
+      if (!info.isDirectory()) return { files: [], unavailable: true };
       const files = await listBackupFilesAsync(mirrorDir, this.mirrorTimeout());
-      return { files, timedOut: false };
-    } catch (err) {
-      if (err instanceof Error && err.message === "timeout") return { files: [], timedOut: true };
-      return { files: [], timedOut: false };
+      return { files, unavailable: false };
+    } catch {
+      return { files: [], unavailable: true };
     }
   }
 
@@ -472,7 +483,8 @@ export class BackupManager {
     const live = new Set<string>();
     const localFiles = listBackupFiles(this.options.backupDir);
     const mirrored = await this.listMirrorFiles();
-    let timedOut = mirrored.timedOut;
+    this.mirrorUnavailable = mirrored.unavailable;
+    let unavailable = mirrored.unavailable;
     const files: Array<{ path: string; fromMirror: boolean }> = [
       ...localFiles.map((path) => ({ path, fromMirror: false })),
       ...mirrored.files.map((path) => ({ path, fromMirror: true })),
@@ -501,11 +513,12 @@ export class BackupManager {
           error: "",
         });
       } catch (err) {
-        if (file.fromMirror && err instanceof Error && err.message === "timeout") timedOut = true;
+        if (file.fromMirror) unavailable = true;
         // Skip files that are not backups.
       }
     }
-    if (timedOut) return;
+    this.mirrorUnavailable = unavailable;
+    if (unavailable) return;
     const rows = await this.options.db.query<CatalogRow>("select * from backup_catalog");
     for (const row of rows.rows) {
       if (row.status === "failed") continue;
@@ -535,7 +548,9 @@ export class BackupManager {
     const failed = backups.find((row) => row.status === "failed");
     const showFailure = Boolean(failed && (!latestOk || failed.createdAt > latestOk.createdAt));
     const schedule = await this.readSchedule();
-    const mirrorWarning = backups.find((row) => row.mirrorWarning)?.mirrorWarning || "";
+    const mirrorWarning = this.mirrorUnavailable
+      ? "Backup mirror unavailable."
+      : (backups.find((row) => row.mirrorWarning)?.mirrorWarning || "");
     return {
       backups,
       schedule,
@@ -697,11 +712,15 @@ export class BackupManager {
       const preview = await this.previewUnlocked(id);
       if (options.dryRun) {
         this.heldIds.add(id);
+        this.consumedRestores.delete(id);
         await this.markAwaitingRestore(id, true);
         return { preview, restored: false };
       }
       if (options.confirm !== true) {
         throw new Error("Restore requires confirm=true.");
+      }
+      if (this.consumedRestores.has(id)) {
+        throw new RestoreConflictError();
       }
       if (!preview.schemaCompatible) {
         throw new Error(preview.restoreBlocked);
@@ -725,6 +744,7 @@ export class BackupManager {
           live: true,
         });
         restoredSpaces = await restoredSpaceIds(this.options.db);
+        this.consumedRestores.add(id);
       } finally {
         await this.options.restoreHooks?.endRestore?.(restoredSpaces);
         this.heldIds.delete(id);
@@ -755,12 +775,19 @@ export class BackupManager {
     }
     if (record.filename) {
       const path = resolveBackupPath(this.options.backupDir, record.filename);
-      if (existsSync(path)) unlinkSync(path);
+      try {
+        await unlink(path);
+      } catch {
+        // Local file may already be gone.
+      }
       const mirrorDir = this.mirrorDir();
       if (mirrorDir) {
         try {
           const mirrored = resolveBackupPath(mirrorDir, record.filename);
-          if (existsSync(mirrored)) unlinkSync(mirrored);
+          if (this.options.mirrorIo) {
+            await withBackupTimeout(this.options.mirrorIo.exists(mirrored), this.mirrorTimeout());
+          }
+          await withBackupTimeout(unlink(mirrored), this.mirrorTimeout());
         } catch {
           // Local delete still succeeds if the mirror copy cannot be removed.
         }

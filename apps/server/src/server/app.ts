@@ -21,6 +21,7 @@ import {
   BackupManager,
   BACKUP_UPLOAD_MAX_BYTES,
   createBackupToolModule,
+  RestoreConflictError,
   flushMirrorQueue,
   prepareDatabase,
   resolveStateDir,
@@ -1332,7 +1333,8 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       });
       return c.json(result);
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Restore failed" }, 400);
+      const status = err instanceof RestoreConflictError ? 409 : 400;
+      return c.json({ error: err instanceof Error ? err.message : "Restore failed" }, status);
     }
   });
 

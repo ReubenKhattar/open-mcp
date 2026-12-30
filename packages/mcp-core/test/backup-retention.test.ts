@@ -251,6 +251,26 @@ describe("backup scheduler and retention", () => {
     });
     const listed = await hung.list();
     expect(listed.backups.some((row) => row.id === created.id)).toBe(true);
+    expect(listed.mirror.warning).toBe("Backup mirror unavailable.");
+  });
+
+  it("keeps mirror-only catalog rows when the mirror folder is missing or unreadable", async () => {
+    const mirrorDir = mkdtempSync(join(tmpdir(), "omcp-mirror-gone-"));
+    const { db, manager, backupDir } = await openManager(mirrorDir);
+    opened.push(db);
+    const created = await manager.create("manual");
+    const { copyFileSync, unlinkSync, rmSync, writeFileSync } = await import("node:fs");
+    copyFileSync(join(backupDir, created.filename), join(mirrorDir, created.filename));
+    unlinkSync(join(backupDir, created.filename));
+    expect((await manager.list()).backups.some((row) => row.id === created.id)).toBe(true);
+    rmSync(mirrorDir, { recursive: true, force: true });
+    const missing = await manager.list();
+    expect(missing.backups.some((row) => row.id === created.id)).toBe(true);
+    expect(missing.mirror.warning).toBe("Backup mirror unavailable.");
+    writeFileSync(mirrorDir, "not-a-dir");
+    const blocked = await manager.list();
+    expect(blocked.backups.some((row) => row.id === created.id)).toBe(true);
+    expect(blocked.mirror.warning).toBe("Backup mirror unavailable.");
   });
 
   it("ignores upload temp files and deletes them when preview fails", async () => {

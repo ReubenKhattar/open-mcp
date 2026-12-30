@@ -324,6 +324,31 @@ describe("backup upload, preview, and restore API", () => {
     expect(body.backup.awaitingRestore).toBe(true);
   });
 
+  it("returns 409 when the same restore is confirmed twice, including concurrently", async () => {
+    const instance = await start(mkdtempSync(join(tmpdir(), "omcp-restore-once-")));
+    const created = await instance.app.request("http://127.0.0.1:3000/api/backups", {
+      method: "POST",
+      headers: adminHeaders(),
+      body: "{}",
+    });
+    const backup = await created.json() as { backup: { id: string } };
+    await instance.app.request(`http://127.0.0.1:3000/api/backups/${backup.backup.id}/restore?dry_run=1`, {
+      method: "POST",
+      headers: adminHeaders(),
+      body: "{}",
+    });
+    const confirm = () => instance.app.request(`http://127.0.0.1:3000/api/backups/${backup.backup.id}/restore`, {
+      method: "POST",
+      headers: adminHeaders(),
+      body: JSON.stringify({ confirm: true }),
+    });
+    const [first, second] = await Promise.all([confirm(), confirm()]);
+    const statuses = [first.status, second.status].sort();
+    expect(statuses).toEqual([200, 409]);
+    const again = await confirm();
+    expect(again.status).toBe(409);
+  });
+
   it("records one restore completion hook per restored Space after in-app restore", async () => {
     const instance = await start(mkdtempSync(join(tmpdir(), "omcp-restore-hook-")));
     const created = await instance.app.request("http://127.0.0.1:3000/api/backups", {
