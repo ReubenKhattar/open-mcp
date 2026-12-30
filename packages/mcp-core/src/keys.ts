@@ -189,7 +189,9 @@ export class ApiKeyStore {
     const res = await this.db.query<KeyRow>(
       `select ${KEY_COLUMNS}
        from mcp_keys
+       where space_id = $1
        order by case when status = 'active' then 0 else 1 end, created_at desc`,
+      [currentSpaceId()],
     );
     return res.rows.map(toKeyRecord);
   }
