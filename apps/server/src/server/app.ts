@@ -50,9 +50,10 @@ import {
   cookieShouldBeSecure,
   hasRegisteredPublicHost,
   isLocalRequest,
+  isLoopbackAddress,
   originAllowed,
+  originMatchesRequestHost,
   requestHostHeader,
-  stripHostPort,
   type AllowedOrigin,
 } from "./request-security.js";
 
@@ -325,7 +326,11 @@ export async function createOpenMcpApp(
   }
 
   function currentHost(c: AdminContext): string {
-    const headerHost = requestHostHeader((name) => c.req.header(name), Boolean(config.trustProxy));
+    const headerHost = requestHostHeader(
+      (name) => c.req.header(name),
+      Boolean(config.trustProxy),
+      socketRemoteAddress(c),
+    );
     if (headerHost) return headerHost;
     try {
       return new URL(c.req.url).host;
@@ -375,7 +380,7 @@ export async function createOpenMcpApp(
     if (!hostAllowlistPending() && !allowedOriginForHost(host, allowedOrigins)) {
       return c.json({ error: "Host not allowed.", code: "host_not_allowed" }, 400);
     }
-    if (config.trustProxy) {
+    if (config.trustProxy && isLoopbackAddress(socketRemoteAddress(c))) {
       const forwardedHost = c.req.header("x-forwarded-host");
       if (!hostAllowlistPending() && forwardedHost && !allowedOriginForHost(forwardedHost, allowedOrigins)) {
         return c.json({ error: "Host not allowed.", code: "host_not_allowed" }, 400);
@@ -407,7 +412,7 @@ export async function createOpenMcpApp(
     const origin = c.req.header("origin");
     const host = currentHost(c);
     const originOk = hostAllowlistPending()
-      ? Boolean(origin && stripHostPort((() => { try { return new URL(origin).hostname; } catch { return ""; } })()) === stripHostPort(host))
+      ? originMatchesRequestHost(origin, host)
       : originAllowed(origin, host, allowedOrigins);
     if (!originOk) {
       return c.json({ error: "Origin not allowed.", code: "origin_not_allowed" }, 403);
