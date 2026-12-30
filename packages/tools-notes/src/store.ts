@@ -1009,9 +1009,9 @@ export class NotesStore {
        set name = $2, handle = $3, kind = $4, role = $5, webhook_url = $6,
            webhook_secret_encrypted = $7, webhook_signing_secret_encrypted = $8,
            webhook_labels = $9, webhook_events = $10, updated_at = now()
-       where id = $1
+           where id = $1 and space_id = $11
        returning *`,
-      [existing.id, nextName, nextHandle, nextKind, nextRole, nextUrl, nextSecret, nextSigning, nextLabels, nextEvents],
+      [existing.id, nextName, nextHandle, nextKind, nextRole, nextUrl, nextSecret, nextSigning, nextLabels, nextEvents, this.spaceId()],
     );
     if (generated) this.lastGeneratedSigningSecret = generated;
     const member = await this.flagMember(toMember(res.rows[0]));
@@ -1027,8 +1027,8 @@ export class NotesStore {
 
   private async memberNameIsUnique(member: DirectoryMember): Promise<boolean> {
     const res = await this.db.query<{ count: string | number }>(
-      "select count(*)::int as count from directory_members where lower(name) = lower($1)",
-      [member.name],
+      "select count(*)::int as count from directory_members where lower(name) = lower($1) and space_id = $2",
+      [member.name, this.spaceId()],
     );
     return Number(res.rows[0]?.count ?? 0) === 1;
   }
@@ -1046,14 +1046,15 @@ export class NotesStore {
     const nameIsUnique = await this.memberNameIsUnique(existing);
     const assigned = await this.db.query<{ id: string }>(
       `select id from board_notes
-        where assigned_to_id = $1
+        where space_id = $5
+          and (assigned_to_id = $1
            or claimed_by = $2
-           or ($3::boolean and claimed_by = $4)`,
-      [existing.id, existing.handle, nameIsUnique, existing.name],
+           or ($3::boolean and claimed_by = $4))`,
+      [existing.id, existing.handle, nameIsUnique, existing.name, this.spaceId()],
     );
     const watched = await this.db.query<{ id: string; watch_list: string }>(
-      "select id, watch_list from board_notes where watch_list like $1",
-      [`%${existing.id}%`],
+      "select id, watch_list from board_notes where space_id = $2 and watch_list like $1",
+      [`%${existing.id}%`, this.spaceId()],
     );
 
     const boundKeys = revokeKeys
@@ -1067,28 +1068,30 @@ export class NotesStore {
       await tx.query(
         `update board_notes
             set caller_name = $2, caller_handle = $3, caller_kind = $4
-          where caller_id = $1`,
-        [existing.id, existing.name, existing.handle, existing.kind],
+          where caller_id = $1 and space_id = $5`,
+        [existing.id, existing.name, existing.handle, existing.kind, this.spaceId()],
       );
       await tx.query(
         `update board_notes
             set assigned_to_id = null,
                 claimed_by = '',
                 updated_at = now()
-          where assigned_to_id = $1
+          where space_id = $5
+            and (assigned_to_id = $1
              or claimed_by = $2
-             or ($3::boolean and claimed_by = $4)`,
-        [existing.id, existing.handle, nameIsUnique, existing.name],
+             or ($3::boolean and claimed_by = $4))`,
+        [existing.id, existing.handle, nameIsUnique, existing.name, this.spaceId()],
       );
       for (const note of watched.rows) {
         const next = parseWatchList(note.watch_list).filter((id) => id !== existing.id);
-        await tx.query("update board_notes set watch_list = $2, updated_at = now() where id = $1", [
+        await tx.query("update board_notes set watch_list = $2, updated_at = now() where id = $1 and space_id = $3", [
           note.id,
           serializeWatchList(next),
+          this.spaceId(),
         ]);
       }
-      await tx.query("delete from record_watchers where member_id = $1", [existing.id]);
-      await tx.query("delete from group_members where member_id = $1", [existing.id]);
+      await tx.query("delete from record_watchers where member_id = $1 and space_id = $2", [existing.id, this.spaceId()]);
+      await tx.query("delete from group_members where member_id = $1 and space_id = $2", [existing.id, this.spaceId()]);
       if (revokeKeys) {
         await tx.query(
           `update mcp_keys
@@ -1112,7 +1115,7 @@ export class NotesStore {
             and status in ('pending', 'retrying')`,
         [existing.id],
       );
-      await tx.query("delete from directory_members where id = $1", [existing.id]);
+      await tx.query("delete from directory_members where id = $1 and space_id = $2", [existing.id, this.spaceId()]);
     });
 
     if (revokeKeys && this.revocation && boundKeys.rows.length) {
@@ -1157,32 +1160,33 @@ export class NotesStore {
 
   private async collectDeletePreview(member: DirectoryMember): Promise<MemberDeletePreview> {
     const keys = await this.db.query<{ count: string | number }>(
-      "select count(*)::int as count from mcp_keys where member_id = $1 and status = 'active'",
-      [member.id],
+      "select count(*)::int as count from mcp_keys where member_id = $1 and status = 'active' and space_id = $2",
+      [member.id, this.spaceId()],
     );
     const deliveries = await this.db.query<{ count: string | number }>(
       `select count(*)::int as count from webhook_deliveries
-        where target_type = 'member' and target_id = $1 and status in ('pending', 'retrying')`,
-      [member.id],
+        where target_type = 'member' and target_id = $1 and status in ('pending', 'retrying') and space_id = $2`,
+      [member.id, this.spaceId()],
     );
     const assigned = await this.db.query<{ count: string | number }>(
       `select count(*)::int as count from board_notes
-        where assigned_to_id = $1
+        where space_id = $5
+          and (assigned_to_id = $1
            or claimed_by = $2
-           or ($3::boolean and claimed_by = $4)`,
-      [member.id, member.handle, await this.memberNameIsUnique(member), member.name],
+           or ($3::boolean and claimed_by = $4))`,
+      [member.id, member.handle, await this.memberNameIsUnique(member), member.name, this.spaceId()],
     );
     const callers = await this.db.query<{ count: string | number }>(
-      "select count(*)::int as count from board_notes where caller_id = $1",
-      [member.id],
+      "select count(*)::int as count from board_notes where caller_id = $1 and space_id = $2",
+      [member.id, this.spaceId()],
     );
     const watchNotes = await this.db.query<{ watch_list: string }>(
-      "select watch_list from board_notes where watch_list like $1",
-      [`%${member.id}%`],
+      "select watch_list from board_notes where space_id = $2 and watch_list like $1",
+      [`%${member.id}%`, this.spaceId()],
     );
     const groups = await this.db.query<{ count: string | number }>(
-      "select count(*)::int as count from group_members where member_id = $1",
-      [member.id],
+      "select count(*)::int as count from group_members where member_id = $1 and space_id = $2",
+      [member.id, this.spaceId()],
     );
     return {
       member,
@@ -1264,7 +1268,7 @@ export class NotesStore {
   ): Promise<{ member: DirectoryMember; secret: string; signingSecret: string } | null> {
     const member = await this.findMember(idOrHandle);
     if (!member) return null;
-    const res = await this.db.query<MemberRow>("select * from directory_members where id = $1", [member.id]);
+    const res = await this.db.query<MemberRow>("select * from directory_members where id = $1 and space_id = $2", [member.id, this.spaceId()]);
     const row = res.rows[0];
     if (!row) return null;
     return {
@@ -1377,8 +1381,8 @@ export class NotesStore {
     if (existing) {
       if (existing.archivedAt) {
         const res = await this.db.query<ProjectRow>(
-          "update projects set name = $2, description = $3, archived_at = null, updated_at = now() where id = $1 returning *",
-          [existing.id, name, description || existing.description],
+          "update projects set name = $2, description = $3, archived_at = null, updated_at = now() where id = $1 and space_id = $4 returning *",
+          [existing.id, name, description || existing.description, this.spaceId()],
         );
         const restored = toProject(res.rows[0]);
         this.emitChange("projects", restored.id);
@@ -1432,15 +1436,15 @@ export class NotesStore {
     const res = await this.db.query<ProjectRow>(
       `update projects
        set name = $2, slug = $3, description = $4, updated_at = now()
-       where id = $1
+       where id = $1 and space_id = $5
        returning *`,
-      [existing.id, nextName, nextSlug, nextDesc],
+      [existing.id, nextName, nextSlug, nextDesc, this.spaceId()],
     );
     if (existing.name !== nextName) {
-      await this.db.query("update board_notes set project = $2, updated_at = now() where lower(project) = lower($1)", [
-        existing.name,
-        nextName,
-      ]);
+      await this.db.query(
+        "update board_notes set project = $2, updated_at = now() where lower(project) = lower($1) and space_id = $3",
+        [existing.name, nextName, this.spaceId()],
+      );
     }
     const project = toProject(res.rows[0]);
     this.emitChange("projects", project.id);
@@ -1514,8 +1518,8 @@ export class NotesStore {
     if (!group) throw new Error(`Assignment group not found: ${idOrName}`);
     const memberMap = await this.memberMap();
     const res = await this.db.query<GroupMemberRow>(
-      "select * from group_members where group_id = $1 order by created_at asc",
-      [group.id],
+      "select * from group_members where group_id = $1 and space_id = $2 order by created_at asc",
+      [group.id, this.spaceId()],
     );
     return res.rows
       .map((row) => toMemberSummary(memberMap.get(row.member_id) ?? null))
@@ -1542,7 +1546,7 @@ export class NotesStore {
     if (!group) throw new Error(`Assignment group not found: ${idOrName}`);
     const member = await this.findMember(memberIdOrHandle);
     if (!member) throw new Error(`Directory member not found: ${memberIdOrHandle}`);
-    await this.db.query("delete from group_members where group_id = $1 and member_id = $2", [group.id, member.id]);
+    await this.db.query("delete from group_members where group_id = $1 and member_id = $2 and space_id = $3", [group.id, member.id, this.spaceId()]);
     this.emitChange("groups", group.id);
     return this.listGroupMembers(group.id);
   }
@@ -1551,8 +1555,8 @@ export class NotesStore {
     const trimmed = memberId.trim();
     if (!trimmed) return [];
     const res = await this.db.query<{ group_id: string }>(
-      "select group_id from group_members where member_id = $1",
-      [trimmed],
+      "select group_id from group_members where member_id = $1 and space_id = $2",
+      [trimmed, this.spaceId()],
     );
     return res.rows.map((row) => row.group_id);
   }
@@ -1721,9 +1725,9 @@ export class NotesStore {
       `update assignment_groups
        set name = $2, slug = $3, description = $4, webhook_url = $5, webhook_bearer_enc = $6,
            webhook_signing_secret_enc = $7, webhook_labels = $8, updated_at = now()
-       where id = $1
+       where id = $1 and space_id = $9
        returning *`,
-      [existing.id, nextName, nextSlug, nextDesc, nextUrl, nextBearerEnc, nextSigning, nextLabels],
+      [existing.id, nextName, nextSlug, nextDesc, nextUrl, nextBearerEnc, nextSigning, nextLabels, this.spaceId()],
     );
     const group = await this.flagGroup(toGroup(res.rows[0]));
     this.emitChange("groups", group.id);
@@ -1734,9 +1738,9 @@ export class NotesStore {
     const existing = await this.findGroup(idOrName);
     if (!existing) return null;
     await this.db.withTransaction(async (tx) => {
-      await tx.query("delete from group_members where group_id = $1", [existing.id]);
-      await tx.query("update board_notes set group_id = null, audience = '' where group_id = $1", [existing.id]);
-      await tx.query("delete from assignment_groups where id = $1", [existing.id]);
+      await tx.query("delete from group_members where group_id = $1 and space_id = $2", [existing.id, this.spaceId()]);
+      await tx.query("update board_notes set group_id = null, audience = '' where group_id = $1 and space_id = $2", [existing.id, this.spaceId()]);
+      await tx.query("delete from assignment_groups where id = $1 and space_id = $2", [existing.id, this.spaceId()]);
     });
     this.emitChange("groups", existing.id);
     this.emitChange("board");
@@ -1799,7 +1803,10 @@ export class NotesStore {
       : input.signingSecret?.trim() || "";
 
     if (input.id) {
-      const existing = await this.db.query<HookRow>("select * from note_hooks where id = $1", [input.id]);
+      const existing = await this.db.query<HookRow>(
+        "select * from note_hooks where id = $1 and space_id = $2",
+        [input.id, this.spaceId()],
+      );
       const row = existing.rows[0];
       if (!row) throw new Error("Webhook not found");
       const bearerEnc =
@@ -1816,8 +1823,8 @@ export class NotesStore {
       const res = await this.db.query<HookRow>(
         `update note_hooks set name = $2, url = $3, bearer_enc = $4, environment = $5,
                 signing_secret_enc = $6, webhook_labels = $7, updated_at = now()
-         where id = $1 returning *`,
-        [input.id, name, url, bearerEnc, environment, signingEnc, labels],
+         where id = $1 and space_id = $8 returning *`,
+        [input.id, name, url, bearerEnc, environment, signingEnc, labels, this.spaceId()],
       );
       if (signingPlain) this.lastGeneratedSigningSecret = signingPlain;
       return this.flagHook(toHook(res.rows[0]));
@@ -2118,12 +2125,18 @@ export class NotesStore {
   }): Promise<{ callerId: string; assignedToId: string; claimedBy: string; audienceHint: string }> {
     let callerId = input.existing?.callerId ?? "";
     if (input.callerId !== undefined) callerId = (input.callerId ?? "").trim();
-    else if (input.caller !== undefined) callerId = await this.resolveMemberId(input.caller);
+    else if (input.caller !== undefined) {
+      callerId = await this.resolveMemberId(input.caller);
+      if ((input.caller ?? "").trim() && !callerId) throw new Error(`Directory member not found: ${input.caller}`);
+    }
     else if (input.isCreate && input.actor?.id) callerId = input.actor.id;
 
     let assignedToId = input.existing?.assignedToId ?? "";
     if (input.assignedToId !== undefined) assignedToId = (input.assignedToId ?? "").trim();
-    else if (input.assignedTo !== undefined) assignedToId = await this.resolveMemberId(input.assignedTo);
+    else if (input.assignedTo !== undefined) {
+      assignedToId = await this.resolveMemberId(input.assignedTo);
+      if ((input.assignedTo ?? "").trim() && !assignedToId) throw new Error(`Directory member not found: ${input.assignedTo}`);
+    }
     else if (input.claimedBy !== undefined && (input.claimedBy ?? "").trim()) {
       assignedToId = (await this.resolveMemberId(input.claimedBy ?? "")) || assignedToId;
     }
@@ -2527,8 +2540,8 @@ export class NotesStore {
   async openDailyNote(day?: string, source = ""): Promise<{ note: BoardNote; created: boolean }> {
     const targetDay = day && /^\d{4}-\d{2}-\d{2}$/.test(day.trim()) ? day.trim() : todayKey();
     const res = await this.db.query<NoteRow>(
-      "select * from board_notes where daily_on = $1 and trashed_at is null limit 1",
-      [targetDay],
+      "select * from board_notes where daily_on = $1 and trashed_at is null and space_id = $2 limit 1",
+      [targetDay, this.spaceId()],
     );
     if (res.rows[0]) {
       return { note: await this.hydrate(res.rows[0]), created: false };
@@ -2632,8 +2645,8 @@ export class NotesStore {
     const note = await this.getNoteById(recordId);
     if (!note) throw new Error(`Note not found: ${recordId}`);
     const res = await this.db.query<ActivityRow>(
-      "select * from record_activities where record_id = $1 order by created_at asc, id asc",
-      [recordId],
+      "select * from record_activities where record_id = $1 and space_id = $2 order by created_at asc, id asc",
+      [recordId, this.spaceId()],
     );
     if (res.rows.length > 0) return res.rows.map(toActivity);
     return [
@@ -2717,8 +2730,8 @@ export class NotesStore {
     await this.db.query(
       `update webhook_deliveries
        set status = 'pending', next_attempt_at = now(), dead_reason = '', ok = false
-       where id = $1`,
-      [id],
+       where id = $1 and space_id = $2`,
+      [id, this.spaceId()],
     );
     await this.processDelivery(id, { immediateRetries: true, force: true });
     const updated = await this.getDelivery(id);
@@ -3372,6 +3385,7 @@ export class NotesStore {
     let updated = 0;
     let skipped = 0;
 
+    try {
     for (const raw of notesInput) {
       if (!raw || typeof raw !== "object") {
         skipped++;
@@ -3415,6 +3429,11 @@ export class NotesStore {
         if (!(await this.getMemberById(watcher))) throw new Error(`Directory member not found: ${watcher}`);
       }
 
+      const foreign = await this.db.query<{ id: string }>(
+        "select id from board_notes where id = $1 and space_id <> $2 limit 1",
+        [id, this.spaceId()],
+      );
+      if (foreign.rows[0]) throw new Error("record id already exists");
       const existing = await this.getNoteById(id);
       if (existing) {
         if (Date.parse(existing.updatedAt) >= Date.parse(updatedAt)) {
@@ -3427,8 +3446,8 @@ export class NotesStore {
                kind = $8, audience = $9, status = $10, priority = $11, claimed_by = $12, pinned = $13,
                daily_on = $14, trashed_at = $15, updated_at = $16, caller_id = $17, assigned_to_id = $18,
                watch_list = $19, group_id = $20, project_id = $21
-           where id = $1`,
-          [id, title, body, project, folder, source, tags.join(","), kind, audience, status, priority, claimedBy, pinned, dailyOn, trashedAt, updatedAt, callerId || null, assignedToId || null, watchList, group.id || null, projectRow?.id ?? null],
+           where id = $1 and space_id = $22`,
+          [id, title, body, project, folder, source, tags.join(","), kind, audience, status, priority, claimedBy, pinned, dailyOn, trashedAt, updatedAt, callerId || null, assignedToId || null, watchList, group.id || null, projectRow?.id ?? null, this.spaceId()],
         );
         await this.syncRecordWatchers(id, parseWatchList(watchList));
         updated++;
@@ -3446,14 +3465,25 @@ export class NotesStore {
 
     if (imported || updated) this.emitChange("board");
     return { imported, updated, skipped };
+    } catch (err) {
+      this.importFailure(err);
+    }
+  }
+
+  private importFailure(err: unknown): never {
+    const message = err instanceof Error ? err.message : String(err);
+    if (/duplicate key|unique constraint|23505|already exists/i.test(message)) {
+      throw new Error("record id already exists");
+    }
+    throw err instanceof Error ? err : new Error("Import failed");
   }
 
   async listSubtasks(parentId: string): Promise<BoardNote[]> {
     const parent = await this.getNoteById(parentId);
     if (!parent) throw new Error(`Note not found: ${parentId}`);
     const res = await this.db.query<NoteRow>(
-      "select * from board_notes where parent_id = $1 and trashed_at is null order by updated_at desc",
-      [parentId],
+      "select * from board_notes where parent_id = $1 and trashed_at is null and space_id = $2 order by updated_at desc",
+      [parentId, this.spaceId()],
     );
     return this.hydrateMany(res.rows);
   }
@@ -3476,8 +3506,8 @@ export class NotesStore {
     const parent = record.parentId ? await this.getNoteById(record.parentId) : null;
     const subtasks = await this.listSubtasks(recordId);
     const links = await this.db.query<LinkRow>(
-      "select * from record_links where from_id = $1 or to_id = $1 order by created_at asc",
-      [recordId],
+      "select * from record_links where (from_id = $1 or to_id = $1) and space_id = $2 order by created_at asc",
+      [recordId, this.spaceId()],
     );
     return {
       record,
@@ -3504,14 +3534,14 @@ export class NotesStore {
       await this.assertNoBlockedByCycle(from.id, to.id);
     }
     const existing = await this.db.query<LinkRow>(
-      "select * from record_links where from_id = $1 and to_id = $2 and kind = $3 limit 1",
-      [from.id, to.id, linkKind],
+      "select * from record_links where from_id = $1 and to_id = $2 and kind = $3 and space_id = $4 limit 1",
+      [from.id, to.id, linkKind, this.spaceId()],
     );
     if (existing.rows[0]) return toLink(existing.rows[0]);
     if (linkKind === "related_to") {
       const reverse = await this.db.query<LinkRow>(
-        "select * from record_links where from_id = $1 and to_id = $2 and kind = $3 limit 1",
-        [to.id, from.id, linkKind],
+        "select * from record_links where from_id = $1 and to_id = $2 and kind = $3 and space_id = $4 limit 1",
+        [to.id, from.id, linkKind, this.spaceId()],
       );
       if (reverse.rows[0]) return toLink(reverse.rows[0]);
     }
@@ -3729,8 +3759,8 @@ export class NotesStore {
 
   private async assertNoBlockedByCycle(fromId: string, toId: string): Promise<void> {
     const reverse = await this.db.query<LinkRow>(
-      "select * from record_links where from_id = $1 and to_id = $2 and kind = 'blocked_by' limit 1",
-      [toId, fromId],
+      "select * from record_links where from_id = $1 and to_id = $2 and kind = 'blocked_by' and space_id = $3 limit 1",
+      [toId, fromId, this.spaceId()],
     );
     if (reverse.rows[0]) throw new Error("Direct circular blocked_by cycle is not allowed");
     const stack = [toId];
@@ -3741,8 +3771,8 @@ export class NotesStore {
       if (seen.has(current)) continue;
       seen.add(current);
       const next = await this.db.query<LinkRow>(
-        "select to_id from record_links where from_id = $1 and kind = 'blocked_by'",
-        [current],
+        "select to_id from record_links where from_id = $1 and kind = 'blocked_by' and space_id = $2",
+        [current, this.spaceId()],
       );
       for (const row of next.rows) stack.push(row.to_id);
     }
@@ -3756,9 +3786,9 @@ export class NotesStore {
   ): Promise<void> {
     const current = await this.db.query<LinkRow>(
       kind === "related_to"
-        ? "select * from record_links where kind = 'related_to' and (from_id = $1 or to_id = $1)"
-        : "select * from record_links where kind = 'blocked_by' and from_id = $1",
-      [recordId],
+        ? "select * from record_links where kind = 'related_to' and (from_id = $1 or to_id = $1) and space_id = $2"
+        : "select * from record_links where kind = 'blocked_by' and from_id = $1 and space_id = $2",
+      [recordId, this.spaceId()],
     );
     const wanted = new Set<string>();
     for (const target of targets) {
@@ -3776,8 +3806,8 @@ export class NotesStore {
 
   private async notifyDependentsOfResolution(blocker: BoardNote, actor: ActorRef | null): Promise<void> {
     const res = await this.db.query<LinkRow>(
-      "select * from record_links where to_id = $1 and kind = 'blocked_by'",
-      [blocker.id],
+      "select * from record_links where to_id = $1 and kind = 'blocked_by' and space_id = $2",
+      [blocker.id, this.spaceId()],
     );
     for (const row of res.rows) {
       const dependent = await this.getNoteById(row.from_id);

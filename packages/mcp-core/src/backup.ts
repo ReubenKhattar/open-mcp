@@ -253,6 +253,12 @@ async function dropSpaceSchemaForRollback(tx: DbClient): Promise<void> {
   await tx.query("alter table board_notes alter column assigned_to_id set not null");
   await tx.query("alter table board_notes alter column group_id set not null");
   await tx.query("alter table board_notes alter column caller_id set not null");
+}
+
+async function restorePr1UniqueConstraints(tx: DbClient): Promise<void> {
+  await tx.query("alter table projects drop constraint if exists projects_slug_key");
+  await tx.query("alter table assignment_groups drop constraint if exists assignment_groups_slug_key");
+  await tx.query("alter table directory_members drop constraint if exists directory_members_handle_key");
   await tx.query("alter table projects add constraint projects_slug_key unique (slug)");
   await tx.query("alter table assignment_groups add constraint assignment_groups_slug_key unique (slug)");
   await tx.query("alter table directory_members add constraint directory_members_handle_key unique (handle)");
@@ -466,6 +472,13 @@ export async function restoreBackup(options: {
           columns.map((column) => row[column]),
         );
       }
+    }
+    if (snapshotIsPreSpaces(snapshot)) {
+      const projects = await tx.query<{ table_name: string }>(
+        `select table_name from information_schema.tables
+          where table_schema = 'public' and table_name = 'projects'`,
+      );
+      if (projects.rows.length) await restorePr1UniqueConstraints(tx);
     }
     await resetOwnedSequences(tx);
     const keys = await tx.query<{ id: string; token_hash: string; status: string }>(
