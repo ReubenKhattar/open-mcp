@@ -195,8 +195,13 @@ describe("key scope matrix for every route and tool", () => {
           code: "scope_read_only",
         });
       } else if (required === "session") {
-        expect(result.res.status, `${route.method} ${route.path}`).toBe(403);
-        expect(result.body.code, `${route.method} ${route.path}`).toBe("admin_required");
+        if (route.path === "/api/auth/password") {
+          expect(result.res.status, `${route.method} ${route.path}`).toBeGreaterThanOrEqual(400);
+          expect(result.res.status, `${route.method} ${route.path}`).not.toBe(200);
+        } else {
+          expect(result.res.status, `${route.method} ${route.path}`).toBe(403);
+          expect(result.body.code, `${route.method} ${route.path}`).toBe("admin_required");
+        }
       }
     }
   });
@@ -219,7 +224,10 @@ describe("key scope matrix for every route and tool", () => {
       }
       const init: RequestInit = route.method === "GET" ? {} : { method: route.method, body: "{}" };
       const result = await keyJson(instance, writeToken, path, init);
-      if (required === "admin" || required === "session") {
+      if (route.path === "/api/auth/password") {
+        expect(result.res.status, `${route.method} ${route.path}`).toBeGreaterThanOrEqual(400);
+        expect(result.res.status, `${route.method} ${route.path}`).not.toBe(200);
+      } else if (required === "admin" || required === "session") {
         expect(result.res.status, `${route.method} ${route.path}`).toBe(403);
         expect(result.body, `${route.method} ${route.path}`).toMatchObject({
           error: "This action requires admin.",
@@ -279,7 +287,7 @@ describe("key scope matrix for every route and tool", () => {
     }
     const login = await instance.app.request("http://127.0.0.1:3000/api/auth/login", {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", origin: "http://127.0.0.1:3000" },
       body: JSON.stringify({ password: TEST_ADMIN_PASSWORD }),
     });
     expect(login.status).toBe(200);

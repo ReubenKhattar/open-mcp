@@ -35,7 +35,12 @@ export interface BackupSnapshot {
   tables: Record<string, Record<string, unknown>[]>;
 }
 
-const SKIP_TABLES = new Set<string>();
+const SKIP_TABLES = new Set([
+  "admin_password",
+  "admin_sessions",
+  "admin_setup_codes",
+  "admin_setup_grants",
+]);
 
 function deriveKey(hookKey: string): Buffer {
   return Buffer.from(hkdfSync("sha256", hookKey, Buffer.alloc(0), "open-mcp-backup-v1", 32));
@@ -201,6 +206,7 @@ function snapshotMissingMigration(snapshot: BackupSnapshot, id: string): boolean
     return !key || !("access" in key);
   }
   if (id === "notes_0011_labels") return !snapshot.tables.labels;
+  if (id === "core_0004_admin_auth") return !snapshot.tables.admin_password && !snapshot.tables.board_settings;
   return false;
 }
 
@@ -213,11 +219,11 @@ async function tableExists(tx: DbClient, table: string): Promise<boolean> {
   return res.rows.length > 0;
 }
 
-async function dropKeyScopeSchemaForRollback(tx: DbClient): Promise<void> {
+async function dropKeyScopeSchemaForRollback(tx: DbClient, dropAuditLog: boolean): Promise<void> {
   if (await tableExists(tx, "labels")) await tx.query("delete from labels");
-  if (await tableExists(tx, "admin_audit_log")) await tx.query("delete from admin_audit_log");
+  if (dropAuditLog && await tableExists(tx, "admin_audit_log")) await tx.query("delete from admin_audit_log");
   await tx.query("drop table if exists labels");
-  await tx.query("drop table if exists admin_audit_log");
+  if (dropAuditLog) await tx.query("drop table if exists admin_audit_log");
   await tx.query("alter table if exists mcp_keys drop column if exists access");
   await tx.query("alter table if exists mcp_keys drop column if exists project_ids");
   await tx.query("alter table if exists mcp_keys drop column if exists label_names");
@@ -247,8 +253,16 @@ async function rollbackMigrationsMissingFromBackup(
     await tx.query("drop table if exists labels");
     await tx.query("delete from open_mcp_migrations where id = $1", ["notes_0011_labels"]);
   }
-  if (snapshotMissingMigration(snapshot, "core_0006_key_scopes")) {
-    await dropKeyScopeSchemaForRollback(tx);
+    if (snapshotMissingMigration(snapshot, "core_0006_key_scopes")) {
+    await dropKeyScopeSchemaForRollback(tx, snapshotMissingMigration(snapshot, "core_0004_admin_auth"));
+  }
+  if (snapshotMissingMigration(snapshot, "core_0004_admin_auth")) {
+    await tx.query("drop table if exists admin_sessions");
+    await tx.query("drop table if exists admin_setup_grants");
+    await tx.query("drop table if exists admin_setup_codes");
+    await tx.query("drop table if exists admin_password");
+    if (!snapshot.tables.board_settings) await tx.query("drop table if exists board_settings");
+    await tx.query("delete from open_mcp_migrations where id in ('core_0004_admin_auth', 'core_0005_admin_sessions')");
   }
 }
 
@@ -514,11 +528,23 @@ export async function restoreBackup(options: {
 
   const migrations = options.migrations ?? CORE_MIGRATIONS;
   await options.db.withTransaction(async (tx) => {
+    const settingsTable = await tx.query<{ table_name: string }>(
+      `select table_name from information_schema.tables
+        where table_schema = 'public' and table_name = 'board_settings'`,
+    );
+    const preserved = settingsTable.rows.length
+      ? await tx.query<{ key: string; value: string }>(
+        `select key, value from board_settings where key in ('install_kind', 'open_admin_disabled')`,
+      )
+      : { rows: [] as { key: string; value: string }[] };
+    const currentInstallKind = preserved.rows.find((row) => row.key === "install_kind")?.value?.trim() ?? "";
+    const currentOpenAdminDisabled = preserved.rows.find((row) => row.key === "open_admin_disabled")?.value?.trim() ?? "";
+    const openAdminWasDisabled = ["1", "true", "yes"].includes(currentOpenAdminDisabled.toLowerCase());
     await rollbackMigrationsMissingFromBackup(tx, snapshot, migrations);
     if (snapshotIsPreSpaces(snapshot)) {
       await dropSpaceSchemaForRollback(tx);
     }
-    const tables = Object.keys(snapshot.tables).filter((table) => table !== "record_watchers" || !snapshotIsPreSpaces(snapshot));
+    const tables = Object.keys(snapshot.tables).filter((table) => !SKIP_TABLES.has(table) && (table !== "record_watchers" || !snapshotIsPreSpaces(snapshot)));
     const { deleteOrder, insertOrder } = await foreignKeyTableOrder(tx, tables);
     for (const table of deleteOrder) {
       await tx.query(`delete from ${quoteIdent(table)}`);
@@ -548,6 +574,20 @@ export async function restoreBackup(options: {
           where table_schema = 'public' and table_name = 'projects'`,
       );
       if (projects.rows.length) await restorePr1UniqueConstraints(tx);
+    }
+    const settingsRemain = await tableExists(tx, "board_settings");
+    if (settingsRemain && currentInstallKind) {
+      await tx.query(
+        `insert into board_settings (key, value, updated_at) values ('install_kind', $1, now())
+         on conflict (key) do update set value = excluded.value, updated_at = now()`,
+        [currentInstallKind],
+      );
+    }
+    if (settingsRemain && openAdminWasDisabled) {
+      await tx.query(
+        `insert into board_settings (key, value, updated_at) values ('open_admin_disabled', 'true', now())
+         on conflict (key) do update set value = excluded.value, updated_at = now()`,
+      );
     }
     await resetOwnedSequences(tx);
     const keys = await tx.query<{ id: string; token_hash: string; status: string }>(

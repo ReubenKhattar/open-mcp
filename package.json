@@ -15,6 +15,8 @@
   "scripts": {
     "setup": "node scripts/setup.mjs",
     "restore": "node scripts/restore.mjs",
+    "admin:recover": "node scripts/admin-recover.mjs",
+    "admin:setup-code": "node scripts/admin-setup-code.mjs",
     "dev": "pnpm --filter @open-mcp/server dev",
     "build": "pnpm -r --workspace-concurrency=1 build",
     "typecheck": "pnpm -r typecheck",

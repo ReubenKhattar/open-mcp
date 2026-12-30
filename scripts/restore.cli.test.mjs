@@ -88,7 +88,7 @@ describe("scripts/restore.mjs", () => {
     const core = await import(pathToFileURL(resolve(ROOT, "packages/mcp-core/dist/index.js")).href);
     const notes = await import(pathToFileURL(resolve(ROOT, "packages/tools-notes/dist/index.js")).href);
     const preV2 = [
-      ...core.CORE_MIGRATIONS.filter((migration) => migration.id < "core_0006"),
+      ...core.CORE_MIGRATIONS.filter((migration) => migration.id < "core_0004"),
       ...notes.NOTES_MIGRATIONS.filter((migration) => migration.id < "notes_0009"),
     ];
 
@@ -154,7 +154,7 @@ describe("scripts/restore.mjs", () => {
       expect(after.tables).not.toContain("spaces");
       expect(after.tables).not.toContain("record_watchers");
       expect(after.columns).toEqual(before.columns);
-      expect(after.columns.some((column) => column.column_name === "space_id" || column.column_name === "project_id")).toBe(false);
+      expect(after.columns.some((column) => column.table_name !== "admin_audit_log" && (column.column_name === "space_id" || column.column_name === "project_id"))).toBe(false);
       expect(after.constraints).toEqual(before.constraints);
       expect(after.constraints.some((row) => /space/i.test(row.conname) || /space/i.test(row.def))).toBe(false);
       expect(after.indexes).toEqual(before.indexes);

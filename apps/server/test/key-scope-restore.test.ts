@@ -27,7 +27,7 @@ describe("pre-v2 restore drops key-scope schema", () => {
     tempDirs.push(stateDir);
     const backupDir = join(stateDir, "backups");
     const preV2 = [
-      ...CORE_MIGRATIONS.filter((migration) => migration.id < "core_0006"),
+      ...CORE_MIGRATIONS.filter((migration) => migration.id < "core_0004"),
       ...NOTES_MIGRATIONS.filter((migration) => migration.id < "notes_0009"),
     ];
 
@@ -110,7 +110,7 @@ describe("pre-v2 restore drops key-scope schema", () => {
     tempDirs.push(stateDir);
     const backupDir = join(stateDir, "backups");
     const preV2 = [
-      ...CORE_MIGRATIONS.filter((migration) => migration.id < "core_0006"),
+      ...CORE_MIGRATIONS.filter((migration) => migration.id < "core_0004"),
       ...NOTES_MIGRATIONS.filter((migration) => migration.id < "notes_0009"),
     ];
     const current = [...CORE_MIGRATIONS, ...NOTES_MIGRATIONS];
@@ -194,7 +194,7 @@ describe("pre-v2 restore drops key-scope schema", () => {
     tempDirs.push(stateDir);
     const backupDir = join(stateDir, "backups");
     const preV2 = [
-      ...CORE_MIGRATIONS.filter((migration) => migration.id < "core_0006"),
+      ...CORE_MIGRATIONS.filter((migration) => migration.id < "core_0004"),
       ...NOTES_MIGRATIONS.filter((migration) => migration.id < "notes_0009"),
     ];
 

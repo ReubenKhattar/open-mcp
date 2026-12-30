@@ -11,4 +11,6 @@ export * from "./backup.js";
 export * from "./handler.js";
 export * from "./space.js";
 export * from "./scopes.js";
-export * from "./audit.js";
+export * from "./admin-password.js";
+export * from "./admin-store.js";
+export { writeAdminAudit } from "./audit.js";

@@ -1,17 +1,9 @@
 import { randomUUID } from "node:crypto";
+import type { AdminAuditInput } from "./admin-store.js";
 import type { DbClient } from "./db.js";
 import { AUDIT_BOARD_SCOPE } from "./space.js";
 
-export interface AdminAuditInput {
-  spaceId?: string;
-  actorType: "admin_session" | "admin_token" | "mcp_token" | "api_key";
-  actorId?: string;
-  actorLabel?: string;
-  action: string;
-  entityType: string;
-  entityId?: string;
-  summary: string;
-}
+export type { AdminAuditInput };
 
 export async function writeAdminAudit(db: DbClient, input: AdminAuditInput): Promise<void> {
   await db.query(
@@ -24,7 +16,7 @@ export async function writeAdminAudit(db: DbClient, input: AdminAuditInput): Pro
       (input.actorId ?? "").slice(0, 120),
       (input.actorLabel ?? "").slice(0, 120),
       input.action.slice(0, 80),
-      input.entityType.slice(0, 80),
+      (input.entityType ?? "").slice(0, 80),
       (input.entityId ?? "").slice(0, 120),
       input.summary.slice(0, 500),
     ],
