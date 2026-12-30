@@ -18,6 +18,7 @@ import { BottomTabBar } from "./components/shell/BottomTabBar";
 import { BulkBar } from "./components/shell/BulkBar";
 import { DesktopSidebar } from "./components/shell/DesktopSidebar";
 import { InsecureBanner } from "./components/shell/InsecureBanner";
+import { UpdateReadyPrompt } from "./components/shell/UpdateReadyPrompt";
 import { PhoneHeader } from "./components/shell/PhoneHeader";
 import { Sheet } from "./components/shell/Sheet";
 import { isOverdue, isQueueItem } from "./lib/display";
@@ -185,7 +186,7 @@ export function App() {
     try {
       await apiFetch("/api/first-run", {
         method: "PATCH",
-        body: JSON.stringify({ status, step: "done" }),
+        body: JSON.stringify(status === "done" ? { status, step: "done" } : { status }),
       });
     } catch (err) {
       firstRunIncompleteRef.current = true;
@@ -528,11 +529,18 @@ export function App() {
   }, [notes, filters, route.workView, actingAsId, myGroupIds]);
 
   if (!config) {
-    return <div className="login-shell"><p className="muted">{strings.loading}</p></div>;
+    return (
+      <>
+        <UpdateReadyPrompt />
+        <div className="login-shell"><p className="muted">{strings.loading}</p></div>
+      </>
+    );
   }
 
   if (config.adminLocked) {
     return (
+      <>
+      <UpdateReadyPrompt />
       <div className="login-shell">
         <div className="card login-card locked-card">
           <h2>{appTitle} — Admin locked</h2>
@@ -566,15 +574,23 @@ export function App() {
           </ol>
         </div>
       </div>
+      </>
     );
   }
 
   if (!firstRunReady && !(config.authRequired && !config.authenticated)) {
-    return <div className="login-shell"><p className="muted">{strings.loading}</p></div>;
+    return (
+      <>
+        <UpdateReadyPrompt />
+        <div className="login-shell"><p className="muted">{strings.loading}</p></div>
+      </>
+    );
   }
 
   if (config.authRequired && !config.authenticated) {
     return (
+      <>
+      <UpdateReadyPrompt />
       <div className="login-shell">
         <div className="card login-card">
           <h2>{appTitle} — Sign In</h2>
@@ -601,15 +617,20 @@ export function App() {
           </form>
         </div>
       </div>
+      </>
     );
   }
 
   if (route.area === "first-run") {
     return (
+      <>
+      <UpdateReadyPrompt />
       <div className="app-frame first-run-frame">
         {config.insecureOpenAdmin && <InsecureBanner phone={phone} onSetPassword={() => navigate({ ...DEFAULT_ROUTE, area: "settings", settingsSection: "security" })} />}
         <FirstRunScreen
           passwordRequired={!config.authRequired || Boolean(config.insecureOpenAdmin)}
+          config={config}
+          onPasswordSaved={() => loadConfig()}
           onSkip={() => { void finishFirstRun("skipped").catch(() => undefined); }}
           onDone={() => { void finishFirstRun("done").catch(() => undefined); }}
         />
@@ -622,12 +643,15 @@ export function App() {
           </Sheet>
         )}
       </div>
+      </>
     );
   }
 
   const workView = route.area === "work";
 
   return (
+    <>
+    <UpdateReadyPrompt />
     <div className={`app-frame ${phone ? "phone-frame" : ""}`}>
       {!phone && (
         <DesktopSidebar
@@ -813,9 +837,30 @@ export function App() {
               onLogout={() => void handleLogout()}
               onAddSpace={() => navigate({ ...route, area: "settings", settingsSection: "spaces" })}
               onSpacesChanged={loadSpaces}
-              onResumeFirstRun={() => navigate({ ...DEFAULT_ROUTE, area: "first-run" })}
+              onResumeFirstRun={() => {
+                void (async () => {
+                  firstRunEpoch.current += 1;
+                  await apiFetch("/api/first-run", {
+                    method: "PATCH",
+                    body: JSON.stringify({ status: "in_progress", step: "resume" }),
+                  });
+                  firstRunIncompleteRef.current = true;
+                  setFirstRunIncomplete(true);
+                  navigate({ ...DEFAULT_ROUTE, area: "first-run" });
+                })();
+              }}
               onRestartFirstRun={() => {
-                if (window.confirm(strings.restartConfirm)) navigate({ ...DEFAULT_ROUTE, area: "first-run" });
+                if (!window.confirm(strings.restartConfirm)) return;
+                void (async () => {
+                  firstRunEpoch.current += 1;
+                  await apiFetch("/api/first-run", {
+                    method: "PATCH",
+                    body: JSON.stringify({ status: "in_progress", step: "restart" }),
+                  });
+                  firstRunIncompleteRef.current = true;
+                  setFirstRunIncomplete(true);
+                  navigate({ ...DEFAULT_ROUTE, area: "first-run" });
+                })();
               }}
             />
           )}
@@ -960,5 +1005,6 @@ export function App() {
         </Sheet>
       )}
     </div>
+    </>
   );
 }

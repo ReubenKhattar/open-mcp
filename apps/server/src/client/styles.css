@@ -1526,7 +1526,10 @@ pre.code-block code,
   flex-direction: column;
   overflow: auto;
   padding: 1rem;
+  padding-top: calc(1rem + env(safe-area-inset-top));
   padding-bottom: calc(1rem + env(safe-area-inset-bottom));
+  padding-left: calc(1rem + env(safe-area-inset-left));
+  padding-right: calc(1rem + env(safe-area-inset-right));
 }
 
 .first-run-screen {
@@ -1691,12 +1694,51 @@ pre.code-block code,
 .first-run-frame {
   min-height: 100dvh;
   overflow: auto;
+  padding-top: calc(1rem + env(safe-area-inset-top));
   padding-bottom: calc(1rem + env(safe-area-inset-bottom));
+}
+
+.first-run-continue,
+.first-run-screen button,
+.first-run-actions button {
+  min-height: 44px;
+  min-width: 44px;
+}
+
+.first-run-screen input,
+.first-run-screen select,
+.first-run-screen textarea {
+  font-size: 16px;
+  min-height: 44px;
+}
+
+.first-run-actions {
+  display: grid;
+  gap: 0.75rem;
 }
 
 .first-run-continue {
   position: sticky;
   bottom: calc(0.5rem + env(safe-area-inset-bottom));
+}
+
+.update-ready-banner {
+  position: sticky;
+  top: 0;
+  z-index: 80;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: calc(0.6rem + env(safe-area-inset-top)) 1rem 0.6rem;
+  background: var(--info-soft);
+  color: var(--text);
+  border-bottom: 1px solid var(--info-border);
+}
+
+.update-ready-banner button {
+  min-height: 44px;
+  min-width: 44px;
 }
 
 .skip-link {
