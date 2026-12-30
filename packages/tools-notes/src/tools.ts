@@ -1905,14 +1905,23 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     {
       name: "rotate_api_key",
       description:
-        "Create a replacement API key with the same label, note, member binding, Space, and scopes. The old key stays active until it is revoked. The new secret is shown once.",
+        "Create a replacement API key with the same label, note, member binding, Space, and scopes. The response includes oldKeyStillActive: true, the old key id and prefix, and the message \"old key still active, revoke it when clients are switched\". The new secret is shown once. The old secret is never returned.",
       inputSchema: schema({ id: str }, ["id"]),
       async handler(args, ctx): Promise<McpToolResult> {
         if (!keys) throw new Error("Key store is required to rotate an API key");
-        const rotated = await keys.rotateKey(need(args, "id", 120), ctx.identity.label || "admin");
-        if (!rotated) throw new ScopeError(NOT_FOUND, 404, -32004);
+        const id = need(args, "id", 120);
+        const previous = await keys.getKey(id);
+        const rotated = await keys.rotateKey(id, ctx.identity.label || "admin");
+        if (!previous || !rotated) throw new ScopeError(NOT_FOUND, 404, -32004);
         return {
-          text: `Rotated key ${rotated.key.label}. The old key stays active until revoked. New token: ${rotated.token}`,
+          text: JSON.stringify({
+            oldKeyStillActive: true,
+            oldKeyId: previous.id,
+            oldKeyPrefix: previous.tokenPrefix,
+            message: "old key still active, revoke it when clients are switched",
+            key: rotated.key,
+            token: rotated.token,
+          }),
           target: rotated.key.id,
         };
       },

@@ -1494,10 +1494,17 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
   });
 
   app.post("/api/keys/:id/rotate", async (c) => {
+    const previous = await keyStore.getKey(c.req.param("id"));
     const rotated = await keyStore.rotateKey(c.req.param("id"), "web-ui");
-    if (!rotated) return notFound(c);
+    if (!previous || !rotated) return notFound(c);
     bus.emit("keys", rotated.key.id, currentSpaceId());
-    return c.json(rotated, 201);
+    return c.json({
+      ...rotated,
+      oldKeyStillActive: true,
+      oldKeyId: previous.id,
+      oldKeyPrefix: previous.tokenPrefix,
+      message: "old key still active, revoke it when clients are switched",
+    }, 201);
   });
 
   app.post("/api/keys/:id/revoke", async (c) => {
