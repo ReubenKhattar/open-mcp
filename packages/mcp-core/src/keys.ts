@@ -112,12 +112,19 @@ export class ApiKeyStore {
     private readonly revocation?: { stateDir: string; hookKey?: string; mirrorDir?: string },
   ) {}
 
-  async createKey(input: { label: string; note?: string; createdBy?: string; memberId?: string | null }): Promise<CreatedApiKey> {
+  async createKey(input: {
+    label: string;
+    note?: string;
+    createdBy?: string;
+    memberId?: string | null;
+    spaceId?: string;
+  }): Promise<CreatedApiKey> {
     const label = input.label.trim().slice(0, 80);
     if (!label) throw new Error("Key label is required");
     const note = (input.note ?? "").trim().slice(0, 240);
     const createdBy = (input.createdBy ?? "").trim().slice(0, 120);
     const memberId = (input.memberId ?? "").trim().slice(0, 120) || null;
+    const spaceId = (input.spaceId ?? "").trim() || currentSpaceId();
 
     const id = randomUUID();
     const token = randomToken("omcp_", 24);
@@ -130,7 +137,7 @@ export class ApiKeyStore {
         `insert into mcp_keys (id, label, note, token_hash, token_prefix, status, created_by, member_id, space_id)
          values ($1, $2, $3, $4, $5, 'active', $6, $7, $8)
          returning ${KEY_COLUMNS}`,
-        [id, label, note, tokenHash, tokenPrefix, createdBy, memberId, currentSpaceId()],
+        [id, label, note, tokenHash, tokenPrefix, createdBy, memberId, spaceId],
       );
     } catch {
       res = await this.db.query<KeyRow>(
@@ -174,8 +181,8 @@ export class ApiKeyStore {
 
   async rotateKey(id: string, actor = "admin"): Promise<RotatedApiKey | null> {
     const existing = await this.db.query<KeyRow>(
-      `select ${KEY_COLUMNS} from mcp_keys where id = $1 limit 1`,
-      [id],
+      `select ${KEY_COLUMNS} from mcp_keys where id = $1 and space_id = $2 limit 1`,
+      [id, currentSpaceId()],
     );
     const row = existing.rows[0];
     if (!row || row.status !== "active") return null;
@@ -185,13 +192,16 @@ export class ApiKeyStore {
       note: current.note,
       createdBy: actor,
       memberId: current.memberId,
+      spaceId: current.spaceId,
     });
+    await this.copyKeyScopes(current.id, created.key.id);
     await this.logEvent({
       keyId: current.id,
       keyLabel: current.label,
       kind: "rotated",
       actor,
       ok: true,
+      spaceId: current.spaceId,
     });
     return {
       ...created,
@@ -307,6 +317,23 @@ export class ApiKeyStore {
       ok: true,
     });
     return key;
+  }
+
+  private async copyKeyScopes(fromId: string, toId: string): Promise<void> {
+    try {
+      await this.db.query(
+        `update mcp_keys as dest
+            set access = src.access,
+                project_ids = src.project_ids,
+                label_names = src.label_names,
+                restriction_mode = src.restriction_mode
+           from mcp_keys as src
+          where dest.id = $1 and src.id = $2`,
+        [toId, fromId],
+      );
+    } catch {
+      // Scope columns are added by PR 4. Rotation still keeps Space and member binding.
+    }
   }
 
   async unbindMember(memberId: string): Promise<void> {
