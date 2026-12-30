@@ -92,7 +92,7 @@ describe("restore keeps install markers", () => {
           stateDir,
           backupDir,
           hookKey: HOOK,
-          reason: fixture.name,
+          reason: "manual",
         });
 
         await prepareDatabase({

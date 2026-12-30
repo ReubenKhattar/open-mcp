@@ -339,4 +339,21 @@ describe("@open-mcp/tools-notes", () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it("suppresses per-record webhooks during restore and records one completion per Space", async () => {
+    store.lastRestoreCompletedSpaces = [];
+    store.beginBackupRestore();
+    await store.notifyNoteChange({
+      id: "restore-note",
+      event: "created",
+      title: "Should stay quiet",
+      status: "open",
+      for: "",
+      project: "Inbox",
+    });
+    await store.afterBackupRestore("spc_default");
+    await store.afterBackupRestore("spc_alpha");
+    store.endBackupRestore();
+    expect(store.lastRestoreCompletedSpaces).toEqual(["spc_default", "spc_alpha"]);
+  });
 });

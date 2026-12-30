@@ -256,6 +256,7 @@ async function main() {
       createdEnv = true;
       console.log(`[open-mcp setup] Created ${envPath} with generated 64-char OPEN_MCP_HOOK_KEY.`);
       console.log("[open-mcp setup] Store OPEN_MCP_HOOK_KEY separately from backups, for example in a password manager. Backups cannot be decrypted without it.");
+      console.log("[open-mcp setup] Scheduled encrypted backups default to daily. Run pnpm run backup for an on-demand snapshot. Set OPEN_MCP_BACKUP_MIRROR_DIR to copy them to a second directory.");
       console.log("[open-mcp setup] Setup does not write ADMIN_PASSWORD. Set a UI password from a local Board request, or use pnpm run admin:setup-code from a phone. The setup code is used up only when that password is saved.");
     } else {
       console.log(`[open-mcp setup] Using existing env file: ${envPath} (not overwritten).`);
@@ -267,6 +268,7 @@ async function main() {
         try { chmodSync(envPath, 0o600); } catch { /* Windows may ignore POSIX modes. */ }
         console.log(`[open-mcp setup] Added OPEN_MCP_HOOK_KEY to ${envPath}.`);
         console.log("[open-mcp setup] Store OPEN_MCP_HOOK_KEY separately from backups, for example in a password manager. Backups cannot be decrypted without it.");
+      console.log("[open-mcp setup] Scheduled encrypted backups default to daily. Run pnpm run backup for an on-demand snapshot. Set OPEN_MCP_BACKUP_MIRROR_DIR to copy them to a second directory.");
       }
       try { chmodSync(envPath, 0o600); } catch { /* Windows may ignore POSIX modes. */ }
     }
