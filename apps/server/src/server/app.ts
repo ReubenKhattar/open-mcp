@@ -46,6 +46,7 @@ import { loadConfig, type ServerConfig } from "./config.js";
 import { ChangeBus } from "./events.js";
 import { DEFAULT_SPACE_NAME, resetBoardSpace } from "./board-reset.js";
 import { ensureFirstRunState, readFirstRunState, updateFirstRunState } from "./first-run.js";
+import { blocksOpenAdminFallback, presentedWellFormedOmcpBearer } from "./open-admin-credentials.js";
 import {
   allowedOriginForHost,
   buildAllowedOrigins,
@@ -346,6 +347,9 @@ export async function createOpenMcpApp(
 
   async function isAdminAuthorized(c: AdminContext): Promise<boolean> {
     await refreshAdminState();
+    // Credential-like material never falls back to open admin.
+    if (blocksOpenAdminFallback(c.req.raw)) return false;
+    if (presentedWellFormedOmcpBearer(c.req.header("authorization"))) return false;
     if (insecureOpenAdminActive()) return true;
     if (machineCredential(c)) {
       // A presented machine credential must be valid. Do not fall through to the cookie.
@@ -582,7 +586,7 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
         });
         return c.text("Unauthorized", 401);
       }
-    } else if (!(await isAdminAuthorized(c)) && !insecureOpenAdminActive()) {
+    } else if (blocksOpenAdminFallback(c.req.raw) || (!(await isAdminAuthorized(c)) && !insecureOpenAdminActive())) {
       return c.text("Unauthorized", 401);
     }
 
@@ -833,6 +837,9 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
     }
     // Validate the session cookie or admin token before the limiter.
     // A valid credential keeps working during a lockout and is not counted as a failure.
+    if (blocksOpenAdminFallback(c.req.raw)) {
+      return c.json({ error: "Unauthorized" }, 401);
+    }
     if (await isAdminAuthorized(c)) {
       await next();
       return;
