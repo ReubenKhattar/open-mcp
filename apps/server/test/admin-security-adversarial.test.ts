@@ -763,4 +763,75 @@ describe("adversarial admin CSRF, hosts, sessions, setup code, and recovery", ()
       await recovered.close();
     }
   });
+
+  it("rejects an unlisted Host on upgrade with 400 host_not_allowed even before a public host is registered", async () => {
+    const upgraded = await createOpenMcpApp({
+      db: await createDbClient({ pgliteDataDir: "memory://" }),
+      pgliteDataDir: "memory://",
+      adminPassword: TEST_ADMIN_PASSWORD,
+    });
+    try {
+      await upgraded.adminStore.setSetting("install_kind", "upgrade");
+      const blocked = await upgraded.app.request("http://evil.example/api/health", {
+        headers: { host: "evil.example" },
+      });
+      expect(blocked.status).toBe(400);
+      expect(await blocked.json()).toMatchObject({ error: "Host not allowed.", code: "host_not_allowed" });
+
+      const csrf = await upgraded.app.request("http://evil.example/api/auth/login", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          host: "evil.example",
+          origin: "http://evil.example",
+        },
+        body: JSON.stringify({ password: TEST_ADMIN_PASSWORD }),
+      });
+      expect(csrf.status).toBe(400);
+      expect(await csrf.json()).toMatchObject({ code: "host_not_allowed" });
+    } finally {
+      await upgraded.close();
+    }
+  });
+
+  it("does not let rotating X-Forwarded-For reset the Serve login limit while trust proxy is off", async () => {
+    const app = await createOpenMcpApp({
+      db: await createDbClient({ pgliteDataDir: "memory://" }),
+      pgliteDataDir: "memory://",
+      publicUrl: "https://board.tailnet.example",
+      adminPassword: TEST_ADMIN_PASSWORD,
+      trustProxy: false,
+      adminLoginMaxFailures: 2,
+      adminLoginGlobalMaxFailures: 30,
+      adminLoginWindowMs: 60_000,
+    });
+    const bound = await listen(app);
+    try {
+      const failedLogin = (forwardedFor: string) => new Promise<number>((resolve, reject) => {
+        const req = httpRequest({
+          hostname: "127.0.0.1",
+          port: bound.port,
+          path: "/api/auth/login",
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            host: "board.tailnet.example",
+            origin: "https://board.tailnet.example",
+            "x-forwarded-for": forwardedFor,
+          },
+        }, (res) => {
+          res.resume();
+          res.on("end", () => resolve(res.statusCode ?? 0));
+        });
+        req.on("error", reject);
+        req.end(JSON.stringify({ password: "wrong-password" }));
+      });
+      expect(await failedLogin("203.0.113.10")).toBe(401);
+      expect(await failedLogin("203.0.113.11")).toBe(401);
+      expect(await failedLogin("198.51.100.9")).toBe(429);
+    } finally {
+      await bound.close();
+      await app.close();
+    }
+  });
 });
