@@ -563,16 +563,20 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
         };
         send({ type: "hello", at: new Date().toISOString() }, "hello");
         const scope = keyScopeOf(callerOf(c).key);
+        const eventSpace = currentSpaceId();
         unsubscribe = bus.subscribe((change) => {
-          if (!scope || !change.recordId) {
+          if (!change.recordId) {
             send(change, change.type);
             return;
           }
           void notesStore.getNoteById(change.recordId).then(async (note) => {
+            if (!note) return;
             const projects = await notesStore.listProjects(true);
-            if (note && noteVisible(note, scope, projects)) send(change, change.type);
+            if (scope && !noteVisible(note, scope, projects)) return;
+            send(change, change.type);
           }).catch(() => undefined);
         });
+        void eventSpace;
         heartbeat = setInterval(() => {
           try {
             controller.enqueue(encoder.encode(`: ping\n\n`));

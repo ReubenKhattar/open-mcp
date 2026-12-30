@@ -759,13 +759,14 @@ export class NotesStore {
 
   async listMembers(): Promise<DirectoryMember[]> {
     const res = await this.db.query<MemberRow>(
-      "select * from directory_members order by kind desc, lower(name) asc",
+      "select * from directory_members where space_id = $1 order by kind desc, lower(name) asc",
+      [currentSpaceId()],
     );
     return Promise.all(res.rows.map((row) => this.flagMember(toMember(row))));
   }
 
   async getMemberById(id: string): Promise<DirectoryMember | null> {
-    const res = await this.db.query<MemberRow>("select * from directory_members where id = $1 limit 1", [id]);
+    const res = await this.db.query<MemberRow>("select * from directory_members where id = $1 and space_id = $2 limit 1", [id, currentSpaceId()]);
     return res.rows[0] ? this.flagMember(toMember(res.rows[0])) : null;
   }
 
@@ -858,10 +859,10 @@ export class NotesStore {
 
     const res = await this.db.query<MemberRow>(
       `insert into directory_members
-         (id, name, handle, kind, role, webhook_url, webhook_secret_encrypted, webhook_signing_secret_encrypted, webhook_labels, webhook_events)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+         (id, name, handle, kind, role, webhook_url, webhook_secret_encrypted, webhook_signing_secret_encrypted, webhook_labels, webhook_events, space_id)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
        returning *`,
-      [randomUUID(), name, handle, kind, role, webhookUrl, secretEnc, signingEnc, labels, events],
+      [randomUUID(), name, handle, kind, role, webhookUrl, secretEnc, signingEnc, labels, events, currentSpaceId()],
     );
     const member = await this.flagMember(toMember(res.rows[0]));
     this.emitChange("directory", member.id);
@@ -1269,9 +1270,9 @@ export class NotesStore {
 
   async listProjects(includeArchived = false): Promise<ProjectRecord[]> {
     const sql = includeArchived
-      ? "select * from projects order by archived_at nulls first, lower(name) asc"
-      : "select * from projects where archived_at is null order by lower(name) asc";
-    const res = await this.db.query<ProjectRow>(sql);
+      ? "select * from projects where space_id = $1 order by archived_at nulls first, lower(name) asc"
+      : "select * from projects where space_id = $1 and archived_at is null order by lower(name) asc";
+    const res = await this.db.query<ProjectRow>(sql, [currentSpaceId()]);
     return res.rows.map(toProject);
   }
 
@@ -1280,8 +1281,8 @@ export class NotesStore {
     if (!trimmed) return null;
     const slug = slugify(trimmed);
     const res = await this.db.query<ProjectRow>(
-      "select * from projects where slug = $1 or lower(name) = lower($2) limit 1",
-      [slug, trimmed],
+      "select * from projects where space_id = $3 and (slug = $1 or lower(name) = lower($2)) limit 1",
+      [slug, trimmed, currentSpaceId()],
     );
     return res.rows[0] ? toProject(res.rows[0]) : null;
   }
@@ -1308,10 +1309,10 @@ export class NotesStore {
     }
 
     const res = await this.db.query<ProjectRow>(
-      `insert into projects (id, name, slug, description)
-       values ($1, $2, $3, $4)
+      `insert into projects (id, name, slug, description, space_id)
+       values ($1, $2, $3, $4, $5)
        returning *`,
-      [randomUUID(), name, slug, description],
+      [randomUUID(), name, slug, description, currentSpaceId()],
     );
     const project = toProject(res.rows[0]);
     this.emitChange("projects", project.id);
@@ -1391,7 +1392,8 @@ export class NotesStore {
 
   async listGroups(): Promise<AssignmentGroup[]> {
     const res = await this.db.query<GroupRow>(
-      "select * from assignment_groups order by lower(name) asc",
+      "select * from assignment_groups where space_id = $1 order by lower(name) asc",
+      [currentSpaceId()],
     );
     const memberMap = await this.memberMap();
     const roster = await this.db.query<GroupMemberRow>("select * from group_members order by created_at asc");
@@ -1544,10 +1546,10 @@ export class NotesStore {
     }
 
     const res = await this.db.query<GroupRow>(
-      `insert into assignment_groups (id, name, slug, description, webhook_url, webhook_bearer_enc, webhook_signing_secret_enc, webhook_labels)
-       values ($1, $2, $3, $4, $5, $6, $7, $8)
+      `insert into assignment_groups (id, name, slug, description, webhook_url, webhook_bearer_enc, webhook_signing_secret_enc, webhook_labels, space_id)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9)
        returning *`,
-      [randomUUID(), name, slug, description, webhookUrl, webhookBearerEnc, signingEnc, labels],
+      [randomUUID(), name, slug, description, webhookUrl, webhookBearerEnc, signingEnc, labels, currentSpaceId()],
     );
     const group = await this.flagGroup(toGroup(res.rows[0]));
     this.emitChange("groups", group.id);
@@ -1658,7 +1660,8 @@ export class NotesStore {
 
   async listHooks(): Promise<NoteHookRecord[]> {
     const res = await this.db.query<HookRow>(
-      "select * from note_hooks order by lower(name) asc",
+      "select * from note_hooks where space_id = $1 order by lower(name) asc",
+      [currentSpaceId()],
     );
     return Promise.all(res.rows.map((row) => this.flagHook(toHook(row))));
   }
@@ -2030,14 +2033,14 @@ export class NotesStore {
 
   async listAllNotes(includeTrashed = false): Promise<BoardNote[]> {
     const sql = includeTrashed
-      ? "select * from board_notes order by pinned desc, updated_at desc"
-      : "select * from board_notes where trashed_at is null order by pinned desc, updated_at desc";
-    const res = await this.db.query<NoteRow>(sql);
+      ? "select * from board_notes where space_id = $1 order by pinned desc, updated_at desc"
+      : "select * from board_notes where space_id = $1 and trashed_at is null order by pinned desc, updated_at desc";
+    const res = await this.db.query<NoteRow>(sql, [currentSpaceId()]);
     return this.hydrateMany(res.rows);
   }
 
   async getNoteById(id: string): Promise<BoardNote | null> {
-    const res = await this.db.query<NoteRow>("select * from board_notes where id = $1 limit 1", [id]);
+    const res = await this.db.query<NoteRow>("select * from board_notes where id = $1 and space_id = $2 limit 1", [id, currentSpaceId()]);
     return res.rows[0] ? this.hydrate(res.rows[0]) : null;
   }
 
@@ -2087,8 +2090,8 @@ export class NotesStore {
     const res = await this.db.query<NoteRow>(
       `insert into board_notes
          (id, title, body, project, folder, source, tags, kind, audience, status, priority, claimed_by,
-          caller_id, caller_name, caller_handle, caller_kind, assigned_to_id, watch_list, group_id, pinned, daily_on, parent_id, due_at, sla_at)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
+          caller_id, caller_name, caller_handle, caller_kind, assigned_to_id, watch_list, group_id, pinned, daily_on, parent_id, due_at, sla_at, space_id)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25)
        returning *`,
       [
         id,
@@ -2115,6 +2118,7 @@ export class NotesStore {
         parentId || null,
         dueAt,
         slaAt,
+        currentSpaceId(),
       ],
     );
     let note = await this.hydrate(res.rows[0]);
@@ -2501,6 +2505,8 @@ export class NotesStore {
       params.push(filters.recordId.trim());
       clauses.push(`record_id = $${params.length}`);
     }
+    params.push(currentSpaceId());
+    clauses.push(`space_id = $${params.length}`);
     const limit = Math.min(Math.max(filters.limit ?? 100, 1), 500);
     params.push(limit);
     const where = clauses.length ? `where ${clauses.join(" and ")}` : "";
@@ -2852,8 +2858,8 @@ export class NotesStore {
   private async recordChange(note: BoardNote, changeKind: string): Promise<void> {
     await this.db.query(
       `insert into board_change_log
-         (record_id, change_kind, assigned_to_id, group_id, tags, audience, title, status, trashed)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+         (record_id, change_kind, assigned_to_id, group_id, tags, audience, title, status, trashed, space_id)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
       [
         note.id,
         changeKind.slice(0, 40),
@@ -2864,6 +2870,7 @@ export class NotesStore {
         note.title.slice(0, 200),
         note.status,
         Boolean(note.trashedAt),
+        currentSpaceId(),
       ],
     );
   }
@@ -2892,8 +2899,8 @@ export class NotesStore {
     let scanAfter = after;
     let lastSeq = after;
     while (collected.length < limit) {
-      const params: unknown[] = [scanAfter];
-      const clauses = ["seq > $1"];
+      const params: unknown[] = [scanAfter, currentSpaceId()];
+      const clauses = ["seq > $1", "space_id = $2"];
       if (assignedToId) {
         params.push(assignedToId);
         clauses.push(`assigned_to_id = $${params.length}`);
