@@ -61,7 +61,7 @@ describe("scripts/setup.mjs admin password", () => {
       "--data-dir",
       join(dir, "data"),
     ]);
-    expect(first.code).toBe(0);
+    expect(first.code, first.output).toBe(0);
     const created = readFileSync(envPath, "utf8");
     const match = /^ADMIN_PASSWORD=(.+)$/m.exec(created);
     expect(match?.[1]?.length).toBeGreaterThanOrEqual(24);
@@ -85,7 +85,7 @@ describe("scripts/setup.mjs admin password", () => {
       "--data-dir",
       join(dir, "data-2"),
     ]);
-    expect(second.code).toBe(0);
+    expect(second.code, second.output).toBe(0);
     expect(readFileSync(envPath, "utf8")).toContain("ADMIN_PASSWORD=existing-admin-password-value");
     expect(second.output).not.toContain("existing-admin-password-value");
     expect(second.output).not.toContain("Admin password (shown once)");
