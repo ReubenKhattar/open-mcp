@@ -128,6 +128,145 @@ function quoteIdent(name: string): string {
   return `"${name}"`;
 }
 
+function bareTableName(value: string): string {
+  return value.replace(/"/g, "").replace(/^public\./, "");
+}
+
+async function foreignKeyTableOrder(tx: DbClient, tables: string[]): Promise<{ deleteOrder: string[]; insertOrder: string[] }> {
+  const known = new Set(tables);
+  const edges = await tx.query<{ child: string; parent: string }>(
+    `select conrelid::regclass::text as child, confrelid::regclass::text as parent
+       from pg_constraint
+      where contype = 'f'`,
+  );
+  const parents = new Map<string, Set<string>>();
+  for (const table of tables) parents.set(table, new Set());
+  for (const edge of edges.rows) {
+    const child = bareTableName(edge.child);
+    const parent = bareTableName(edge.parent);
+    if (!known.has(child) || !known.has(parent) || child === parent) continue;
+    parents.get(child)?.add(parent);
+  }
+  const insertOrder: string[] = [];
+  const remaining = new Set(tables);
+  while (remaining.size) {
+    const ready = [...remaining].filter((table) => [...(parents.get(table) ?? [])].every((parent) => !remaining.has(parent)));
+    const next = (ready.length ? ready : [...remaining]).sort();
+    for (const table of next) {
+      insertOrder.push(table);
+      remaining.delete(table);
+    }
+  }
+  return { insertOrder, deleteOrder: [...insertOrder].reverse() };
+}
+
+function orderBoardNotes(rows: Record<string, unknown>[]): Record<string, unknown>[] {
+  const byId = new Map(rows.map((row) => [String(row.id ?? ""), row]));
+  const ordered: Record<string, unknown>[] = [];
+  const placed = new Set<string>();
+  const visiting = new Set<string>();
+  const visit = (row: Record<string, unknown>) => {
+    const id = String(row.id ?? "");
+    if (!id || placed.has(id) || visiting.has(id)) return;
+    visiting.add(id);
+    const parentId = String(row.parent_id ?? "").trim();
+    const parent = parentId ? byId.get(parentId) : undefined;
+    if (parent) visit(parent);
+    visiting.delete(id);
+    placed.add(id);
+    ordered.push(row);
+  };
+  for (const row of rows) visit(row);
+  return ordered;
+}
+
+function snapshotIsPreSpaces(snapshot: BackupSnapshot): boolean {
+  if (snapshot.tables.spaces) return false;
+  const note = snapshot.tables.board_notes?.[0];
+  return !note || !("space_id" in note);
+}
+
+async function dropSpaceSchemaForRollback(tx: DbClient): Promise<void> {
+  const spaces = await tx.query<{ table_name: string }>(
+    `select table_name from information_schema.tables
+      where table_schema = 'public' and table_name = 'spaces'`,
+  );
+  if (!spaces.rows.length) return;
+  const constraints = await tx.query<{ conname: string; table_name: string }>(
+    `select c.conname, c.conrelid::regclass::text as table_name
+       from pg_constraint c
+      where c.contype = 'f'
+        and (
+          c.confrelid = 'spaces'::regclass
+          or c.conname like '%space%'
+        )`,
+  );
+  for (const row of constraints.rows) {
+    const table = bareTableName(row.table_name);
+    if (!/^[a-z_][a-z0-9_]*$/i.test(table) || !/^[a-z_][a-z0-9_]*$/i.test(row.conname)) continue;
+    await tx.query(`alter table ${quoteIdent(table)} drop constraint if exists ${quoteIdent(row.conname)}`);
+  }
+  await tx.query("drop table if exists record_watchers");
+  const spaceColumns = [
+    "board_notes",
+    "directory_members",
+    "assignment_groups",
+    "group_members",
+    "projects",
+    "note_hooks",
+    "webhook_deliveries",
+    "board_change_log",
+    "record_activities",
+    "record_links",
+    "mcp_keys",
+    "mcp_key_events",
+    "mcp_oauth_tokens",
+    "mcp_oauth_codes",
+  ];
+  for (const table of spaceColumns) {
+    await tx.query(`alter table if exists ${quoteIdent(table)} drop column if exists space_id`);
+  }
+  await tx.query("alter table if exists board_notes drop column if exists project_id");
+  await tx.query("drop table if exists spaces");
+  await tx.query("drop index if exists projects_space_slug_uidx");
+  await tx.query("drop index if exists assignment_groups_space_slug_uidx");
+  await tx.query("drop index if exists directory_members_space_handle_uidx");
+  await tx.query("drop index if exists directory_members_space_id_id_uidx");
+  await tx.query("drop index if exists assignment_groups_space_id_id_uidx");
+  await tx.query("drop index if exists projects_space_id_id_uidx");
+  await tx.query("drop index if exists board_notes_space_id_id_uidx");
+  const leftover = await tx.query<{ indexname: string }>(
+    `select indexname from pg_indexes
+      where schemaname = 'public' and indexname like '%space%'`,
+  );
+  for (const row of leftover.rows) {
+    if (/^[a-z_][a-z0-9_]*$/i.test(row.indexname)) {
+      await tx.query(`drop index if exists ${quoteIdent(row.indexname)}`);
+    }
+  }
+  await tx.query("update board_notes set assigned_to_id = '' where assigned_to_id is null");
+  await tx.query("update board_notes set group_id = '' where group_id is null");
+  await tx.query("update board_notes set caller_id = '' where caller_id is null");
+  await tx.query("alter table board_notes alter column assigned_to_id set default ''");
+  await tx.query("alter table board_notes alter column group_id set default ''");
+  await tx.query("alter table board_notes alter column caller_id set default ''");
+  await tx.query("alter table board_notes alter column assigned_to_id set not null");
+  await tx.query("alter table board_notes alter column group_id set not null");
+  await tx.query("alter table board_notes alter column caller_id set not null");
+}
+
+async function restorePr1UniqueConstraints(tx: DbClient): Promise<void> {
+  await tx.query("alter table projects drop constraint if exists projects_slug_key");
+  await tx.query("alter table assignment_groups drop constraint if exists assignment_groups_slug_key");
+  await tx.query("alter table directory_members drop constraint if exists directory_members_handle_key");
+  await tx.query("alter table projects add constraint projects_slug_key unique (slug)");
+  await tx.query("alter table assignment_groups add constraint assignment_groups_slug_key unique (slug)");
+  await tx.query("alter table directory_members add constraint directory_members_handle_key unique (handle)");
+  await tx.query("create index if not exists projects_slug_idx on projects (slug)");
+  await tx.query("create index if not exists assignment_groups_slug_idx on assignment_groups (slug)");
+  await tx.query("create unique index if not exists directory_members_handle_idx on directory_members (lower(handle))");
+}
+
 export async function writeBackup(options: {
   db: DbClient;
   stateDir: string;
@@ -307,12 +446,24 @@ export async function restoreBackup(options: {
   const installId = local?.installId || snapshot.installId;
 
   await options.db.withTransaction(async (tx) => {
-    const tables = Object.keys(snapshot.tables);
-    for (const table of tables) {
+    if (snapshotIsPreSpaces(snapshot)) {
+      await dropSpaceSchemaForRollback(tx);
+    }
+    const tables = Object.keys(snapshot.tables).filter((table) => table !== "record_watchers" || !snapshotIsPreSpaces(snapshot));
+    const { deleteOrder, insertOrder } = await foreignKeyTableOrder(tx, tables);
+    for (const table of deleteOrder) {
       await tx.query(`delete from ${quoteIdent(table)}`);
     }
-    for (const table of tables) {
-      for (const row of snapshot.tables[table] ?? []) {
+    if (!snapshotIsPreSpaces(snapshot)) {
+      const watchers = await tx.query<{ table_name: string }>(
+        `select table_name from information_schema.tables
+          where table_schema = 'public' and table_name = 'record_watchers'`,
+      );
+      if (watchers.rows.length) await tx.query("delete from record_watchers");
+    }
+    for (const table of insertOrder) {
+      const rows = table === "board_notes" ? orderBoardNotes(snapshot.tables[table] ?? []) : (snapshot.tables[table] ?? []);
+      for (const row of rows) {
         const columns = Object.keys(row);
         if (!columns.length) continue;
         const params = columns.map((_, index) => `$${index + 1}`);
@@ -321,6 +472,13 @@ export async function restoreBackup(options: {
           columns.map((column) => row[column]),
         );
       }
+    }
+    if (snapshotIsPreSpaces(snapshot)) {
+      const projects = await tx.query<{ table_name: string }>(
+        `select table_name from information_schema.tables
+          where table_schema = 'public' and table_name = 'projects'`,
+      );
+      if (projects.rows.length) await restorePr1UniqueConstraints(tx);
     }
     await resetOwnedSequences(tx);
     const keys = await tx.query<{ id: string; token_hash: string; status: string }>(
