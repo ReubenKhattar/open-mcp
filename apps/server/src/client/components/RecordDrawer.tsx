@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Archive, RotateCcw, Save, Trash2, X } from "lucide-react";
 import { ApiError, apiFetch, versionHeaders, type AssignmentGroup, type BoardNote, type DirectoryMember, type NoteKind, type NotePriority, type ProjectRecord, type RecordActivity } from "../api";
 import { displayStatus, formatStamp, fromDatetimeLocal, isOverdue, memberName, shortId, toDatetimeLocal, toggleChecklistLine } from "../lib/display";
+import { errorMessage } from "../lib/optional-api";
 import { MarkdownView } from "../lib/markdown";
 import { strings } from "../strings";
 import { useInfiniteScroll } from "../lib/paging";
@@ -57,10 +58,14 @@ export function RecordDrawer({
   const [linkTarget, setLinkTarget] = useState("");
   const [linkKind, setLinkKind] = useState<"blocked_by" | "related_to">("blocked_by");
   const [conflict, setConflict] = useState<BoardNote | null>(null);
+  const conflictRef = useRef<BoardNote | null>(null);
+  conflictRef.current = conflict;
   const [confirmPurge, setConfirmPurge] = useState("");
   const editingRef = useRef(false);
   const openRecordId = useRef(note.id);
   const [baseVersion, setBaseVersion] = useState(note.version ?? 1);
+  const baseVersionRef = useRef(note.version ?? 1);
+  baseVersionRef.current = baseVersion;
   const draftActive = editing || Boolean(comment.trim());
 
   useEffect(() => {
@@ -125,7 +130,7 @@ export function RecordDrawer({
 
   async function patch(fields: Record<string, unknown>): Promise<boolean> {
     try {
-      await onPatch(note.id, { ...fields, actor_id: actorId || undefined }, baseVersion);
+      await onPatch(note.id, { ...fields, actor_id: actorId || undefined }, baseVersionRef.current);
       setConflict(null);
       return true;
     } catch (err) {
@@ -157,12 +162,12 @@ export function RecordDrawer({
   }
 
   async function saveEdits() {
-    if (conflict) return;
+    if (conflictRef.current || document.querySelector(".conflict-panel")) return;
     setSaving(true);
     setError("");
     try {
       const latest = await apiFetch<{ note: BoardNote }>(`/api/board/${note.id}`);
-      if (latest.note.version !== baseVersion) {
+      if (conflictRef.current || latest.note.version !== baseVersionRef.current) {
         setConflict(latest.note);
         setError("");
         return;
@@ -446,7 +451,15 @@ export function RecordDrawer({
                   }).then((result) => {
                     setLinkTarget("");
                     return refreshAfterOwnLink(result.version);
-                  }).catch((err) => setError(err instanceof Error ? err.message : "Failed to link"));
+                  }).catch((err) => {
+                    if (err instanceof ApiError && err.status === 409) {
+                      const current = (err.body as { current?: BoardNote } | null)?.current;
+                      if (current) setConflict(current);
+                      setError("");
+                      return;
+                    }
+                    setError(errorMessage(err, "Failed to link"));
+                  });
                 }}
               >
                 Add link
@@ -457,7 +470,7 @@ export function RecordDrawer({
           <div className="row space-between mb-8">
             <strong>Description</strong>
             {!editing ? (
-              <button type="button" className="secondary sm" onClick={() => { setBaseVersion(note.version); setEditing(true); }}>Edit</button>
+              <button type="button" className="secondary sm" onClick={() => { editingRef.current = true; setBaseVersion(note.version); setEditing(true); }}>Edit</button>
             ) : (
               <div className="row">
                 {!inline && (
@@ -584,9 +597,11 @@ export function RecordDrawer({
               Unassign
             </button>
           )}
-          <button type="button" className="sm record-save" onClick={() => void saveEdits()} disabled={saving || Boolean(conflict)}>
-            <Save size={13} /> {saving ? strings.working : strings.save}
-          </button>
+          {inline && (
+            <button id="record-save" type="button" className="sm record-save" onClick={() => void saveEdits()} disabled={saving || Boolean(conflict)}>
+              <Save size={13} /> {saving ? strings.working : strings.save}
+            </button>
+          )}
           {note.trashedAt ? (
             <>
               <button type="button" className="secondary" onClick={() => void onRestore(note)}>
@@ -609,7 +624,7 @@ export function RecordDrawer({
             </>
           ) : confirmTrash ? (
             <>
-              <button type="button" className="danger" onClick={() => void onTrash(note)}>Confirm archive</button>
+              <button type="button" className="danger" onClick={() => void onTrash(note).catch(() => undefined)}>Confirm archive</button>
               <button type="button" className="secondary" onClick={() => setConfirmTrash(false)}>Cancel</button>
             </>
           ) : (

@@ -3,6 +3,7 @@ import { expect, test } from "@playwright/test";
 import { adminJson as json, signInUi } from "./admin";
 
 test.describe("Board version UI", () => {
+  test.use({ serviceWorkers: "block" });
   test("keeps drafts, shows live conflicts, and refreshes after links", async ({ page, baseURL }) => {
     const origin = baseURL!;
     await signInUi(page, origin);
@@ -139,14 +140,15 @@ test.describe("Board version UI", () => {
     });
     const note = created.body.note as { id: string; version: number };
     await page.goto("/#board");
+    await expect(page.getByLabel(`Select Bulk conflict ${stamp}`)).toBeVisible();
     await page.getByLabel(`Select Bulk conflict ${stamp}`).check();
+    await expect(page.getByRole("region", { name: "Bulk actions" })).toBeVisible();
     await json(origin, `/api/board/${note.id}`, {
       method: "PATCH",
       headers: { "If-Match": `"${note.version}"` },
       body: JSON.stringify({ body: "Someone else edited" }),
     });
     await page.getByLabel("Bulk set status").selectOption("done");
-    await page.getByRole("button", { name: "Apply Status" }).click();
     await expect(page.getByText(`Bulk conflict ${stamp} changed while you were editing.`)).toBeVisible();
   });
 });

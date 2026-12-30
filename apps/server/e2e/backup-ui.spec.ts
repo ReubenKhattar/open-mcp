@@ -32,18 +32,20 @@ test("Backup retention stays a draft until Save and confirms a reduction", async
   await expect(page.getByLabel("Keep scheduled")).toHaveValue("14");
 
   await page.getByLabel("Keep scheduled").fill("2");
-  page.once("dialog", (dialog) => {
+  const dismissed = page.waitForEvent("dialog").then((dialog) => {
     expect(dialog.message()).toMatch(/Reduce backup retention/);
-    void dialog.dismiss();
+    return dialog.dismiss();
   });
   await page.getByRole("button", { name: "Save schedule" }).click();
+  await dismissed;
   await expect(page.getByLabel("Keep scheduled")).toHaveValue("2");
 
-  page.once("dialog", (dialog) => {
+  const accepted = page.waitForEvent("dialog").then((dialog) => {
     expect(dialog.message()).toMatch(/Reduce backup retention/);
-    void dialog.accept();
+    return dialog.accept();
   });
   await page.getByRole("button", { name: "Save schedule" }).click();
+  await accepted;
   await expect(page.getByText("Backup schedule saved.")).toBeVisible();
   await expect(page.getByLabel("Keep scheduled")).toHaveValue("2");
 });

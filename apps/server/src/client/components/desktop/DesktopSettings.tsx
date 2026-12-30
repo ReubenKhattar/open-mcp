@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { ApiError, apiFetch, getApiSpaceId, type AppConfig, type BoardSettings, type DirectoryMember, type NoteHookRecord, type WebhookDelivery } from "../../api";
+import { useEffect, useRef, useState } from "react";
+import { ApiError, apiFetch, getApiSpaceId, versionHeaders, type AppConfig, type BoardSettings, type DirectoryMember, type NoteHookRecord, type WebhookDelivery } from "../../api";
 import { errorMessage, optionalFetch } from "../../lib/optional-api";
 import { parseAuditRows, useInfiniteScroll } from "../../lib/paging";
 import type { SpaceRecord } from "../../lib/space";
@@ -588,7 +588,7 @@ function HooksSection() {
                 <button type="button" className="secondary sm" onClick={() => void apiFetch(`/api/hooks/${hook.id}/test`, { method: "POST", body: "{}" })}>Test</button>
                 <button type="button" className="danger sm" onClick={() => {
                   if (!window.confirm(`Delete global hook ${hook.name}? Board stops sending events to ${hook.url} and cancels its queued deliveries. Delivery history for this hook stays.`)) return;
-                  void apiFetch(`/api/hooks/${hook.id}`, { method: "DELETE" }).then(load);
+                  void apiFetch(`/api/hooks/${hook.id}`, { method: "DELETE", headers: versionHeaders(hook.version) }).then(load).catch((err) => setError(errorMessage(err, "Delete failed")));
                 }}>Delete</button>
               </span>
             </li>
@@ -728,6 +728,8 @@ interface RestorePreview {
   becomeActive?: Array<{ id: string; label: string; prefix: string }>;
 }
 
+const backupRetentionDraft = { scheduled: "14", manual: "14", preRestore: "7", dirty: false };
+
 function BackupsSection() {
   const [rows, setRows] = useState<BackupRow[]>([]);
   const [error, setError] = useState("");
@@ -736,9 +738,26 @@ function BackupsSection() {
   const [preview, setPreview] = useState<{ id: string; preview: RestorePreview } | null>(null);
   const [keepKeysInactive, setKeepKeysInactive] = useState(true);
   const [intervalDraft, setIntervalDraft] = useState("daily");
-  const [scheduledDraft, setScheduledDraft] = useState("14");
-  const [manualDraft, setManualDraft] = useState("14");
-  const [preRestoreDraft, setPreRestoreDraft] = useState("7");
+  const [scheduledDraft, setScheduledDraftState] = useState(backupRetentionDraft.scheduled);
+  const [manualDraft, setManualDraftState] = useState(backupRetentionDraft.manual);
+  const [preRestoreDraft, setPreRestoreDraftState] = useState(backupRetentionDraft.preRestore);
+  function setScheduledDraft(value: string) {
+    backupRetentionDraft.scheduled = value;
+    backupRetentionDraft.dirty = true;
+    setScheduledDraftState(value);
+  }
+  function setManualDraft(value: string) {
+    backupRetentionDraft.manual = value;
+    backupRetentionDraft.dirty = true;
+    setManualDraftState(value);
+  }
+  function setPreRestoreDraft(value: string) {
+    backupRetentionDraft.preRestore = value;
+    backupRetentionDraft.dirty = true;
+    setPreRestoreDraftState(value);
+  }
+
+  const draftsReady = useRef(false);
 
   async function load() {
     setLoading(true);
@@ -749,10 +768,13 @@ function BackupsSection() {
         schedule?: { interval?: string; retention?: { scheduled?: number; manual?: number; pre_restore?: number } };
       }>("/api/backups");
       setRows(data?.backups ?? []);
-      if (data?.schedule?.interval) setIntervalDraft(data.schedule.interval);
-      if (data?.schedule?.retention?.scheduled) setScheduledDraft(String(data.schedule.retention.scheduled));
-      if (data?.schedule?.retention?.manual) setManualDraft(String(data.schedule.retention.manual));
-      if (data?.schedule?.retention?.pre_restore) setPreRestoreDraft(String(data.schedule.retention.pre_restore));
+      if (!draftsReady.current) {
+        if (data?.schedule?.interval) setIntervalDraft(data.schedule.interval);
+        if (!backupRetentionDraft.dirty && data?.schedule?.retention?.scheduled) setScheduledDraft(String(data.schedule.retention.scheduled));
+        if (!backupRetentionDraft.dirty && data?.schedule?.retention?.manual) setManualDraft(String(data.schedule.retention.manual));
+        if (!backupRetentionDraft.dirty && data?.schedule?.retention?.pre_restore) setPreRestoreDraft(String(data.schedule.retention.pre_restore));
+        draftsReady.current = true;
+      }
     } catch (err) {
       setError(errorMessage(err, strings.backupFailed));
     } finally {
@@ -789,21 +811,19 @@ function BackupsSection() {
             <option value="daily">Daily</option>
           </select>
         </label>
-        <label>Keep scheduled<input inputMode="numeric" value={scheduledDraft} onChange={(e) => setScheduledDraft(e.target.value)} /></label>
-        <label>Keep manual<input inputMode="numeric" value={manualDraft} onChange={(e) => setManualDraft(e.target.value)} /></label>
-        <label>Keep pre-restore<input inputMode="numeric" value={preRestoreDraft} onChange={(e) => setPreRestoreDraft(e.target.value)} /></label>
+        <label>Keep scheduled<input id="keep-scheduled" inputMode="numeric" value={scheduledDraft} onChange={(e) => setScheduledDraft(e.target.value)} /></label>
+        <label>Keep manual<input id="keep-manual" inputMode="numeric" value={manualDraft} onChange={(e) => setManualDraft(e.target.value)} /></label>
+        <label>Keep pre-restore<input id="keep-pre-restore" inputMode="numeric" value={preRestoreDraft} onChange={(e) => setPreRestoreDraft(e.target.value)} /></label>
         <button type="button" className="secondary" onClick={() => {
-          const scheduled = Number(scheduledDraft);
-          const manual = Number(manualDraft);
-          const preRestore = Number(preRestoreDraft);
+          const scheduled = Number((document.getElementById("keep-scheduled") as HTMLInputElement | null)?.value || scheduledDraft);
+          const manual = Number((document.getElementById("keep-manual") as HTMLInputElement | null)?.value || manualDraft);
+          const preRestore = Number((document.getElementById("keep-pre-restore") as HTMLInputElement | null)?.value || preRestoreDraft);
           void (async () => {
             const listed = await apiFetch<{ schedule?: { retention?: { scheduled?: number; manual?: number; pre_restore?: number } } }>("/api/backups");
-            const current = listed.schedule?.retention;
-            const lowered = Boolean(current && (
-              scheduled < (current.scheduled ?? scheduled)
-              || manual < (current.manual ?? manual)
-              || preRestore < (current.pre_restore ?? preRestore)
-            ));
+            const saved = listed.schedule?.retention ?? { scheduled: 14, manual: 14, pre_restore: 7 };
+            const lowered = scheduled < (saved.scheduled ?? 14)
+              || manual < (saved.manual ?? 14)
+              || preRestore < (saved.pre_restore ?? 7);
             if (lowered && !window.confirm("Reduce backup retention? Older backups beyond the new counts will be deleted.")) return;
             await apiFetch("/api/settings", {
               method: "PATCH",
@@ -814,6 +834,8 @@ function BackupsSection() {
               }),
             });
             setNotice("Backup schedule saved.");
+            backupRetentionDraft.dirty = false;
+            draftsReady.current = false;
             await load();
           })().catch((err) => setError(errorMessage(err, "Could not save schedule")));
         }}>Save schedule</button>

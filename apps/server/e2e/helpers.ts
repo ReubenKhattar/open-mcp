@@ -310,13 +310,14 @@ export async function finishFreshFirstRun(page: Page, password = "fresh-install-
   await expect(page.getByRole("heading", { name: /First run|Work/ }).first()).toBeVisible();
   if (!(await page.getByRole("heading", { name: "First run" }).isVisible().catch(() => false))) return;
   const passwordField = page.getByLabel("New admin password");
+  const skip = page.getByRole("button", { name: "Skip" });
+  await expect(passwordField.or(skip)).toBeVisible();
   if (await passwordField.isVisible().catch(() => false)) {
     await passwordField.fill(password);
     await page.getByLabel("Confirm admin password").fill(password);
     await page.getByLabel(/OPEN_MCP_HOOK_KEY/).check();
     await page.getByRole("button", { name: "Continue" }).click();
   }
-  const skip = page.getByRole("button", { name: "Skip" });
   await expect(skip).toBeVisible();
   await skip.click();
   await expect(page.getByRole("heading", { name: "Work" }).first()).toBeVisible();

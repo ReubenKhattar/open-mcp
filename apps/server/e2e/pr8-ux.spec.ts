@@ -153,8 +153,11 @@ test.describe("PR 8 UX lane", () => {
       lastId = (created.body.note as { id: string }).id;
     }
     for (let i = 0; i < 51; i += 1) {
+      const current = await json(baseURL!, `/api/board/${lastId}`);
+      const version = (current.body.note as { version: number }).version;
       await json(baseURL!, `/api/board/${lastId}/comment`, {
         method: "POST",
+        headers: { "If-Match": `"${version}"` },
         body: JSON.stringify({ comment: `Comment ${stamp} ${i}` }),
       });
     }
@@ -183,7 +186,7 @@ test.describe("PR 8 UX lane", () => {
     if (isPhoneProject(testInfo)) {
       await page.locator("[data-testid='comments-sentinel']").scrollIntoViewIfNeeded();
     } else {
-      await page.getByRole("button", { name: "Load more" }).click();
+      await page.getByRole("dialog").getByRole("button", { name: "Load more" }).click();
     }
     await expect.poll(async () => page.locator(".activity-item").count()).toBeGreaterThan(commentsBefore);
   });

@@ -523,9 +523,10 @@ export function App() {
   }
 
   async function trashNote(note: BoardNote) {
+    const latest = await apiFetch<{ note: BoardNote }>(`/api/board/${note.id}`);
     await apiFetch(`/api/board/${note.id}/trash`, {
       method: "POST",
-      headers: versionHeaders(note.version),
+      headers: versionHeaders(latest.note.version ?? note.version),
       body: JSON.stringify({ actor_id: actingAsId || undefined }),
     });
     navigate({ ...route, recordId: null });

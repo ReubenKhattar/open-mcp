@@ -149,8 +149,8 @@ export function FirstRunScreen({
       body: JSON.stringify({ password, confirm, newPassword: password }),
     });
     await persist({ step: "spaces" });
-    await onPasswordSaved?.();
     setStep("spaces");
+    await onPasswordSaved?.();
   }
 
   async function saveSpaces() {

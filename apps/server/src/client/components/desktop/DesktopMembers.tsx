@@ -567,7 +567,7 @@ function GroupDetail({
               <option key={member.id} value={member.id}>{member.name} (@{member.handle})</option>
             ))}
           </select>
-          <button type="button" disabled={!addId} onClick={() => void apiFetch(`/api/groups/${group.id}/members`, { method: "POST", body: JSON.stringify({ memberId: addId }) }).then(() => { setAddId(""); return onReload(); })}>Add</button>
+          <button type="button" disabled={!addId} onClick={() => void apiFetch(`/api/groups/${group.id}/members`, { method: "POST", headers: versionHeaders(group.version), body: JSON.stringify({ memberId: addId }) }).then(() => { setAddId(""); return onReload(); }).catch((err) => setError(errorMessage(err, "Could not add member")))}>Add</button>
         </div>
       </section>
       <section className="card">
@@ -576,7 +576,7 @@ function GroupDetail({
         <div className="field"><label>Label subscriptions</label><input value={labels} onChange={(e) => setLabels(e.target.value)} /></div>
         <p className="muted">Bearer: {group.hasWebhookBearer ? "Set" : "Not set"}. HMAC: {group.hasWebhookSigningSecret ? "Set" : "Not set"}.</p>
         <div className="row">
-          <button type="button" onClick={() => void apiFetch(`/api/groups/${group.id}`, { method: "PATCH", body: JSON.stringify({ webhookUrl: url, webhookLabels: labels.split(",").map((item) => item.trim()).filter(Boolean) }) }).then(onReload).catch((err) => setError(errorMessage(err, "Save failed")))}>{strings.save}</button>
+          <button type="button" onClick={() => void apiFetch(`/api/groups/${group.id}`, { method: "PATCH", headers: versionHeaders(group.version), body: JSON.stringify({ webhookUrl: url, webhookLabels: labels.split(",").map((item) => item.trim()).filter(Boolean) }) }).then(onReload).catch((err) => setError(errorMessage(err, "Save failed")))}>{strings.save}</button>
           <button type="button" className="secondary" onClick={() => void apiFetch<WebhookPingResult>(`/api/groups/${group.id}/test-webhook`, { method: "POST", body: "{}" }).then((result) => setNotice(result.ok ? `HTTP ${result.status}` : result.text)).catch((err) => setError(errorMessage(err, "Ping failed")))}>{strings.testPing}</button>
         </div>
       </section>
@@ -590,7 +590,7 @@ function GroupDetail({
         className="danger"
         onClick={() => {
           if (!window.confirm(`Delete group ${group.name}? ${assignedCount} records leave this group queue and become unassigned to the group. The records are not deleted. ${group.members.length} roster members stay in the Directory. The group webhook is removed.`)) return;
-          void apiFetch(`/api/groups/${group.id}`, { method: "DELETE" }).then(onReload).then(onBack).catch((err) => setError(errorMessage(err, "Delete failed")));
+          void apiFetch(`/api/groups/${group.id}`, { method: "DELETE", headers: versionHeaders(group.version) }).then(onReload).then(onBack).catch((err) => setError(errorMessage(err, "Delete failed")));
         }}
       >
         Delete group

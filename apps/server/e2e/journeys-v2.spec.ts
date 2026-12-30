@@ -173,7 +173,8 @@ test.describe("Board v2 journeys", () => {
     if (await drawerArchive.isVisible().catch(() => false)) await drawerArchive.click();
     else await page.locator(".sheet-actions").getByRole("button", { name: "Archive" }).click();
     const confirm = page.getByRole("button", { name: /Confirm archive/ });
-    if (await confirm.isVisible().catch(() => false)) await confirm.click();
+    if (await confirm.isVisible().catch(() => false)) await confirm.click({ force: true });
+    await expect(page.getByRole("dialog")).toHaveCount(0);
     await page.goto(`${baseURL}/#/work?view=archived`);
     const archivedTab = page.getByRole("tab", { name: /Archived/ });
     if (await archivedTab.isVisible().catch(() => false)) await archivedTab.click();
