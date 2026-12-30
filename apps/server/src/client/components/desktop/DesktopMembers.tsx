@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   apiFetch,
+  versionHeaders,
   deriveHandle,
   ROUTING_EVENTS,
   type ApiKeyRecord,
@@ -376,7 +377,7 @@ function MemberDetail({
               type="button"
               className="danger"
               onClick={() => {
-                void apiFetch(`/api/directory/${member.id}?revoke_keys=${revokeKeys ? "1" : "0"}`, { method: "DELETE" })
+                void apiFetch(`/api/directory/${member.id}?revoke_keys=${revokeKeys ? "1" : "0"}`, { method: "DELETE", headers: versionHeaders(member.version) })
                   .then(() => onReload())
                   .then(onBack)
                   .catch((err) => setError(errorMessage(err, "Remove failed")));

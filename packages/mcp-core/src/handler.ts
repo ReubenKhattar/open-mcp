@@ -27,8 +27,8 @@ export interface McpHandlerOptions {
   serverVersion?: string;
   publicOrigin?: string;
   staticToken?: string;
-  staticTokenSpace?: string;
   adminToken?: string;
+  staticTokenSpace?: string;
   allowQueryToken?: boolean;
   trustProxy?: boolean;
 }

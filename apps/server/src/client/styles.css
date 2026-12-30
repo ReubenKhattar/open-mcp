@@ -67,8 +67,8 @@ html.dark {
   --text: #e8eef8;
   --text-soft: #c5d0e0;
   --muted: #b7c4d6;
-  --accent: #7c93ff;
-  --accent-hover: #93a6ff;
+  --accent: #4c6ef5;
+  --accent-hover: #5c7cfa;
   --accent-soft: #1d2a4d;
   --danger: #ff8787;
   --danger-soft: #3a1d24;
@@ -1925,4 +1925,34 @@ pre.code-block code,
 
 @media (min-width: 821px) {
   .work-screen .phone-search { display: block; }
+}
+
+.backups-panel input,
+.backups-panel select,
+.backups-panel button {
+  font-size: 16px;
+  min-height: 44px;
+}
+
+.backups-table-wrap {
+  overflow-x: auto;
+  margin-top: 12px;
+}
+
+@media (max-width: 720px) {
+  .backups-panel table,
+  .backups-panel thead,
+  .backups-panel tbody,
+  .backups-panel tr,
+  .backups-panel td,
+  .backups-panel th {
+    display: block;
+    width: 100%;
+  }
+  .backups-panel tr {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 0.6rem;
+    margin-bottom: 0.6rem;
+  }
 }

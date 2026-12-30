@@ -91,6 +91,7 @@ async function openAdminJson(
   const headers: Record<string, string> = {
     "content-type": "application/json",
     origin: TEST_ORIGIN,
+    "X-Open-MCP-Space": "spc_default",
     ...(init.headers as Record<string, string> | undefined),
   };
   const next = await withVersionHeaders(instance, path, init, headers);
@@ -116,6 +117,7 @@ async function passwordAdminJson(
   const headers: Record<string, string> = {
     "content-type": "application/json",
     authorization: `Bearer ${TEST_ADMIN_PASSWORD}`,
+    "X-Open-MCP-Space": "spc_default",
     ...(init.headers as Record<string, string> | undefined),
   };
   const next = await withVersionHeaders(instance, path, init, headers);

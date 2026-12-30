@@ -52,7 +52,7 @@ export function MembersScreen({
           <button type="button" className={showGroups ? "active" : ""} onClick={onOpenGroups}>{strings.groups}</button>
         </div>
       </div>
-      {phone ? (
+      {phone && !memberId ? (
         showGroups ? (
           <GroupsProjectsTab
             groups={groups}

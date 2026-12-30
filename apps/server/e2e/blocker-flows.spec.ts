@@ -182,8 +182,8 @@ test.describe("Board v2 blocker flows", () => {
     }
     await page.goto(`${baseURL}/#/settings/audit`);
     await expect(page.locator("#settings-audit")).toBeVisible();
+    await expect.poll(async () => page.locator("#settings-audit tbody tr").count()).toBeGreaterThan(0);
     const firstCount = await page.locator("#settings-audit tbody tr").count();
-    expect(firstCount).toBeGreaterThan(0);
     const more = page.getByRole("button", { name: "Next" });
     await expect(more).toBeVisible();
     await more.click();

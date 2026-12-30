@@ -28,6 +28,7 @@ interface AuditRow {
 
 interface BackupRow {
   id: string;
+  filename?: string;
   fileName?: string;
   file_name?: string;
   status: string;
@@ -357,8 +358,8 @@ function PublicUrlSection({
 }
 
 function hostErrorMessage(err: unknown, fallback: string): string {
-  if (err instanceof ApiError && err.status === 409) {
-    return err.message || "That host change would lock you out.";
+  if (err instanceof ApiError && (err.status === 409 || err.code === "host_scheme_conflict")) {
+    return "That host change would lock you out.";
   }
   return errorMessage(err, fallback);
 }
@@ -736,17 +737,29 @@ function BackupsSection() {
         <label>Keep manual<input inputMode="numeric" value={manualDraft} onChange={(e) => setManualDraft(e.target.value)} /></label>
         <label>Keep pre-restore<input inputMode="numeric" value={preRestoreDraft} onChange={(e) => setPreRestoreDraft(e.target.value)} /></label>
         <button type="button" className="secondary" onClick={() => {
-          void apiFetch("/api/settings", {
-            method: "PATCH",
-            body: JSON.stringify({
-              backupInterval: intervalDraft,
-              backupRetention: {
-                scheduled: Number(scheduledDraft),
-                manual: Number(manualDraft),
-                pre_restore: Number(preRestoreDraft),
-              },
-            }),
-          }).then(() => setNotice("Backup schedule saved.")).catch((err) => setError(errorMessage(err, "Could not save schedule")));
+          const scheduled = Number(scheduledDraft);
+          const manual = Number(manualDraft);
+          const preRestore = Number(preRestoreDraft);
+          void (async () => {
+            const listed = await apiFetch<{ schedule?: { retention?: { scheduled?: number; manual?: number; pre_restore?: number } } }>("/api/backups");
+            const current = listed.schedule?.retention;
+            const lowered = Boolean(current && (
+              scheduled < (current.scheduled ?? scheduled)
+              || manual < (current.manual ?? manual)
+              || preRestore < (current.pre_restore ?? preRestore)
+            ));
+            if (lowered && !window.confirm("Reduce backup retention? Older backups beyond the new counts will be deleted.")) return;
+            await apiFetch("/api/settings", {
+              method: "PATCH",
+              body: JSON.stringify({
+                backupInterval: intervalDraft,
+                backupRetention: { scheduled, manual, pre_restore: preRestore },
+                confirmRetention: lowered,
+              }),
+            });
+            setNotice("Backup schedule saved.");
+            await load();
+          })().catch((err) => setError(errorMessage(err, "Could not save schedule")));
         }}>Save schedule</button>
       </div>
       {loading ? <div className="skeleton-row" /> : rows.length === 0 ? <p className="empty-state">{strings.noBackups}</p> : (
@@ -755,19 +768,19 @@ function BackupsSection() {
           <tbody>
             {rows.map((row) => (
               <tr key={row.id}>
-                <td>{row.fileName || row.file_name || row.id}</td>
+                <td>{row.filename || row.fileName || row.file_name || row.id}</td>
                 <td>{row.status}{row.error ? ` · ${row.error}` : ""}</td>
                 <td>{row.reason || "—"}</td>
                 <td>{row.createdAt || row.created_at || "—"}</td>
                 <td>
-                  <button type="button" className="secondary sm" onClick={() => void downloadBackup(row.id, `${row.fileName || row.file_name || row.id}.json`).catch((err) => setError(errorMessage(err, "Download failed")))}>Download</button>
+                  <button type="button" className="secondary sm" onClick={() => void downloadBackup(row.id, `${row.filename || row.fileName || row.file_name || row.id}.json`).catch((err) => setError(errorMessage(err, "Download failed")))}>Download</button>
                   <button type="button" className="secondary sm" onClick={() => {
                     void apiFetch<{ preview: RestorePreview }>(`/api/backups/${row.id}/restore?dry_run=1`, { method: "POST", body: "{}" })
                       .then((result) => setPreview({ id: row.id, preview: result.preview }))
                       .catch((err) => setError(errorMessage(err, "Preview failed")));
                   }}>Restore</button>
                   <button type="button" className="danger sm" onClick={() => {
-                    if (!window.confirm(`Delete backup ${row.fileName || row.file_name || row.id}?`)) return;
+                    if (!window.confirm(`Delete backup ${row.filename || row.fileName || row.file_name || row.id}?`)) return;
                     void apiFetch(`/api/backups/${row.id}?confirm=1`, { method: "DELETE" }).then(load).catch((err) => setError(errorMessage(err, "Delete failed")));
                   }}>Delete</button>
                 </td>
@@ -779,6 +792,7 @@ function BackupsSection() {
       {preview && (
         <div className="card">
           <h3>Restore preview</h3>
+          {preview.preview.path && <p>Path: {preview.preview.path}</p>}
           {preview.preview.warning && <p>{preview.preview.warning}</p>}
           {preview.preview.restoreBlocked && <div className="error-banner">{preview.preview.restoreBlocked}</div>}
           <p>Held deliveries: {preview.preview.heldDeliveries ?? 0}</p>
@@ -796,7 +810,7 @@ function BackupsSection() {
           <button type="button" className="secondary" onClick={() => setPreview(null)}>Cancel</button>
         </div>
       )}
-      <button type="button" onClick={() => void apiFetch("/api/backups", { method: "POST", body: "{}" }).then(load).catch((err) => setError(errorMessage(err, strings.backupFailed)))}>Back up now</button>
+      <button type="button" onClick={() => void apiFetch("/api/backups", { method: "POST", body: "{}" }).then(() => { setNotice("Backup created."); return load(); }).catch((err) => setError(errorMessage(err, strings.backupFailed)))}>Back up now</button>
       <label>Upload backup
         <input type="file" accept="application/json,.json" onChange={(e) => {
           const file = e.target.files?.[0];
@@ -922,7 +936,7 @@ function DangerSection({ spaces }: { spaces: SpaceRecord[] }) {
               window.location.hash = scope === "board" ? "#/first-run" : "#/work";
               window.location.reload();
             })
-            .catch((err) => setError(err instanceof Error ? err.message : "Reset failed"));
+            .catch((err) => setError(errorMessage(err, "Reset failed")));
         }}
       >
         {strings.reset}

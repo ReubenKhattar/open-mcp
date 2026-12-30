@@ -23,6 +23,12 @@ import {
   subscriptionMatchesLabels,
 } from "./labels.js";
 import { normalizeTags, slugify, todayKey } from "./match.js";
+
+function notFoundError(message: string): Error {
+  const err = new Error(message) as Error & { code: string };
+  err.code = "not_found";
+  return err;
+}
 import { isOverdue, isSlaBreached, parseIsoTimestamp } from "./schedule.js";
 
 function isIanaTimeZone(value: string): boolean {
@@ -611,6 +617,8 @@ export class NotesStore {
   private closed = false;
   private settingsCache: BoardSettings | null = null;
   lastGeneratedSigningSecret = "";
+  private suppressRecordWebhooks = false;
+  lastRestoreCompletedSpaces: string[] = [];
 
   constructor(
     private readonly db: DbClient,
@@ -1027,7 +1035,7 @@ export class NotesStore {
           [idOrHandle.trim(), normalizeHandle(idOrHandle)],
         );
     const existing = existingRow.rows[0];
-    if (!existing) throw new Error(`Directory member not found: ${idOrHandle}`);
+    if (!existing) throw notFoundError(`Directory member not found: ${idOrHandle}`);
 
     const nextName = input.name !== undefined ? input.name.trim().slice(0, 80) : existing.name;
     if (!nextName) throw new Error("Member name cannot be empty");
@@ -1094,7 +1102,7 @@ export class NotesStore {
     );
     if (!res.rows[0]) {
       const current = await this.findMember(existing.id);
-      if (!current) throw new Error(`Directory member not found: ${idOrHandle}`);
+      if (!current) throw notFoundError(`Directory member not found: ${idOrHandle}`);
       throw new VersionConflictError(current, current.version);
     }
     if (generated) this.lastGeneratedSigningSecret = generated;
@@ -1536,7 +1544,7 @@ export class NotesStore {
           [trimmed, slug],
         );
     const existing = existingRes.rows[0];
-    if (!existing) throw new Error(`Project not found: ${idOrName}`);
+    if (!existing) throw notFoundError(`Project not found: ${idOrName}`);
 
     const nextName = input.name !== undefined ? input.name.trim().slice(0, 80) : existing.name;
     if (!nextName) throw new Error("Project name cannot be empty");
@@ -1561,7 +1569,7 @@ export class NotesStore {
     );
     if (!res.rows[0]) {
       const current = await this.db.query<ProjectRow>("select * from projects where id = $1 and space_id = $2 limit 1", [existing.id, this.spaceId()]);
-      if (!current.rows[0]) throw new Error(`Project not found: ${idOrName}`);
+      if (!current.rows[0]) throw notFoundError(`Project not found: ${idOrName}`);
       const project = toProject(current.rows[0]);
       throw new VersionConflictError(project, project.version);
     }
@@ -1688,7 +1696,7 @@ export class NotesStore {
     );
     if ((bumped.rowCount ?? 0) === 0) {
       const latest = await this.getGroup(groupId);
-      if (!latest) throw new Error(`Assignment group not found: ${groupId}`);
+      if (!latest) throw notFoundError(`Assignment group not found: ${groupId}`);
       throw new VersionConflictError(latest, latest.version);
     }
   }
@@ -1698,10 +1706,10 @@ export class NotesStore {
     if (!group) throw new ScopeError(NOT_FOUND, 404, -32004);
     if (expectedVersion == null) throw new VersionRequiredError();
     const member = await this.findMember(memberIdOrHandle);
-    if (!member) throw new Error(`Directory member not found: ${memberIdOrHandle}`);
+    if (!member) throw notFoundError(`Directory member not found: ${memberIdOrHandle}`);
     await this.db.withTransaction(async () => {
       const current = await this.getGroup(group.id);
-      if (!current) throw new Error(`Assignment group not found: ${idOrName}`);
+      if (!current) throw notFoundError(`Assignment group not found: ${idOrName}`);
       if (current.version !== expectedVersion) throw new VersionConflictError(current, current.version);
       const existing = await this.db.query<{ id: string }>(
         "select id from group_members where group_id = $1 and member_id = $2 and space_id = $3 limit 1",
@@ -1725,10 +1733,10 @@ export class NotesStore {
     if (!group) throw new ScopeError(NOT_FOUND, 404, -32004);
     if (expectedVersion == null) throw new VersionRequiredError();
     const member = await this.findMember(memberIdOrHandle);
-    if (!member) throw new Error(`Directory member not found: ${memberIdOrHandle}`);
+    if (!member) throw notFoundError(`Directory member not found: ${memberIdOrHandle}`);
     await this.db.withTransaction(async () => {
       const current = await this.getGroup(group.id);
-      if (!current) throw new Error(`Assignment group not found: ${idOrName}`);
+      if (!current) throw notFoundError(`Assignment group not found: ${idOrName}`);
       if (current.version !== expectedVersion) throw new VersionConflictError(current, current.version);
       const existing = await this.db.query<{ id: string }>(
         "select id from group_members where group_id = $1 and member_id = $2 and space_id = $3 limit 1",
@@ -1884,7 +1892,7 @@ export class NotesStore {
     },
   ): Promise<AssignmentGroup> {
     const existing = await this.findGroup(idOrName);
-    if (!existing) throw new Error(`Assignment group not found: ${idOrName}`);
+    if (!existing) throw notFoundError(`Assignment group not found: ${idOrName}`);
 
     const nextName = input.name !== undefined ? input.name.trim().slice(0, 80) : existing.name;
     if (!nextName) throw new Error("Group name cannot be empty");
@@ -1938,7 +1946,7 @@ export class NotesStore {
     );
     if (!res.rows[0]) {
       const current = await this.findGroup(existing.id);
-      if (!current) throw new Error(`Assignment group not found: ${idOrName}`);
+      if (!current) throw notFoundError(`Assignment group not found: ${idOrName}`);
       throw new VersionConflictError(await this.flagGroup(toGroup(current)), rowVersion(current.version));
     }
     const group = await this.flagGroup(toGroup(res.rows[0]));
@@ -2041,7 +2049,7 @@ export class NotesStore {
         [input.id, this.spaceId()],
       );
       const row = existing.rows[0];
-      if (!row) throw new Error("Webhook not found");
+      if (!row) throw notFoundError("Webhook not found");
       const bearerEnc =
         input.bearer !== undefined
           ? input.bearer.trim()
@@ -2066,7 +2074,7 @@ export class NotesStore {
       );
       if (!res.rows[0]) {
         const current = await this.db.query<HookRow>("select * from note_hooks where id = $1 and space_id = $2", [input.id, this.spaceId()]);
-        if (!current.rows[0]) throw new Error("Webhook not found");
+        if (!current.rows[0]) throw notFoundError("Webhook not found");
         const hook = await this.flagHook(toHook(current.rows[0]));
         throw new VersionConflictError(hook, hook.version);
       }
@@ -2116,7 +2124,21 @@ export class NotesStore {
     };
   }
 
+  beginBackupRestore(): void {
+    this.suppressRecordWebhooks = true;
+  }
+
+  endBackupRestore(): void {
+    this.suppressRecordWebhooks = false;
+  }
+
+  async afterBackupRestore(spaceId = "spc_default"): Promise<void> {
+    this.lastRestoreCompletedSpaces.push(spaceId);
+    // PR 7 delivers one restore.completed webhook per Space. Until that lands, the hook records the Space id.
+  }
+
   async notifyNoteChange(notice: NoteNotice, eventId = randomUUID()): Promise<void> {
+    if (this.suppressRecordWebhooks) return;
     const seen = new Set<string>();
     const enqueue = async (input: {
       url: string;
@@ -2264,6 +2286,7 @@ export class NotesStore {
   }
 
   private fireNotice(notice: NoteNotice, eventId = randomUUID()): void {
+    if (this.suppressRecordWebhooks) return;
     this.enqueueNotify(() => this.notifyNoteChange(notice, eventId));
   }
 
@@ -2275,6 +2298,7 @@ export class NotesStore {
     changes?: Record<string, unknown>;
     eventId?: string;
   }): Promise<void> {
+    if (this.suppressRecordWebhooks) return;
     const recipientIds = new Set<string>();
     const routes = new Map<string, string>();
     const mark = (id: string, route: string) => {
@@ -2377,7 +2401,7 @@ export class NotesStore {
     if (input.callerId !== undefined) callerId = (input.callerId ?? "").trim();
     else if (input.caller !== undefined) {
       callerId = await this.resolveMemberId(input.caller);
-      if ((input.caller ?? "").trim() && !callerId) throw new Error(`Directory member not found: ${input.caller}`);
+      if ((input.caller ?? "").trim() && !callerId) throw notFoundError(`Directory member not found: ${input.caller}`);
     }
     else if (input.isCreate && input.actor?.id) callerId = input.actor.id;
 
@@ -2385,7 +2409,7 @@ export class NotesStore {
     if (input.assignedToId !== undefined) assignedToId = (input.assignedToId ?? "").trim();
     else if (input.assignedTo !== undefined) {
       assignedToId = await this.resolveMemberId(input.assignedTo);
-      if ((input.assignedTo ?? "").trim() && !assignedToId) throw new Error(`Directory member not found: ${input.assignedTo}`);
+      if ((input.assignedTo ?? "").trim() && !assignedToId) throw notFoundError(`Directory member not found: ${input.assignedTo}`);
     }
     else if (input.claimedBy !== undefined && (input.claimedBy ?? "").trim()) {
       assignedToId = (await this.resolveMemberId(input.claimedBy ?? "")) || assignedToId;
@@ -2415,7 +2439,7 @@ export class NotesStore {
               limit 1`,
             [rawClaimed, handle || rawClaimed],
           );
-          if (elsewhere.rows[0]) throw new Error(`Directory member not found: ${rawClaimed}`);
+          if (elsewhere.rows[0]) throw notFoundError(`Directory member not found: ${rawClaimed}`);
           claimedBy = rawClaimed;
         } else {
           claimedBy = member.name;
@@ -2472,7 +2496,7 @@ export class NotesStore {
       const requested = input.project.trim();
       const found = await this.findProject(requested);
       if (!found && (/^[a-z]+-/.test(requested) || requested.includes("-iso"))) {
-        throw new Error(`Project not found: ${requested}`);
+        throw notFoundError(`Project not found: ${requested}`);
       }
     }
     const project = await this.resolveProjectName(input.project);
@@ -2494,20 +2518,20 @@ export class NotesStore {
     });
 
     if (ownership.assignedToId && !(await this.getMemberById(ownership.assignedToId))) {
-      throw new Error(`Directory member not found: ${ownership.assignedToId}`);
+      throw notFoundError(`Directory member not found: ${ownership.assignedToId}`);
     }
     if (ownership.callerId && !(await this.getMemberById(ownership.callerId))) {
-      throw new Error(`Directory member not found: ${ownership.callerId}`);
+      throw notFoundError(`Directory member not found: ${ownership.callerId}`);
     }
     if (input.groupId?.trim()) {
       const groupRef = await this.findGroup(input.groupId.trim());
-      if (!groupRef) throw new Error(`Assignment group not found: ${input.groupId}`);
+      if (!groupRef) throw notFoundError(`Assignment group not found: ${input.groupId}`);
     }
     const group = await this.resolveOptionalGroup(ownership.audienceHint || input.audience, input.groupId);
     const audience = group.name;
     const watchList = await this.resolveWatchList(input.watchList, []);
     for (const watcher of watchList) {
-      if (!(await this.getMemberById(watcher))) throw new Error(`Directory member not found: ${watcher}`);
+      if (!(await this.getMemberById(watcher))) throw notFoundError(`Directory member not found: ${watcher}`);
     }
 
     const isHandoff =
@@ -2616,7 +2640,7 @@ export class NotesStore {
     bodyChanged: boolean;
   }> {
     const existing = await this.getNoteById(id);
-    if (!existing) throw new Error(`Note not found: ${id}`);
+    if (!existing) throw notFoundError(`Note not found: ${id}`);
     const actor = await this.resolveActor(patch);
 
     const title = patch.title !== undefined ? patch.title.trim().slice(0, 200) : existing.title;
@@ -2662,14 +2686,14 @@ export class NotesStore {
     }
 
     if (ownership.assignedToId && !(await this.getMemberById(ownership.assignedToId))) {
-      throw new Error(`Directory member not found: ${ownership.assignedToId}`);
+      throw notFoundError(`Directory member not found: ${ownership.assignedToId}`);
     }
     if (ownership.callerId && !(await this.getMemberById(ownership.callerId))) {
-      throw new Error(`Directory member not found: ${ownership.callerId}`);
+      throw notFoundError(`Directory member not found: ${ownership.callerId}`);
     }
     const watchList = await this.resolveWatchList(patch.watchList, existing.watchList);
     for (const watcher of watchList) {
-      if (!(await this.getMemberById(watcher))) throw new Error(`Directory member not found: ${watcher}`);
+      if (!(await this.getMemberById(watcher))) throw notFoundError(`Directory member not found: ${watcher}`);
     }
     const parentId = patch.parentId !== undefined ? await this.resolveParentId(id, patch.parentId) : existing.parentId;
     const dueAt = patch.dueAt !== undefined ? parseIsoTimestamp(patch.dueAt, "due_at") : existing.dueAt || null;
@@ -2728,7 +2752,7 @@ export class NotesStore {
     ));
     if (!res.rows[0]) {
       const current = await this.getNoteById(id);
-      if (!current) throw new Error(`Note not found: ${id}`);
+      if (!current) throw notFoundError(`Note not found: ${id}`);
       throw new VersionConflictError(current, current.version);
     }
     await this.syncRecordWatchers(id, watchList);
@@ -2850,7 +2874,7 @@ export class NotesStore {
 
   async appendToNote(id: string, text: string, actor?: MutationActorInput & { expectedVersion?: number }): Promise<BoardNote> {
     const existing = await this.getNoteById(id);
-    if (!existing) throw new Error(`Note not found: ${id}`);
+    if (!existing) throw notFoundError(`Note not found: ${id}`);
     const addition = text.trim();
     if (!addition) throw new Error("Text to append is required");
     return this.updateNote(id, { comment: addition, ...actor });
@@ -2902,7 +2926,7 @@ export class NotesStore {
         );
     if (!res.rows[0]) {
       const current = await this.getNoteById(id);
-      if (!current) throw new Error(`Note not found: ${id}`);
+      if (!current) throw notFoundError(`Note not found: ${id}`);
       throw new VersionConflictError(current, current.version);
     }
     const note = await this.hydrate(res.rows[0]);
@@ -2943,7 +2967,7 @@ export class NotesStore {
         );
     if (!res.rows[0]) {
       const current = await this.getNoteById(id);
-      if (!current) throw new Error(`Note not found: ${id}`);
+      if (!current) throw notFoundError(`Note not found: ${id}`);
       throw new VersionConflictError(current, current.version);
     }
     const note = await this.hydrate(res.rows[0]);
@@ -2965,7 +2989,7 @@ export class NotesStore {
     input: MutationActorInput & { expectedVersion?: number; assignedTo?: string; assignedToId?: string; claimedBy?: string } = {},
   ): Promise<BoardNote> {
     const existing = await this.getNoteById(id);
-    if (!existing) throw new Error(`Note not found: ${id}`);
+    if (!existing) throw notFoundError(`Note not found: ${id}`);
     if (input.expectedVersion != null && input.expectedVersion !== existing.version) {
       throw new VersionConflictError(existing, existing.version);
     }
@@ -3003,7 +3027,7 @@ export class NotesStore {
     );
     if (!res.rows[0]) {
       const current = await this.getNoteById(id);
-      if (!current) throw new Error(`Note not found: ${id}`);
+      if (!current) throw notFoundError(`Note not found: ${id}`);
       throw new VersionConflictError(current, current.version);
     }
     let note = await this.hydrate(res.rows[0]);
@@ -3038,7 +3062,7 @@ export class NotesStore {
 
   async removeWatcher(id: string, memberIdOrHandle: string, actor?: MutationActorInput & { expectedVersion?: number }): Promise<BoardNote> {
     const existing = await this.getNoteById(id);
-    if (!existing) throw new Error(`Note not found: ${id}`);
+    if (!existing) throw notFoundError(`Note not found: ${id}`);
     const member = await this.findMember(memberIdOrHandle);
     const targetId = member?.id ?? memberIdOrHandle.trim();
     return this.updateNote(id, {
@@ -3059,7 +3083,7 @@ export class NotesStore {
 
   async listActivity(recordId: string): Promise<RecordActivity[]> {
     const note = await this.getNoteById(recordId);
-    if (!note) throw new Error(`Note not found: ${recordId}`);
+    if (!note) throw notFoundError(`Note not found: ${recordId}`);
     const res = await this.db.query<ActivityRow>(
       "select * from record_activities where record_id = $1 and space_id = $2 order by created_at asc, id asc",
       [recordId, this.spaceId()],
@@ -3142,7 +3166,7 @@ export class NotesStore {
 
   async retryDelivery(id: string): Promise<WebhookDelivery> {
     const existing = await this.getDelivery(id);
-    if (!existing) throw new Error(`Webhook delivery not found: ${id}`);
+    if (!existing) throw notFoundError(`Webhook delivery not found: ${id}`);
     await this.db.query(
       `update webhook_deliveries
        set status = 'pending', next_attempt_at = now(), dead_reason = '', ok = false
@@ -3151,7 +3175,7 @@ export class NotesStore {
     );
     await this.processDelivery(id, { immediateRetries: true, force: true });
     const updated = await this.getDelivery(id);
-    if (!updated) throw new Error(`Webhook delivery not found: ${id}`);
+    if (!updated) throw notFoundError(`Webhook delivery not found: ${id}`);
     return updated;
   }
 
@@ -3836,143 +3860,199 @@ export class NotesStore {
     skipped: number;
     conflicts: { id: string; current: BoardNote; incoming: Record<string, unknown> }[];
   }> {
-    return this.db.withTransaction(() => this.importBoardInTx(notesInput));
-  }
-
-  private async importBoardInTx(notesInput: Record<string, unknown>[]): Promise<{
-    imported: number;
-    updated: number;
-    skipped: number;
-    conflicts: { id: string; current: BoardNote; incoming: Record<string, unknown> }[];
-  }> {
-    let imported = 0;
-    let updated = 0;
-    let skipped = 0;
-    const conflicts: { id: string; current: BoardNote; incoming: Record<string, unknown> }[] = [];
-
     try {
-    for (const raw of notesInput) {
-      if (!raw || typeof raw !== "object") {
-        skipped++;
-        continue;
-      }
-      const id = String(raw.id ?? "").trim() || randomUUID();
-      const title = String(raw.title ?? "").trim().slice(0, 200) || "Untitled";
-      const body = String(raw.body ?? "").slice(0, 100_000);
-      const projectRaw = String(raw.project ?? "").trim();
-      const project = projectRaw ? await this.resolveProjectName(projectRaw) : this.defaultProject;
-      const projectRow = await this.findProject(project);
-      const folder = String(raw.folder ?? "Notes").trim().slice(0, 80) || "Notes";
-      const source = String(raw.source ?? "").trim().slice(0, 80);
-      const tags = normalizeTags(raw.tags ?? []);
-      const audienceRaw = String(raw.for ?? raw.audience ?? "").trim();
-      const group = audienceRaw || raw.groupId || raw.group_id
-        ? await this.resolveOptionalGroup(audienceRaw, String(raw.groupId ?? raw.group_id ?? ""))
-        : { name: "", id: "" };
-      const audience = group.name;
-      const kindRaw = String(raw.kind ?? "note").trim();
-      const kind: NoteKind = kindRaw === "handoff" || kindRaw === "task" ? kindRaw : "note";
-      const status = normalizeStatus(raw.status);
-      const priority = normalizePriority(raw.priority);
-      const claimedBy = String(raw.claimedBy ?? raw.claimed_by ?? "").trim().slice(0, 80);
-      const callerId = String(raw.callerId ?? raw.caller_id ?? "").trim();
-      const assignedToId = String(raw.assignedToId ?? raw.assigned_to_id ?? "").trim();
-      const watchList = serializeWatchList(parseWatchList(raw.watchList ?? raw.watch_list ?? []));
-      const pinned = Boolean(raw.pinned);
-      const dailyOnRaw = String(raw.dailyOn ?? raw.daily_on ?? "").trim();
-      const dailyOn = /^\d{4}-\d{2}-\d{2}$/.test(dailyOnRaw) ? dailyOnRaw : null;
-      const trashedRaw = String(raw.trashedAt ?? raw.trashed_at ?? "").trim();
-      const trashedAt = trashedRaw && !Number.isNaN(Date.parse(trashedRaw)) ? new Date(trashedRaw).toISOString() : null;
-      const createdRaw = String(raw.createdAt ?? raw.created_at ?? "").trim();
-      const createdAt = createdRaw && !Number.isNaN(Date.parse(createdRaw)) ? new Date(createdRaw).toISOString() : new Date().toISOString();
-      const updatedRaw = String(raw.updatedAt ?? raw.updated_at ?? "").trim();
-      const updatedAt = updatedRaw && !Number.isNaN(Date.parse(updatedRaw)) ? new Date(updatedRaw).toISOString() : createdAt;
+      return await this.db.withTransaction(async () => {
+        const prepared: Array<{
+          raw: Record<string, unknown>;
+          id: string;
+          title: string;
+          body: string;
+          projectRaw: string;
+          folder: string;
+          source: string;
+          tags: string[];
+          audienceRaw: string;
+          groupId: string;
+          kind: NoteKind;
+          status: string;
+          priority: string;
+          claimedBy: string;
+          callerId: string;
+          assignedToId: string;
+          watchList: string;
+          pinned: boolean;
+          dailyOn: string | null;
+          trashedAt: string | null;
+          createdAt: string;
+          updatedAt: string;
+          version: number;
+        }> = [];
+        let skipped = 0;
 
-      const incomingVersion = Number(raw.version ?? 1);
-      const version =
-        Number.isInteger(incomingVersion) && incomingVersion >= 1 && incomingVersion <= MAX_VERSION ? incomingVersion : 1;
-      if (callerId && !(await this.getMemberById(callerId))) throw new Error(`Directory member not found: ${callerId}`);
-      if (assignedToId && !(await this.getMemberById(assignedToId))) throw new Error(`Directory member not found: ${assignedToId}`);
-      for (const watcher of parseWatchList(watchList)) {
-        if (!(await this.getMemberById(watcher))) throw new Error(`Directory member not found: ${watcher}`);
-      }
+        for (const raw of notesInput) {
+          if (!raw || typeof raw !== "object") {
+            skipped++;
+            continue;
+          }
+          const id = String(raw.id ?? "").trim() || randomUUID();
+          const title = String(raw.title ?? "").trim().slice(0, 200) || "Untitled";
+          const body = String(raw.body ?? "").slice(0, 100_000);
+          const projectRaw = String(raw.project ?? "").trim();
+          const folder = String(raw.folder ?? "Notes").trim().slice(0, 80) || "Notes";
+          const source = String(raw.source ?? "").trim().slice(0, 80);
+          const tags = normalizeTags(raw.tags ?? []);
+          const audienceRaw = String(raw.for ?? raw.audience ?? "").trim();
+          const groupId = String(raw.groupId ?? raw.group_id ?? "");
+          const kindRaw = String(raw.kind ?? "note").trim();
+          const kind: NoteKind = kindRaw === "handoff" || kindRaw === "task" ? kindRaw : "note";
+          const status = normalizeStatus(raw.status);
+          const priority = normalizePriority(raw.priority);
+          const claimedBy = String(raw.claimedBy ?? raw.claimed_by ?? "").trim().slice(0, 80);
+          const callerId = String(raw.callerId ?? raw.caller_id ?? "").trim();
+          const assignedToId = String(raw.assignedToId ?? raw.assigned_to_id ?? "").trim();
+          const watchList = serializeWatchList(parseWatchList(raw.watchList ?? raw.watch_list ?? []));
+          const pinned = Boolean(raw.pinned);
+          const dailyOnRaw = String(raw.dailyOn ?? raw.daily_on ?? "").trim();
+          const dailyOn = /^\d{4}-\d{2}-\d{2}$/.test(dailyOnRaw) ? dailyOnRaw : null;
+          const trashedRaw = String(raw.trashedAt ?? raw.trashed_at ?? "").trim();
+          const trashedAt = trashedRaw && !Number.isNaN(Date.parse(trashedRaw)) ? new Date(trashedRaw).toISOString() : null;
+          const createdRaw = String(raw.createdAt ?? raw.created_at ?? "").trim();
+          const createdAt = createdRaw && !Number.isNaN(Date.parse(createdRaw)) ? new Date(createdRaw).toISOString() : new Date().toISOString();
+          const updatedRaw = String(raw.updatedAt ?? raw.updated_at ?? "").trim();
+          const updatedAt = updatedRaw && !Number.isNaN(Date.parse(updatedRaw)) ? new Date(updatedRaw).toISOString() : createdAt;
+          const incomingVersion = Number(raw.version ?? 1);
+          const version =
+            Number.isInteger(incomingVersion) && incomingVersion >= 1 && incomingVersion <= MAX_VERSION ? incomingVersion : 1;
 
-      const foreign = await this.db.query<{ id: string }>(
-        "select id from board_notes where id = $1 and space_id <> $2 limit 1",
-        [id, this.spaceId()],
-      );
-      if (foreign.rows[0]) throw new Error("record id already exists");
-      const existing = await this.getNoteById(id);
-      if (existing) {
-        const sameContent =
-          existing.title === title &&
-          existing.body === body &&
-          existing.project === project &&
-          existing.folder === folder &&
-          existing.source === source &&
-          existing.tags.join(",") === tags.join(",") &&
-          existing.kind === kind &&
-          existing.audience === audience &&
-          existing.status === status &&
-          existing.priority === priority &&
-          existing.claimedBy === claimedBy &&
-          existing.callerId === callerId &&
-          existing.assignedToId === assignedToId &&
-          serializeWatchList(existing.watchList) === watchList &&
-          existing.groupId === group.id &&
-          existing.pinned === pinned &&
-          (existing.dailyOn || "") === (dailyOn || "") &&
-          (existing.trashedAt || "") === (trashedAt || "");
-        if (version < existing.version || (version === existing.version && sameContent)) {
-          skipped++;
-          continue;
+          if (callerId && !(await this.getMemberById(callerId))) throw notFoundError(`Directory member not found: ${callerId}`);
+          if (assignedToId && !(await this.getMemberById(assignedToId))) throw notFoundError(`Directory member not found: ${assignedToId}`);
+          for (const watcher of parseWatchList(watchList)) {
+            if (!(await this.getMemberById(watcher))) throw notFoundError(`Directory member not found: ${watcher}`);
+          }
+          const foreign = await this.db.query<{ id: string }>(
+            "select id from board_notes where id = $1 and space_id <> $2 limit 1",
+            [id, this.spaceId()],
+          );
+          if (foreign.rows[0]) {
+            const duplicate = new Error("record id already exists") as Error & { code: string };
+            duplicate.code = "record_exists";
+            throw duplicate;
+          }
+          prepared.push({
+            raw,
+            id,
+            title,
+            body,
+            projectRaw,
+            folder,
+            source,
+            tags,
+            audienceRaw,
+            groupId,
+            kind,
+            status,
+            priority,
+            claimedBy,
+            callerId,
+            assignedToId,
+            watchList,
+            pinned,
+            dailyOn,
+            trashedAt,
+            createdAt,
+            updatedAt,
+            version,
+          });
         }
-        if (version === existing.version && !sameContent) {
-          conflicts.push({ id, current: existing, incoming: raw });
-          skipped++;
-          continue;
-        }
-        await this.db.query(
-          `update board_notes
-           set title = $2, body = $3, project = $4, folder = $5, source = $6, tags = $7,
-               kind = $8, audience = $9, status = $10, priority = $11, claimed_by = $12, pinned = $13,
-               daily_on = $14, trashed_at = $15, updated_at = $16, caller_id = $17, assigned_to_id = $18,
-               watch_list = $19, group_id = $20, project_id = $21, version = $22
-           where id = $1 and space_id = $23`,
-          [id, title, body, project, folder, source, tags.join(","), kind, audience, status, priority, claimedBy, pinned, dailyOn, trashedAt, updatedAt, callerId || null, assignedToId || null, watchList, group.id || null, projectRow?.id ?? null, version, this.spaceId()],
-        );
-        await this.syncRecordWatchers(id, parseWatchList(watchList));
-        updated++;
-      } else {
-        await this.db.query(
-          `insert into board_notes
-             (id, title, body, project, folder, source, tags, kind, audience, status, priority, claimed_by, pinned, daily_on, trashed_at, created_at, updated_at, caller_id, assigned_to_id, watch_list, group_id, space_id, project_id, version)
-           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)`,
-          [id, title, body, project, folder, source, tags.join(","), kind, audience, status, priority, claimedBy, pinned, dailyOn, trashedAt, createdAt, updatedAt, callerId || null, assignedToId || null, watchList, group.id || null, this.spaceId(), projectRow?.id ?? null, version],
-        );
-        await this.syncRecordWatchers(id, parseWatchList(watchList));
-        imported++;
-      }
-    }
 
-    if (imported || updated) this.emitChange("board");
-    return { imported, updated, skipped, conflicts };
+        let imported = 0;
+        let updated = 0;
+        const conflicts: { id: string; current: BoardNote; incoming: Record<string, unknown> }[] = [];
+        for (const row of prepared) {
+          const project = row.projectRaw ? await this.resolveProjectName(row.projectRaw) : this.defaultProject;
+          const projectRow = await this.findProject(project);
+          const group = row.audienceRaw || row.groupId
+            ? await this.resolveOptionalGroup(row.audienceRaw, row.groupId)
+            : { name: "", id: "" };
+          const existing = await this.getNoteById(row.id);
+          if (existing) {
+            const sameContent =
+              existing.title === row.title &&
+              existing.body === row.body &&
+              existing.project === project &&
+              existing.folder === row.folder &&
+              existing.source === row.source &&
+              existing.tags.join(",") === row.tags.join(",") &&
+              existing.kind === row.kind &&
+              existing.audience === group.name &&
+              existing.status === row.status &&
+              existing.priority === row.priority &&
+              existing.claimedBy === row.claimedBy &&
+              existing.callerId === row.callerId &&
+              existing.assignedToId === row.assignedToId &&
+              serializeWatchList(existing.watchList) === row.watchList &&
+              existing.groupId === group.id &&
+              existing.pinned === row.pinned &&
+              (existing.dailyOn || "") === (row.dailyOn || "") &&
+              (existing.trashedAt || "") === (row.trashedAt || "");
+            if (row.version < existing.version || (row.version === existing.version && sameContent)) {
+              skipped++;
+              continue;
+            }
+            if (row.version === existing.version && !sameContent) {
+              conflicts.push({ id: row.id, current: existing, incoming: row.raw });
+              skipped++;
+              continue;
+            }
+            await this.db.query(
+              `update board_notes
+               set title = $2, body = $3, project = $4, folder = $5, source = $6, tags = $7,
+                   kind = $8, audience = $9, status = $10, priority = $11, claimed_by = $12, pinned = $13,
+                   daily_on = $14, trashed_at = $15, updated_at = $16, caller_id = $17, assigned_to_id = $18,
+                   watch_list = $19, group_id = $20, project_id = $21, version = $22
+               where id = $1 and space_id = $23`,
+              [row.id, row.title, row.body, project, row.folder, row.source, row.tags.join(","), row.kind, group.name, row.status, row.priority, row.claimedBy, row.pinned, row.dailyOn, row.trashedAt, row.updatedAt, row.callerId || null, row.assignedToId || null, row.watchList, group.id || null, projectRow?.id ?? null, row.version, this.spaceId()],
+            );
+            await this.syncRecordWatchers(row.id, parseWatchList(row.watchList));
+            updated++;
+          } else {
+            await this.db.query(
+              `insert into board_notes
+                 (id, title, body, project, folder, source, tags, kind, audience, status, priority, claimed_by, pinned, daily_on, trashed_at, created_at, updated_at, caller_id, assigned_to_id, watch_list, group_id, space_id, project_id, version)
+               values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)`,
+              [row.id, row.title, row.body, project, row.folder, row.source, row.tags.join(","), row.kind, group.name, row.status, row.priority, row.claimedBy, row.pinned, row.dailyOn, row.trashedAt, row.createdAt, row.updatedAt, row.callerId || null, row.assignedToId || null, row.watchList, group.id || null, this.spaceId(), projectRow?.id ?? null, row.version],
+            );
+            await this.syncRecordWatchers(row.id, parseWatchList(row.watchList));
+            imported++;
+          }
+        }
+
+        if (imported || updated) this.emitChange("board");
+        return { imported, updated, skipped, conflicts };
+      });
     } catch (err) {
       this.importFailure(err);
     }
   }
 
   private importFailure(err: unknown): never {
-    const message = err instanceof Error ? err.message : String(err);
-    if (/duplicate key|unique constraint|23505|already exists/i.test(message)) {
-      throw new Error("record id already exists");
+    const code = err && typeof err === "object" && "code" in err ? String((err as { code?: unknown }).code ?? "") : "";
+    if (code === "23505" || code === "record_exists") {
+      const duplicate = new Error("record id already exists") as Error & { code: string };
+      duplicate.code = "record_exists";
+      throw duplicate;
     }
-    throw err instanceof Error ? err : new Error("Import failed");
+    if (code === "23503" || (err instanceof Error && (err as Error & { code?: string }).code === "not_found")) {
+      throw notFoundError("not_found");
+    }
+    const failed = new Error("Import failed") as Error & { code: string };
+    failed.code = "import_failed";
+    throw failed;
   }
 
   async listSubtasks(parentId: string): Promise<BoardNote[]> {
     const parent = await this.getNoteById(parentId);
-    if (!parent) throw new Error(`Note not found: ${parentId}`);
+    if (!parent) throw notFoundError(`Note not found: ${parentId}`);
     const res = await this.db.query<NoteRow>(
       "select * from board_notes where parent_id = $1 and trashed_at is null and space_id = $2 order by updated_at desc",
       [parentId, this.spaceId()],
@@ -3994,7 +4074,7 @@ export class NotesStore {
     links: RecordLink[];
   }> {
     const record = await this.getNoteById(recordId);
-    if (!record) throw new Error(`Note not found: ${recordId}`);
+    if (!record) throw notFoundError(`Note not found: ${recordId}`);
     const parent = record.parentId ? await this.getNoteById(record.parentId) : null;
     const subtasks = await this.listSubtasks(recordId);
     const links = await this.db.query<LinkRow>(
@@ -4151,7 +4231,7 @@ export class NotesStore {
     );
     if (!res.rows[0]) {
       const current = await this.getNoteById(id);
-      if (!current) throw new Error(`Note not found: ${id}`);
+      if (!current) throw notFoundError(`Note not found: ${id}`);
       throw new VersionConflictError(current, current.version);
     }
     return this.hydrate(res.rows[0]);
@@ -4159,9 +4239,9 @@ export class NotesStore {
 
   async copyNoteToSpace(id: string, targetSpaceRef: string): Promise<BoardNote> {
     const source = await this.getNoteById(id);
-    if (!source) throw new Error(`Note not found: ${id}`);
+    if (!source) throw notFoundError(`Note not found: ${id}`);
     const target = await resolveSpaceRef(this.db, targetSpaceRef);
-    if (!target) throw new Error("Space not found");
+    if (!target) throw notFoundError("Space not found");
 
     return runWithSpace(target.id, async () => {
       const project = await this.resolveProjectName("Inbox");
@@ -4231,7 +4311,7 @@ export class NotesStore {
     const unique = [...new Set(ids.map((id) => id.trim()).filter(Boolean))];
     if (unique.length === 0) throw new Error("At least one record id is required");
     for (const id of unique) {
-      if (!(await this.getNoteById(id))) throw new Error(`Note not found: ${id}`);
+      if (!(await this.getNoteById(id))) throw notFoundError(`Note not found: ${id}`);
     }
     const updated: BoardNote[] = [];
     const results: { id: string; status: "updated" | "conflict"; current?: BoardNote }[] = [];
@@ -4334,7 +4414,7 @@ export class NotesStore {
     if (byId && !byId.trashedAt) return byId;
     const notes = await this.listAllNotes(false);
     const match = notes.find((note) => note.title.toLowerCase() === idOrName.trim().toLowerCase());
-    if (!match) throw new Error(`Note not found: ${idOrName}`);
+    if (!match) throw notFoundError(`Note not found: ${idOrName}`);
     return match;
   }
 
@@ -4343,7 +4423,7 @@ export class NotesStore {
     if (!raw) return "";
     if (raw === recordId) throw new Error("A record cannot be its own parent");
     const parent = await this.getNoteById(raw);
-    if (!parent || parent.trashedAt) throw new Error(`Parent record not found: ${raw}`);
+    if (!parent || parent.trashedAt) throw notFoundError(`Parent record not found: ${raw}`);
     let cursor = parent.parentId;
     const seen = new Set<string>([recordId, parent.id]);
     while (cursor) {

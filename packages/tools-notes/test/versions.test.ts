@@ -119,6 +119,7 @@ describe("record versions, atomic claim, and import conflicts", () => {
 
   it("allows claim by title to omit expected_version", async () => {
     const task = await store.createNote({ title: "Claim by title task", kind: "task", status: "open" });
+    await store.createMember({ name: "Carol", handle: "carol", kind: "user" });
     const claimed = await registry.callTool("claim", { name: "Claim by title task", actor: "carol" }, ctx);
     expect(claimed.isError).toBeFalsy();
     expect((await store.getNoteById(task.id))?.claimedBy).toBe("carol");

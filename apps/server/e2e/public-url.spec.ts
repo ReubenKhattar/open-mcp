@@ -28,7 +28,7 @@ test("settings warns until a host is registered and confirms a Public URL change
     await page.getByLabel("Host to register").fill("board.tailnet.ts.net");
     page.once("dialog", (dialog) => dialog.accept());
     await page.getByRole("button", { name: "Register host" }).click();
-    await expect(page.getByText("board.tailnet.ts.net")).toBeVisible();
+    await expect(page.locator("#settings-public-url").getByText("board.tailnet.ts.net")).toBeVisible();
     await expect(page.locator("#settings-public-url").getByRole("alert")).toHaveCount(0);
     await expect(page.getByRole("alert").filter({ hasText: /Register the tailnet/ })).toHaveCount(0);
 

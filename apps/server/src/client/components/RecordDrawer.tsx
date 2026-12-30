@@ -148,6 +148,7 @@ export function RecordDrawer({
   }
 
   async function saveEdits() {
+    if (conflict) return;
     setSaving(true);
     setError("");
     try {
@@ -560,9 +561,6 @@ export function RecordDrawer({
               Unassign
             </button>
           )}
-          <button type="button" className="sm record-save" onClick={() => void saveEdits()} disabled={saving || Boolean(conflict)}>
-            <Save size={13} /> {saving ? strings.working : strings.save}
-          </button>
           {note.trashedAt ? (
             <>
               <button type="button" className="secondary" onClick={() => void onRestore(note)}>

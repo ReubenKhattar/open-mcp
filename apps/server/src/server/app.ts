@@ -2,6 +2,7 @@ import { existsSync, mkdtempSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { extname, join, resolve } from "node:path";
 import { Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import { getCookie, setCookie, deleteCookie } from "hono/cookie";
 import {
   ApiKeyStore,
@@ -17,6 +18,10 @@ import {
   publicOriginFromRequest,
   backupDir,
   denylistMirrorWarning,
+  BackupManager,
+  BACKUP_UPLOAD_MAX_BYTES,
+  createBackupToolModule,
+  RestoreConflictError,
   flushMirrorQueue,
   prepareDatabase,
   resolveStateDir,
@@ -183,8 +188,30 @@ export async function createOpenMcpApp(
       role: "Owner",
     });
   }
+
+  const backups = new BackupManager({
+    db,
+    stateDir,
+    backupDir: backupDir(stateDir),
+    hookKey: config.hookSecret,
+    mirrorDir: process.env.OPEN_MCP_BACKUP_MIRROR_DIR,
+    restoreHooks: {
+      beginRestore: () => notesStore.beginBackupRestore(),
+      endRestore: async (spaceIds) => {
+        try {
+          for (const spaceId of spaceIds) {
+            await notesStore.afterBackupRestore(spaceId);
+          }
+        } finally {
+          notesStore.endBackupRestore();
+        }
+      },
+    },
+  });
+
   const registry = new McpToolRegistry();
   registry.register(createNotesToolModule(notesStore, keyStore));
+  registry.register(createBackupToolModule(backups));
 
   const mcpHandler = createMcpHttpHandler({
     registry,
@@ -195,8 +222,8 @@ export async function createOpenMcpApp(
     serverVersion: "0.1.0",
     publicOrigin: config.publicUrl,
     staticToken: config.staticToken,
-    staticTokenSpace: config.mcpTokenSpace,
     adminToken: config.adminToken || config.adminPassword,
+    staticTokenSpace: config.mcpTokenSpace,
     allowQueryToken: config.allowQueryToken,
     trustProxy: config.trustProxy,
   });
@@ -431,10 +458,11 @@ export async function createOpenMcpApp(
     fallback: string,
     status: 400 | 404 = 400,
   ) {
-    const message = err instanceof Error ? err.message : fallback;
     if (err instanceof ScopeError) return c.json(err.toRestBody(), err.status as 403 | 404);
-    if (/not found|foreign key|violates foreign key/i.test(message)) return notFound(c);
-    return c.json({ error: message }, status);
+    const code = err && typeof err === "object" && "code" in err ? String((err as { code?: unknown }).code ?? "") : "";
+    if (code === "not_found" || code === "23503") return notFound(c);
+    console.error(fallback, err);
+    return c.json({ error: fallback, code: "request_failed" }, status);
   }
 
   async function sessionFromRequest(c: AdminContext) {
@@ -1097,15 +1125,18 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
     await next();
     const method = c.req.method.toUpperCase();
     if (method === "GET" || method === "HEAD" || method === "OPTIONS") return;
-    if (!insecureOpenAdminActive()) return;
     if (c.res.status >= 400) return;
+    const openAdmin = insecureOpenAdminActive();
+    if (!openAdmin && !(await isAdminAuthorized(c))) return;
+    const spaceHeader = c.req.header("x-open-mcp-space")?.trim() || "";
     await adminStore.recordAudit({
+      spaceId: spaceHeader && spaceHeader !== "board" ? spaceHeader : "board",
       actorType: "admin_session",
-      actorLabel: "open-admin",
-      action: "open_admin_mutation",
+      actorLabel: openAdmin ? "open-admin" : "admin",
+      action: openAdmin ? "open_admin_mutation" : method.toLowerCase(),
       entityType: "http",
       entityId: c.req.path,
-      summary: `Open-admin ${method} ${c.req.path}`,
+      summary: `${openAdmin ? "Open-admin" : "Admin"} ${method} ${c.req.path}`,
     });
   });
 
@@ -1128,15 +1159,7 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
     if (header === "board") {
       return c.json({ error: "not_found", code: "not_found" }, 404);
     }
-    if (key?.spaceId) {
-      const requested = c.req.header("x-open-mcp-space")?.trim() || "";
-      if (requested && requested !== "board") {
-        const requestedSpace = await resolveSpaceRef(db, requested);
-        if (!requestedSpace || requestedSpace.id !== key.spaceId) {
-          return c.json({ error: "not_found", code: "not_found" }, 404);
-        }
-      }
-    }
+    // A key stays in its own Space. A mismatched or tampered header is ignored.
     return runWithSpaceLookupCache(async () => {
       const space = await resolveSpaceRef(db, header);
       if (!space) return c.json({ error: "not_found", code: "not_found" }, 404);
@@ -1234,32 +1257,47 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
   });
 
   app.get("/api/sessions", async (c) => {
-    const sessions = await adminStore.listSessions();
-    const current = await sessionFromRequest(c);
-    return c.json({
-      sessions: sessions.map((session) => ({
-        ...session,
-        current: session.id === current?.id,
-      })),
-    });
+    try {
+      const sessions = await adminStore.listSessions();
+      const current = await sessionFromRequest(c);
+      return c.json({
+        sessions: sessions.map((session) => ({
+          ...session,
+          current: session.id === current?.id,
+        })),
+      });
+    } catch (err) {
+      console.error("Session list failed", err);
+      return c.json({ error: "Could not load sessions.", code: "sessions_failed" }, 400);
+    }
   });
 
   app.delete("/api/sessions", async (c) => {
-    await adminStore.deleteAllSessions();
-    deleteCookie(c, "omcp_admin", { path: "/" });
-    await adminStore.recordAudit({
-      actorType: "admin_session",
-      actorLabel: "admin",
-      action: "logout",
-      entityType: "session",
-      summary: "Admin signed out every device.",
-    });
-    return c.json({ ok: true });
+    try {
+      await adminStore.deleteAllSessions();
+      deleteCookie(c, "omcp_admin", { path: "/" });
+      await adminStore.recordAudit({
+        actorType: "admin_session",
+        actorLabel: "admin",
+        action: "logout",
+        entityType: "session",
+        summary: "Admin signed out every device.",
+      });
+      return c.json({ ok: true });
+    } catch (err) {
+      console.error("Session revoke failed", err);
+      return c.json({ error: "Could not sign out sessions.", code: "sessions_failed" }, 400);
+    }
   });
 
   app.delete("/api/sessions/:id", async (c) => {
-    await adminStore.deleteSessionById(c.req.param("id"));
-    return c.json({ ok: true });
+    try {
+      await adminStore.deleteSessionById(c.req.param("id"));
+      return c.json({ ok: true });
+    } catch (err) {
+      console.error("Session delete failed", err);
+      return c.json({ error: "Could not sign out that session.", code: "sessions_failed" }, 400);
+    }
   });
 
   app.get("/api/events", async (c) => {
@@ -1419,7 +1457,8 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       });
       return c.json({ ok: true, scope, spaceId: space.id, backup: result.backupName });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Reset failed" }, 400);
+      console.error("Board reset failed", err);
+      return c.json({ error: "Reset failed.", code: "reset_failed" }, 400);
     }
   });
 
@@ -1654,8 +1693,11 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
 
   app.post("/api/board/import", async (c) => {
     try {
-      const body = (await c.req.json()) as { notes?: Record<string, unknown>[] };
-      const notes = Array.isArray(body.notes) ? body.notes : [];
+      const body = (await c.req.json()) as { notes?: unknown };
+      if (!Array.isArray(body.notes)) {
+        return c.json({ error: "Import failed.", code: "import_failed" }, 400);
+      }
+      const notes = body.notes as Record<string, unknown>[];
       if (c.req.query("dry_run") === "1") {
         let creates = 0;
         let updates = 0;
@@ -1686,17 +1728,15 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
         return c.json({ dryRun: true, creates, updates, skips, conflicts, errors, imported: creates, updated: updates, skipped: skips });
       }
       const result = await notesStore.importBoard(notes);
-      return c.json(result);
+      return c.json(await redactConflictForRequest(c, result));
     } catch (err) {
-      const message = err instanceof Error ? err.message : "Import failed";
-      if (/duplicate key|unique constraint|23505|already exists/i.test(message)) {
-        return c.json({ error: "record id already exists" }, 409);
+      const code = err && typeof err === "object" && "code" in err ? String((err as { code?: unknown }).code ?? "") : "";
+      if (code === "record_exists" || code === "23505") {
+        return c.json({ error: "record id already exists", code: "record_exists" }, 409);
       }
-      if (/not found|foreign key|violates|constraint|sql/i.test(message)) {
-        if (/not found|foreign key|violates/i.test(message)) return notFound(c);
-        return c.json({ error: "Import failed" }, 400);
-      }
-      return c.json({ error: message }, 400);
+      if (code === "not_found" || code === "23503") return notFound(c);
+      console.error("Board import failed", err);
+      return c.json({ error: "Import failed.", code: "import_failed" }, 400);
     }
   });
 
@@ -2597,8 +2637,50 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
   });
 
   app.get("/api/audit", async (c) => {
-    const rows = await db.query("select * from admin_audit_log order by at desc limit 100");
-    return c.json({ audit: rows.rows });
+    try {
+    const limit = Math.min(100, Math.max(1, Number(c.req.query("limit") || 50) || 50));
+    const actor = c.req.query("actor")?.trim() || "";
+    const action = c.req.query("action")?.trim() || "";
+    const entity = c.req.query("entity")?.trim() || "";
+    const from = c.req.query("from")?.trim() || "";
+    const to = c.req.query("to")?.trim() || "";
+    const cursor = c.req.query("cursor")?.trim() || "";
+    const spaceHeader = c.req.header("x-open-mcp-space")?.trim() || "";
+    const clauses = ["1=1"];
+    const params: unknown[] = [];
+    const add = (sql: string, value: unknown) => {
+      params.push(value);
+      clauses.push(sql.replace("?", `$${params.length}`));
+    };
+    if (spaceHeader && spaceHeader !== "board") add("space_id = ?", spaceHeader);
+    if (spaceHeader === "board") add("space_id = ?", "board");
+    if (actor) add("actor_label ilike ?", `%${actor}%`);
+    if (action) add("action ilike ?", `%${action}%`);
+    if (entity) add("entity_type ilike ?", `%${entity}%`);
+    if (from) add("at >= ?", from);
+    if (to) add("at < (?::date + interval '1 day')", to);
+    if (cursor) {
+      const split = cursor.indexOf("|");
+      const at = split >= 0 ? cursor.slice(0, split) : cursor;
+      const id = split >= 0 ? cursor.slice(split + 1) : "";
+      params.push(at, id);
+      clauses.push(`(at, id) < ($${params.length - 1}::timestamptz, $${params.length})`);
+    }
+    params.push(limit + 1);
+    const rows = await db.query<{ id: string; at: string | Date }>(
+      `select * from admin_audit_log where ${clauses.join(" and ")} order by at desc, id desc limit $${params.length}`,
+      params,
+    );
+    const page = rows.rows.slice(0, limit);
+    const last = page[page.length - 1];
+    const nextCursor = rows.rows.length > limit && last
+      ? `${last.at instanceof Date ? last.at.toISOString() : String(last.at)}|${last.id}`
+      : null;
+    return c.json({ rows: page, audit: page, nextCursor });
+    } catch (err) {
+      console.error("Audit list failed", err);
+      return c.json({ error: "Failed to load audit log.", code: "audit_failed" }, 400);
+    }
   });
 
   app.get("/api/changes", async (c) => {
@@ -2641,7 +2723,8 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
         ...(body.keyId !== undefined ? { keyId: body.keyId } : {}),
       }));
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Failed to update first run" }, 400);
+      console.error("First-run update failed", err);
+      return c.json({ error: "Could not update first run.", code: "first_run_failed" }, 400);
     }
   });
 
@@ -2649,6 +2732,7 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
     settings: {
       ...(await notesStore.getSettings()),
       publicUrl: (await adminStore.getSetting("public_url")) ?? "",
+      backupSchedule: await backups.readSchedule(),
     },
     denylistWarning: denylistMirrorWarning(stateDir),
   }));
@@ -2710,7 +2794,8 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
         hostAllowlistPending: hostAllowlistPending(),
       });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Failed to register host" }, 400);
+      console.error("Allowed-host registration failed", err);
+      return c.json({ error: "Could not register host.", code: "host_register_failed" }, 400);
     }
   });
 
@@ -2734,7 +2819,107 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       });
       return c.json({ publicUrl: next, hostAllowlistPending: hostAllowlistPending() });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Failed to save Public URL" }, 400);
+      console.error("Public URL update failed", err);
+      return c.json({ error: "Could not save Public URL.", code: "public_url_failed" }, 400);
+    }
+  });
+
+  app.get("/api/backups", async (c) => c.json(await backups.list()));
+
+  app.post("/api/backups", async (c) => {
+    try {
+      const backup = await backups.create("manual");
+      return c.json({ backup }, 201);
+    } catch (err) {
+      console.error("Backup create failed", err);
+      return c.json({ error: "Backup failed.", code: "backup_failed" }, 400);
+    }
+  });
+
+  app.post("/api/backups/upload", bodyLimit({
+    maxSize: BACKUP_UPLOAD_MAX_BYTES,
+    onError: (c) => c.json({ error: `Backup upload exceeds the ${BACKUP_UPLOAD_MAX_BYTES} byte limit.` }, 413),
+  }), async (c) => {
+    try {
+      const contentType = c.req.header("content-type") || "";
+      let bytes: Buffer;
+      if (contentType.includes("multipart/form-data")) {
+        const body = await c.req.parseBody();
+        const file = body.file ?? body.backup;
+        if (!file || typeof file === "string") {
+          return c.json({ error: "Backup file is required." }, 400);
+        }
+        bytes = Buffer.from(await file.arrayBuffer());
+      } else {
+        bytes = Buffer.from(await c.req.arrayBuffer());
+      }
+      if (bytes.length > BACKUP_UPLOAD_MAX_BYTES) {
+        return c.json({ error: `Backup upload exceeds the ${BACKUP_UPLOAD_MAX_BYTES} byte limit.` }, 413);
+      }
+      const uploaded = await backups.upload(bytes);
+      return c.json(uploaded);
+    } catch (err) {
+      console.error("Backup upload failed", err);
+      return c.json({ error: "Upload failed.", code: "upload_failed" }, 400);
+    }
+  });
+
+  app.get("/api/backups/:id/download", async (c) => {
+    try {
+      const path = await backups.filePath(c.req.param("id"));
+      const record = await backups.find(c.req.param("id"));
+      const body = readFileSync(path);
+      return new Response(body, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Content-Disposition": `attachment; filename="${record?.filename || "backup.json"}"`,
+        },
+      });
+    } catch (err) {
+      console.error("Backup download failed", err);
+      return c.json({ error: "Backup not found.", code: "not_found" }, 404);
+    }
+  });
+
+  app.post("/api/backups/:id/restore", async (c) => {
+    try {
+      const dryRun = c.req.query("dry_run") === "1" || c.req.query("dry_run") === "true";
+      const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+      const result = await backups.restore(c.req.param("id"), {
+        dryRun,
+        confirm: body.confirm === true,
+        keepKeysInactive: Boolean(body.keepKeysInactive ?? body.keep_keys_inactive),
+        revokeAllRestoredKeys: Boolean(body.revokeAllRestoredKeys ?? body.revoke_all_restored_keys),
+      });
+      return c.json(result);
+    } catch (err) {
+      if (err instanceof RestoreConflictError) {
+        return c.json({ error: "This restore was already confirmed.", code: "restore_conflict" }, 409);
+      }
+      console.error("Backup restore failed", err);
+      return c.json({ error: "Restore failed.", code: "restore_failed" }, 400);
+    }
+  });
+
+  app.post("/api/backups/:id/restore-cancel", async (c) => {
+    try {
+      await backups.cancelPreview(c.req.param("id"));
+      return c.json({ ok: true });
+    } catch (err) {
+      console.error("Backup restore cancel failed", err);
+      return c.json({ error: "Could not cancel restore.", code: "restore_cancel_failed" }, 400);
+    }
+  });
+
+  app.delete("/api/backups/:id", async (c) => {
+    try {
+      const confirm = c.req.query("confirm") === "1" || c.req.query("confirm") === "true";
+      await backups.delete(c.req.param("id"), confirm);
+      return c.json({ ok: true });
+    } catch (err) {
+      console.error("Backup delete failed", err);
+      return c.json({ error: "Could not delete backup.", code: "backup_delete_failed" }, 400);
     }
   });
 
@@ -2771,10 +2956,24 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
           ? { timezoneConfirmed: Boolean(body.timezoneConfirmed ?? body.timezone_confirmed) }
           : {}),
       });
+      const interval = body.backupInterval ?? body.backup_interval;
+      const retention = (body.backupRetention ?? body.backup_retention) as Record<string, unknown> | undefined;
+      const backupSchedule = interval !== undefined || retention
+        ? await backups.updateSchedule({
+            ...(interval !== undefined ? { interval: String(interval) as "off" | "hourly" | "daily" } : {}),
+            ...(retention ? { retention: {
+              scheduled: Number(retention.scheduled),
+              manual: Number(retention.manual),
+              pre_restore: Number(retention.pre_restore ?? retention.preRestore),
+            } } : {}),
+            confirmRetention: Boolean(body.confirmRetention ?? body.confirm_retention),
+          })
+        : await backups.readSchedule();
       return c.json({
         settings: {
           ...settings,
           publicUrl: (await adminStore.getSetting("public_url")) ?? "",
+          backupSchedule,
         },
       });
     } catch (err) {
@@ -2863,6 +3062,13 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
     mirrorTimer.unref();
   }
 
+  const backupTimer = setInterval(() => {
+    void backups.runScheduledIfDue().catch(() => undefined);
+  }, 60_000);
+  if (typeof backupTimer === "object" && "unref" in backupTimer) {
+    backupTimer.unref();
+  }
+
   return {
     app,
     db,
@@ -2881,6 +3087,7 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
     async close() {
       if (sweepTimer) clearInterval(sweepTimer);
       if (mirrorTimer) clearInterval(mirrorTimer);
+      clearInterval(backupTimer);
       await notesStore.close();
       await db.close();
     },

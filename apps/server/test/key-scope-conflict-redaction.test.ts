@@ -113,7 +113,7 @@ describe("scoped conflict responses hide linked records", () => {
     });
     const adminStale = await instance.app.request("http://127.0.0.1:3000/mcp", {
       method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${TEST_ADMIN_PASSWORD}` },
+      headers: { "content-type": "application/json", authorization: `Bearer ${TEST_ADMIN_PASSWORD}`, "X-Open-MCP-Space": "spc_default" },
       body: JSON.stringify({
         jsonrpc: "2.0",
         id: 1,
@@ -147,7 +147,7 @@ describe("scoped conflict responses hide linked records", () => {
   it("returns 404 for a missing label before a missing version", async () => {
     const missing = await instance.app.request("http://127.0.0.1:3000/api/labels/no-such-label", {
       method: "PATCH",
-      headers: { "content-type": "application/json", authorization: `Bearer ${TEST_ADMIN_PASSWORD}` },
+      headers: { "content-type": "application/json", authorization: `Bearer ${TEST_ADMIN_PASSWORD}`, "X-Open-MCP-Space": "spc_default" },
       body: JSON.stringify({ name: "renamed" }),
     });
     expect(missing.status).toBe(404);
@@ -155,13 +155,13 @@ describe("scoped conflict responses hide linked records", () => {
 
     const missingDelete = await instance.app.request("http://127.0.0.1:3000/api/labels/no-such-label", {
       method: "DELETE",
-      headers: { "content-type": "application/json", authorization: `Bearer ${TEST_ADMIN_PASSWORD}` },
+      headers: { "content-type": "application/json", authorization: `Bearer ${TEST_ADMIN_PASSWORD}`, "X-Open-MCP-Space": "spc_default" },
     });
     expect(missingDelete.status).toBe(404);
 
     const present = await instance.app.request("http://127.0.0.1:3000/api/labels/pub", {
       method: "PATCH",
-      headers: { "content-type": "application/json", authorization: `Bearer ${TEST_ADMIN_PASSWORD}` },
+      headers: { "content-type": "application/json", authorization: `Bearer ${TEST_ADMIN_PASSWORD}`, "X-Open-MCP-Space": "spc_default" },
       body: JSON.stringify({ name: "pub" }),
     });
     expect(present.status).toBe(428);

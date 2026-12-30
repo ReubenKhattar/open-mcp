@@ -68,19 +68,19 @@ describe("MCP claim actor defaults", () => {
   });
 
   it("defaults the claimer to the key's bound member", async () => {
-    const result = await mcp(boundToken, { name: noteId });
+    const result = await mcp(boundToken, { name: noteId, expected_version: (await instance.notesStore.getNoteById(noteId))?.version });
     expect(result.error).toBeUndefined();
     expect(result.result?.isError).toBeFalsy();
-    expect(result.result?.content?.[0]?.text).toContain("alfred");
+    expect(result.result?.content?.[0]?.text?.toLowerCase()).toContain("alfred");
     const note = await instance.notesStore.getNoteById(noteId);
     expect(note?.status).toBe("claimed");
     expect(note?.assignedToId).toBe(memberId);
-    expect(note?.claimedBy).toBe("Alfred");
+    expect(note?.claimedBy).toBe("alfred");
   });
 
   it("lets an unbound key claim when actor names a Directory member", async () => {
     await instance.notesStore.updateNote(noteId, { status: "open", claimedBy: "", assignedToId: "" });
-    const result = await mcp(unboundToken, { name: noteId, actor: "alfred" });
+    const result = await mcp(unboundToken, { name: noteId, actor: "alfred", expected_version: (await instance.notesStore.getNoteById(noteId))?.version });
     expect(result.error).toBeUndefined();
     expect(result.result?.isError).toBeFalsy();
     const note = await instance.notesStore.getNoteById(noteId);

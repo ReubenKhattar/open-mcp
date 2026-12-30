@@ -170,7 +170,7 @@ test.describe("Board v2 mobile standards", () => {
     await title.tap();
     await simulateKeyboard(page, 400);
     await assertInsideVisualViewport(page, title, "focused title");
-    await assertInsideVisualViewport(page, page.getByRole("button", { name: /Create Record|Save|Continue/ }), "submit");
+    await assertInsideVisualViewport(page, page.getByRole("button", { name: "Create Record" }), "submit");
   });
 
   test("safe-area insets and 100dvh layout are used", async ({ page, baseURL }, testInfo) => {

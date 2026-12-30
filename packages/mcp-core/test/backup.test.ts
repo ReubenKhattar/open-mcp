@@ -10,11 +10,14 @@ import {
   decryptBackup,
   ensureDenylist,
   prepareDatabase,
+  encryptBackup,
   previewRestore,
   readBackupFile,
   restoreBackup,
+  restorePreservedAdminMarkers,
   runMigrations,
   writeBackup,
+  BACKUP_SKIP_TABLES,
   type DbClient,
 } from "../src/index.js";
 
@@ -63,6 +66,15 @@ describe("encrypted backups", () => {
     expect(header.key_id).toMatch(/^[0-9a-f]{8}$/);
     expect(header.install_id).toMatch(/^[0-9a-f]{32}$/);
     expect(header.ciphertext.length).toBeGreaterThan(20);
+    expect(header.scope).toBe("board");
+    expect(header.space_id).toBe("");
+  });
+
+  it("rejects backup paths with Windows separators or ADS colons", async () => {
+    const { resolveBackupPath } = await import("../src/index.js");
+    expect(() => resolveBackupPath("/tmp/backups", "..\\escape.json")).toThrow("unsafe");
+    expect(() => resolveBackupPath("/tmp/backups", "backup.json:ads")).toThrow("unsafe");
+    expect(() => resolveBackupPath("/tmp/backups", "nested/backup.json")).toThrow("unsafe");
   });
 
   it("restores key hashes and keeps a key revoked after the backup", async () => {
@@ -121,6 +133,30 @@ describe("encrypted backups", () => {
     await store.setSetting("open_admin_disabled", "true");
     await restoreBackup({ db, stateDir, backupPath: file, hookKey: HOOK });
     expect(await store.getSetting("install_kind")).toBe("fresh");
+    expect(await store.getSetting("open_admin_disabled")).toBe("true");
+  });
+
+  it("recreates board_settings and keeps install markers when restoring a pre-notes_0006 backup", async () => {
+    const { db, stateDir, backupDir } = await openDb();
+    opened.push(db);
+    const store = new AdminStore(db);
+    await store.setSetting("install_kind", "upgrade");
+    await store.setSetting("open_admin_disabled", "true");
+    const file = await writeBackup({ db, stateDir, backupDir, hookKey: HOOK, reason: "manual" });
+    const snapshot = decryptBackup(readBackupFile(file), HOOK);
+    delete snapshot.tables.board_settings;
+    snapshot.tables.open_mcp_migrations = (snapshot.tables.open_mcp_migrations ?? []).filter((row) => {
+      const id = String(row.id ?? "");
+      return id !== "notes_0006_reliable_queue" && !id.startsWith("core_0004") && !id.startsWith("core_0005");
+    });
+    const oldPath = join(backupDir, "pre-notes-0006.json");
+    writeFileSync(oldPath, JSON.stringify(encryptBackup(snapshot, HOOK, "manual")));
+    await db.query("drop table if exists board_settings");
+    await restorePreservedAdminMarkers(db, { installKind: "upgrade", openAdminWasDisabled: true });
+    expect(await store.getSetting("install_kind")).toBe("upgrade");
+    expect(await store.getSetting("open_admin_disabled")).toBe("true");
+    await restoreBackup({ db, stateDir, backupPath: oldPath, hookKey: HOOK, rollbackPreV2: true });
+    expect(await store.getSetting("install_kind")).toBe("upgrade");
     expect(await store.getSetting("open_admin_disabled")).toBe("true");
   });
 
@@ -268,6 +304,122 @@ describe("encrypted backups", () => {
     })).rejects.toThrow("freshness probe failed");
     const applied = await db.query<{ id: string }>("select id from open_mcp_migrations where id = 'core_freshness_probe'");
     expect(applied.rows).toHaveLength(0);
+  });
+
+  it("refuses live restore when the backup has an unknown migration", async () => {
+    const { db, stateDir, backupDir } = await openDb();
+    opened.push(db);
+    const file = await writeBackup({ db, stateDir, backupDir, hookKey: HOOK, reason: "manual" });
+    const header = readBackupFile(file);
+    const snapshot = decryptBackup(header, HOOK);
+    snapshot.tables.open_mcp_migrations = [
+      ...(snapshot.tables.open_mcp_migrations ?? []),
+      { id: "core_9999_future" },
+    ];
+    const future = encryptBackup(snapshot, HOOK, "manual");
+    const futurePath = join(backupDir, "future-migration.json");
+    writeFileSync(futurePath, `${JSON.stringify(future)}\n`);
+    const preview = await previewRestore({ db, stateDir, backupPath: futurePath, hookKey: HOOK });
+    expect(preview.schemaCompatible).toBe(false);
+    expect(preview.restoreBlocked).toMatch(/does not know|unknown|newer/i);
+    await expect(restoreBackup({
+      db,
+      stateDir,
+      backupPath: futurePath,
+      backupDir,
+      hookKey: HOOK,
+      live: true,
+    })).rejects.toThrow(/does not know|unknown|newer/i);
+    const applied = await db.query<{ id: string }>("select id from open_mcp_migrations where id = 'core_9999_future'");
+    expect(applied.rows).toHaveLength(0);
+  });
+
+  it("refuses live restore when the backup has an unknown table", async () => {
+    const { db, stateDir, backupDir } = await openDb();
+    opened.push(db);
+    const file = await writeBackup({ db, stateDir, backupDir, hookKey: HOOK, reason: "manual" });
+    const header = readBackupFile(file);
+    const snapshot = decryptBackup(header, HOOK);
+    snapshot.tables.future_table = [{ id: "x" }];
+    const future = encryptBackup(snapshot, HOOK, "manual");
+    const futurePath = join(backupDir, "future-table.json");
+    writeFileSync(futurePath, `${JSON.stringify(future)}\n`);
+    const preview = await previewRestore({ db, stateDir, backupPath: futurePath, hookKey: HOOK });
+    expect(preview.schemaCompatible).toBe(false);
+    expect(preview.restoreBlocked).toMatch(/does not know|unknown|newer/i);
+    await expect(restoreBackup({
+      db,
+      stateDir,
+      backupPath: futurePath,
+      backupDir,
+      hookKey: HOOK,
+      live: true,
+    })).rejects.toThrow(/does not know|unknown|newer/i);
+  });
+
+  it("skips admin tables in snapshots, schema checks, and restore", async () => {
+    const { db, stateDir, backupDir } = await openDb();
+    opened.push(db);
+    expect([...BACKUP_SKIP_TABLES]).toEqual([
+      "admin_password",
+      "admin_sessions",
+      "admin_setup_codes",
+      "admin_setup_grants",
+    ]);
+    await db.query("insert into admin_password (id, password_hash) values ('1', 'live-hash')");
+    const file = await writeBackup({ db, stateDir, backupDir, hookKey: HOOK, reason: "manual" });
+    const snapshot = decryptBackup(readBackupFile(file), HOOK);
+    expect(snapshot.tables.admin_password).toBeUndefined();
+    expect(snapshot.tables.admin_sessions).toBeUndefined();
+    await db.query("update admin_password set password_hash = 'changed' where id = '1'");
+    const preview = await previewRestore({ db, stateDir, backupPath: file, hookKey: HOOK });
+    expect(preview.schemaCompatible).toBe(true);
+    await restoreBackup({ db, stateDir, backupPath: file, backupDir, hookKey: HOOK, live: true });
+    const row = await db.query<{ password_hash: string }>("select password_hash from admin_password where id = '1'");
+    expect(row.rows[0]?.password_hash).toBe("changed");
+  });
+
+  it("rejects malformed snapshots during preview with a clean error", async () => {
+    const { db, stateDir, backupDir } = await openDb();
+    opened.push(db);
+    const file = await writeBackup({ db, stateDir, backupDir, hookKey: HOOK, reason: "manual" });
+    const snapshot = decryptBackup(readBackupFile(file), HOOK);
+    const fixtures: Array<{ name: string; mutate: (value: typeof snapshot) => unknown; match: RegExp }> = [
+      {
+        name: "tables-array",
+        mutate: (value) => ({ ...value, tables: [] }),
+        match: /malformed/i,
+      },
+      {
+        name: "row-string",
+        mutate: (value) => ({ ...value, tables: { ...value.tables, mcp_keys: ["bad-row"] } }),
+        match: /malformed row/i,
+      },
+      {
+        name: "row-null",
+        mutate: (value) => ({ ...value, tables: { ...value.tables, board_settings: [null] } }),
+        match: /malformed row/i,
+      },
+      {
+        name: "denylist-entries",
+        mutate: (value) => ({ ...value, denylist: { ...value.denylist, entries: "nope" } }),
+        match: /denylist entries/i,
+      },
+    ];
+    for (const fixture of fixtures) {
+      const header = encryptBackup(fixture.mutate(snapshot) as typeof snapshot, HOOK, "manual");
+      const path = join(backupDir, `${fixture.name}.json`);
+      writeFileSync(path, `${JSON.stringify(header)}\n`);
+      await expect(previewRestore({ db, stateDir, backupPath: path, hookKey: HOOK })).rejects.toThrow(fixture.match);
+      await expect(restoreBackup({
+        db,
+        stateDir,
+        backupPath: path,
+        backupDir,
+        hookKey: HOOK,
+        live: true,
+      })).rejects.toThrow(fixture.match);
+    }
   });
 
   it("refuses to start when the denylist file is unreadable", async () => {

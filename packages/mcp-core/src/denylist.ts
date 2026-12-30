@@ -10,6 +10,7 @@ import {
   renameSync,
   writeFileSync,
 } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 export const DEV_FALLBACK_HOOK_KEY = "open-mcp-local-dev-hook-encryption-key";
@@ -203,6 +204,7 @@ export function writeMirror(ctx: RevocationContext, file: DenylistFile, mirrorDi
   mkdirSync(mirrorDir, { recursive: true });
   const encrypted = encryptMirrorPayload(file, hookKey, file.installId);
   durableWriteJson(join(mirrorDir, "revoked-keys.json.enc"), encrypted);
+  mirrorFlushErrors.delete(ctx.stateDir);
 }
 
 function encryptMirrorPayload(value: unknown, hookKey: string, installId: string): unknown {
@@ -221,11 +223,9 @@ function encryptMirrorPayload(value: unknown, hookKey: string, installId: string
   };
 }
 
-export function readMirror(mirrorDir: string, hookKey: string): DenylistFile | null {
-  const path = join(mirrorDir, "revoked-keys.json.enc");
-  if (!existsSync(path)) return null;
+function decodeMirrorEnvelope(raw: string, hookKey: string): DenylistFile | null {
   try {
-    const envelope = JSON.parse(readFileSync(path, "utf8")) as {
+    const envelope = JSON.parse(raw) as {
       key_id: string;
       nonce: string;
       tag: string;
@@ -247,6 +247,39 @@ export function readMirror(mirrorDir: string, hookKey: string): DenylistFile | n
     return null;
   } catch {
     return null;
+  }
+}
+
+export function readMirror(mirrorDir: string, hookKey: string): DenylistFile | null {
+  const path = join(mirrorDir, "revoked-keys.json.enc");
+  if (!existsSync(path)) return null;
+  try {
+    return decodeMirrorEnvelope(readFileSync(path, "utf8"), hookKey);
+  } catch {
+    return null;
+  }
+}
+
+export async function readMirrorAsync(
+  mirrorDir: string,
+  hookKey: string,
+  timeoutMs = 1500,
+): Promise<DenylistFile | null> {
+  const path = join(mirrorDir, "revoked-keys.json.enc");
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const raw = await Promise.race([
+      readFile(path, "utf8"),
+      new Promise<string>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("timeout")), timeoutMs);
+      }),
+    ]);
+    return decodeMirrorEnvelope(raw, hookKey);
+  } catch (err) {
+    if (err instanceof Error && err.message === "timeout") throw err;
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 

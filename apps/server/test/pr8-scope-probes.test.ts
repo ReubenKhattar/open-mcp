@@ -108,10 +108,12 @@ describe("PR 8 routes honor key scopes", () => {
     expect(JSON.stringify(stale.body)).not.toContain(hiddenId);
     expect(JSON.stringify(stale.body).toLowerCase()).not.toContain(HIDDEN);
 
-    const missing = await keyJson(instance, writeToken, `/api/board/${visibleId}`, {
+    const missingRes = await instance.app.request(`http://127.0.0.1:3000/api/board/${visibleId}`, {
       method: "PATCH",
+      headers: { "content-type": "application/json", authorization: `Bearer ${writeToken}` },
       body: JSON.stringify({ title: "no version" }),
     });
+    const missing = { res: missingRes, body: await missingRes.json() as Record<string, unknown> };
     expect(missing.res.status).toBe(428);
     expect(missing.body.code).toBe("version_required");
   });

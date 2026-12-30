@@ -76,7 +76,7 @@ describe("bound key actor override", () => {
 
     const adminClaim = await instance.app.request(`http://127.0.0.1/api/board/${noteId}`, {
       method: "PATCH",
-      headers: adminHeaders({ origin: "http://127.0.0.1" }),
+      headers: adminHeaders({ origin: "http://127.0.0.1", "If-Match": `"${(await instance.notesStore.getNoteById(noteId))?.version}"` }),
       body: JSON.stringify({ status: "claimed", actor_id: other.id }),
     });
     expect(adminClaim.status).toBe(200);

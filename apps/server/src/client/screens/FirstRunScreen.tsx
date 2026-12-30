@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { apiFetch, type ApiKeyRecord, type AppConfig, type DirectoryMember } from "../api";
+import { apiFetch, versionHeaders, type ApiKeyRecord, type AppConfig, type DirectoryMember } from "../api";
 import { copyText } from "../lib/clipboard";
 import { clientSnippet, defaultEndpointChoice, endpointForChoice, type ClientTab } from "../lib/snippets";
 import type { SpaceRecord } from "../lib/space";
@@ -159,8 +159,11 @@ export function FirstRunScreen({
       return;
     }
     if (ownerId) {
+      const listed = await apiFetch<{ members: DirectoryMember[] }>("/api/directory");
+      const current = listed.members.find((member) => member.id === ownerId);
       await apiFetch(`/api/directory/${ownerId}`, {
         method: "PATCH",
+        headers: versionHeaders(current?.version),
         body: JSON.stringify({ name: ownerName.trim(), handle: ownerHandle.trim() || undefined }),
       });
     } else {

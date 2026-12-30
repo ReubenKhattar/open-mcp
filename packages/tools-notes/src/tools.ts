@@ -481,8 +481,8 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
         const found = byId && !byId.trashedAt
           ? await resolveNoteByNameOrId(store, byId.id, project, ctx)
           : await resolveNoteByNameOrId(store, name, project, ctx);
-        const expectedVersion = await requireNoteVersion(store, found, args, !(byId && !byId.trashedAt));
         const actor = await resolveClaimActor(args, ctx, store);
+        const expectedVersion = await requireNoteVersion(store, found, args, !(byId && !byId.trashedAt));
         const updated = await store.claimNote(found.id, {
           expectedVersion,
           claimedBy: actor.actor,
@@ -985,6 +985,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
         ["id"],
       ),
       async handler(args, ctx): Promise<McpToolResult> {
+        await assertBoundKeyActor(args, ctx, store);
         const id = need(args, "id", 120);
         const existing = await requireVisibleNote(store, id, ctx);
         const ownership = ownershipFrom(args);
@@ -1715,6 +1716,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
         ["id"],
       ),
       async handler(args, ctx): Promise<McpToolResult> {
+        await assertBoundKeyActor(args, ctx, store);
         const found = await resolveNoteByNameOrId(store, need(args, "id", 200), undefined, ctx);
         const expectedVersion = await requireNoteVersion(store, found, args);
         const text = optional(args, "comment", 10_000) || optional(args, "body", 10_000);
