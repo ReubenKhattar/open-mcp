@@ -37,6 +37,9 @@ test.describe("Board v2 journeys", () => {
       await expect(page.getByText("Owner, timezone, and Spaces")).toBeVisible();
       await page.getByRole("button", { name: "Skip" }).click();
       await expect(page.getByRole("heading", { name: "Work" }).first()).toBeVisible();
+      await page.reload();
+      await expect(page.getByRole("heading", { name: "Work" }).first()).toBeVisible();
+      await expect(page.getByRole("heading", { name: "First run" })).toHaveCount(0);
     } finally {
       server.kill("SIGTERM");
     }
