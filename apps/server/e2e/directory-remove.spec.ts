@@ -9,7 +9,7 @@ async function openDirectory(page: Page) {
   } else {
     await page.getByRole("button", { name: "Members" }).click();
   }
-  await expect(page.getByRole("heading", { name: "Members" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Members" }).first()).toBeVisible();
 }
 
 async function applyTheme(page: Page, theme: "light" | "dark") {
@@ -42,7 +42,9 @@ test("create a Directory member then Remove it through the confirm dialog", asyn
   if (testInfo.project.name === "desktop") {
     await card.click();
   }
-  const remove = page.getByRole("button", { name: "Remove" }).first();
+  const remove = testInfo.project.name === "desktop"
+    ? page.getByRole("button", { name: "Remove" }).first()
+    : card.getByRole("button", { name: "Remove" });
   await expect(remove).toBeVisible();
   if (testInfo.project.name === "iphone") await remove.tap();
   else await remove.click();
@@ -50,7 +52,7 @@ test("create a Directory member then Remove it through the confirm dialog", asyn
   const dialog = testInfo.project.name === "desktop"
     ? page.locator(".member-detail")
     : page.getByRole("dialog", { name: `Remove Temp ${handle}` });
-  await expect(dialog.getByText(/bound API keys will be revoked/)).toBeVisible();
+  await expect(dialog.getByText(/bound API keys? will be revoked/)).toBeVisible();
 
   if (testInfo.project.name === "desktop") {
     await applyTheme(page, "light");

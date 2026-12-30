@@ -151,8 +151,10 @@ test.describe("Board reliable queue UX", () => {
       await applyTheme("light");
       await page.getByRole("button", { name: "Members" }).click();
       await page.reload();
-      await expect(page.getByRole("heading", { name: "Members" })).toBeVisible();
-      await page.locator(".member-card").filter({ hasText: "Grandfathered Runtime" }).screenshot({
+      await expect(page.getByRole("heading", { name: "Members" }).first()).toBeVisible();
+      const grandfathered = page.locator(".member-card").filter({ hasText: "Grandfathered Runtime" });
+      await expect(grandfathered).toBeVisible();
+      await grandfathered.screenshot({
         path: "/opt/cursor/artifacts/grandfathered-badge-directory-light.png",
       });
       await page.getByRole("button", { name: "Settings" }).click();
@@ -166,7 +168,9 @@ test.describe("Board reliable queue UX", () => {
 
       await applyTheme("dark");
       await page.getByRole("button", { name: "Members" }).click();
-      await page.locator(".member-card").filter({ hasText: "Grandfathered Runtime" }).screenshot({
+      const grandfatheredDark = page.locator(".member-card").filter({ hasText: "Grandfathered Runtime" });
+      await expect(grandfatheredDark).toBeVisible();
+      await grandfatheredDark.screenshot({
         path: "/opt/cursor/artifacts/grandfathered-badge-directory-dark.png",
       });
       await page.getByRole("button", { name: "Settings" }).click();

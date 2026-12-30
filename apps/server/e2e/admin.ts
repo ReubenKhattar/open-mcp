@@ -15,7 +15,7 @@ export async function signInUi(page: import("@playwright/test").Page, baseURL: s
   await page.goto(baseURL);
   await page.getByLabel("Admin Password / Token").fill(E2E_ADMIN_PASSWORD);
   await page.getByRole("button", { name: "Sign In" }).click();
-  await page.getByRole("button", { name: /sign out/i }).waitFor();
+  await page.locator(".app-frame").waitFor();
 }
 
 export async function adminJson(baseURL: string, path: string, init?: RequestInit) {
