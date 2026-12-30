@@ -155,8 +155,17 @@ describe("@open-mcp/tools-notes", () => {
     const picked = await registry.callTool("pickup", { project: "Platform Core" }, ctxBotB);
     expect(picked.text).toContain("Add health endpoint");
 
-    const claimed = await registry.callTool("claim", { name: noteId }, ctxBotB);
-    expect(claimed.text).toContain("Backend Team");
+    const unbound = await registry.callTool("claim", { name: noteId }, ctxBotB);
+    expect(unbound.isError).toBe(true);
+    expect(unbound.text).toContain("not bound to a Directory member");
+    expect(unbound.text).not.toMatch(/not found/i);
+
+    const backend = await store.createMember({ name: "Backend Team", handle: "backend-team", kind: "bot" });
+    const claimed = await registry.callTool("claim", { name: noteId }, {
+      identity: { ...ctxBotB.identity, memberId: backend.id },
+    });
+    expect(claimed.isError).toBeFalsy();
+    expect(claimed.text).toContain("backend-team");
 
     const completed = await registry.callTool(
       "complete",
@@ -172,7 +181,7 @@ describe("@open-mcp/tools-notes", () => {
     expect(reopened.text).toContain("Reopened");
     const afterReopen = await store.getNoteById(noteId);
     expect(afterReopen?.status).toBe("open");
-    expect(afterReopen?.claimedBy).toBe("");
+    expect(afterReopen?.assignedToId).toBe(backend.id);
 
     // Archive project & delete temporary group
     const ap = await registry.callTool("archive_project", { id: "Platform Core" }, ctxBotA);

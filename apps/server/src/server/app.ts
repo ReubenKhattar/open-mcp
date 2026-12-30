@@ -1676,7 +1676,7 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
   app.post("/api/keys/:id/rotate", async (c) => {
     const rotated = await keyStore.rotateKey(c.req.param("id"), "web-ui");
     if (!rotated) return c.json({ error: "Active key not found" }, 404);
-    bus.emit("keys", rotated.key.id);
+    bus.emit("keys", rotated.key.id, currentSpaceId());
     return c.json(rotated, 201);
   });
 

@@ -24,7 +24,7 @@ Use this skill whenever a user asks to check the **Board** or uses any alias abo
 3. **Leave work for a member:** Call `leave_handoff` with `assigned_to` (Directory handle/name). `caller` defaults to the actor. `watch_list` is optional. `for` / Assignment Group is optional. Add tags such as `for:local-agent` when a label-subscribed runtime should also receive the event.
 4. **Prefer webhooks when the receiver is reachable.** Create/assign/reassign/reopen POST the assignee webhook and fan out to Assignment Group roster members and label subscribers. Resolve/close/block/status changes and work notes/comments POST Caller and Watch List. A target matching multiple routes gets one delivery per event. If a local runtime may be offline, also poll `list_changes`.
 5. **Actor attribution:** If the `omcp_` key is bound to a Directory member, mutations automatically use that member as `actor_id`. Otherwise include `actor`, `actor_id`, or `actor_handle`. A member never receives a webhook for an action they triggered themselves. Inspect the queue with `list_webhook_deliveries`, `retry_webhook_delivery`, and `replay_failed_webhook_deliveries`.
-6. **Claim before starting:** Call `claim` with the card's `id` (or title).
+6. **Claim before starting:** Call `claim` with the card's `id` (or title). If the key is bound to a Directory member, `claim` uses that member when `actor` is omitted. An unbound key must pass `actor`, `actor_id`, or `actor_handle`.
 7. **Finish cleanly:** Call `complete` with a concise `note`. Use `reopen_note` to send work back; reopening notifies Assigned To.
 
 ## Leaving a Handoff / Ticket

@@ -168,6 +168,27 @@ function actorFrom(args: Args, ctx: McpCallContext): MutationActorInput {
   return { actor: callerLabel(ctx) };
 }
 
+async function resolveClaimActor(args: Args, ctx: McpCallContext, store: NotesStore): Promise<MutationActorInput & { actor: string; actorId: string }> {
+  const actorId = optional(args, "actor_id", 120);
+  const actorHandle = optional(args, "actor_handle", 80);
+  const actor = optional(args, "actor", 80);
+  if (actorId || actorHandle || actor) {
+    const member = await store.findMember(actorId || actorHandle || actor);
+    if (!member) {
+      throw new Error("Pass a Directory member as actor, actor_id, or actor_handle.");
+    }
+    return { actorId: member.id, actorHandle: member.handle, actor: member.handle };
+  }
+  if (ctx.identity.memberId) {
+    const member = await store.getMemberById(ctx.identity.memberId);
+    if (!member) {
+      throw new Error("This API key is bound to a Directory member that is missing in this Space. Rebind the key or pass actor.");
+    }
+    return { actorId: member.id, actorHandle: member.handle, actor: member.handle };
+  }
+  throw new Error("This API key is not bound to a Directory member. Pass actor, actor_id, or actor_handle, or bind the key to a member.");
+}
+
 function ownershipFrom(args: Args): {
   caller?: string;
   callerId?: string;
@@ -301,28 +322,29 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     // 3. claim
     {
       name: "claim",
-      description: "Claim an open handoff or task by title or id so another agent does not take it.",
+      description: "Claim an open handoff or task by title or id so another agent does not take it. If actor is omitted, the key's bound Directory member is the claimer. An unbound key must pass actor, actor_id, or actor_handle.",
       inputSchema: schema({
         name: str,
         project: str,
         actor: str,
         actor_id: str,
+        actor_handle: str,
         assigned_to: str,
       }, ["name"]),
       async handler(args, ctx): Promise<McpToolResult> {
         const name = optional(args, "name", 200) || need(args, "id", 120);
         const project = optional(args, "project", 80);
         const found = await resolveNoteByNameOrId(store, name, project);
-        const actor = actorFrom(args, ctx);
-        const claimer = actor.actor || callerLabel(ctx);
+        const actor = await resolveClaimActor(args, ctx, store);
+        const assigned = optional(args, "assigned_to", 80);
         const updated = await store.updateNote(found.id, {
           status: "claimed",
-          claimedBy: claimer,
-          assignedTo: optional(args, "assigned_to", 80) || claimer,
+          claimedBy: actor.actor,
+          ...(assigned ? { assignedTo: assigned } : { assignedToId: actor.actorId }),
           ...actor,
         });
         return {
-          text: `Claimed "${updated.title}" (id: ${updated.id}) as ${claimer}.`,
+          text: `Claimed "${updated.title}" (id: ${updated.id}) as ${actor.actor}.`,
           target: updated.id,
         };
       },
