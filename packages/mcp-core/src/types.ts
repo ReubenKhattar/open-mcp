@@ -109,19 +109,26 @@ export class McpToolRegistry {
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       const code = err && typeof err === "object" ? String((err as { code?: unknown }).code ?? "") : "";
-      if (code === "version_conflict" || code === "version_required") {
+      if (code === "version_required") {
+        const requiredMessage = "Version required.";
+        return {
+          text: requiredMessage,
+          isError: true,
+          rpcError: {
+            code: -32602,
+            message: requiredMessage,
+            data: { code: "version_required" },
+          },
+        };
+      }
+      if (code === "version_conflict") {
         const current = (err as { current?: unknown }).current ?? null;
         const currentVersion = Number(
           (err as { currentVersion?: unknown }).currentVersion ??
             (current && typeof current === "object" ? (current as { version?: unknown }).version : 0) ??
             0,
         );
-        const conflictMessage =
-          code === "version_required"
-            ? currentVersion
-              ? `Version conflict: current version is ${currentVersion}. Reload and retry.`
-              : "Version conflict: current version is 0. Reload and retry."
-            : message || `Version conflict: current version is ${currentVersion}. Reload and retry.`;
+        const conflictMessage = message || `Version conflict: current version is ${currentVersion}. Reload and retry.`;
         return {
           text: conflictMessage,
           isError: true,

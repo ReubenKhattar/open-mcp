@@ -28,6 +28,7 @@ import {
   createNotesToolModule,
   NOTES_MIGRATIONS,
   NotesStore,
+  parseVersionValue,
 } from "@open-mcp/tools-notes";
 import { AdminAuthLimiter, adminClientIp } from "./admin-rate-limit.js";
 import { loadConfig, type ServerConfig } from "./config.js";
@@ -693,8 +694,13 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       for (const [key, value] of Object.entries(rawVersions)) versionById.set(key.trim(), value);
       const expectedVersions: Record<string, number> = {};
       for (const id of ids) {
-        const version = Number(versionById.get(id));
-        if (!Number.isInteger(version) || version < 1) return versionRequired(c);
+        if (!versionById.has(id)) return versionRequired(c);
+        const raw = versionById.get(id);
+        if (raw === undefined || raw === null || raw === "") return versionRequired(c);
+        const version = parseVersionValue(raw);
+        if (version == null) {
+          return c.json({ error: "expected_versions values must be integers from 1 to 2147483647.", code: "invalid_version" }, 400);
+        }
         expectedVersions[id] = version;
       }
       const result = await notesStore.bulkUpdateDetailed(ids, {
@@ -1121,10 +1127,10 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
   });
 
   app.post("/api/projects/:id/archive", async (c) => {
-    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
-    const expectedVersion = expectedVersionFrom(c, body);
-    if (expectedVersion == null) return versionRequired(c);
     try {
+      const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
       const project = await notesStore.archiveProject(c.req.param("id"), expectedVersion);
       if (!project) return c.json({ error: "not_found", code: "not_found" }, 404);
       return c.json({ project });

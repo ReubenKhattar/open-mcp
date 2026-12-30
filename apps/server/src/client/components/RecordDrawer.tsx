@@ -104,6 +104,17 @@ export function RecordDrawer({
     }
   }
 
+  async function refreshAfterOwnLink(): Promise<void> {
+    await onReload();
+    const data = await apiFetch<{ note: BoardNote }>(`/api/board/${note.id}`);
+    setBaseVersion(data.note.version);
+    setError((current) => (current === "This record changed while you were editing." ? "" : current));
+  }
+
+  function linkVersion(): number {
+    return draftActive ? baseVersion : note.version;
+  }
+
   async function saveEdits() {
     setSaving(true);
     setError("");
@@ -290,7 +301,7 @@ export function RecordDrawer({
                   <button
                     type="button"
                     className="secondary sm"
-                    onClick={() => void apiFetch(`/api/board/${note.id}/unlink`, { method: "POST", headers: versionHeaders(note.version), body: JSON.stringify({ toId: item.id, kind: "blocked_by", actor_id: actorId || undefined }) }).then(() => onReload()).catch((err) => setError(err instanceof Error ? err.message : "Failed to unlink"))}
+                    onClick={() => void apiFetch(`/api/board/${note.id}/unlink`, { method: "POST", headers: versionHeaders(linkVersion()), body: JSON.stringify({ toId: item.id, kind: "blocked_by", actor_id: actorId || undefined }) }).then(() => refreshAfterOwnLink()).catch((err) => setError(err instanceof Error ? err.message : "Failed to unlink"))}
                   >
                     Remove
                   </button>
@@ -305,7 +316,7 @@ export function RecordDrawer({
                   <button
                     type="button"
                     className="secondary sm"
-                    onClick={() => void apiFetch(`/api/board/${note.id}/unlink`, { method: "POST", headers: versionHeaders(note.version), body: JSON.stringify({ toId: item.id, kind: "related_to", actor_id: actorId || undefined }) }).then(() => onReload()).catch((err) => setError(err instanceof Error ? err.message : "Failed to unlink"))}
+                    onClick={() => void apiFetch(`/api/board/${note.id}/unlink`, { method: "POST", headers: versionHeaders(linkVersion()), body: JSON.stringify({ toId: item.id, kind: "related_to", actor_id: actorId || undefined }) }).then(() => refreshAfterOwnLink()).catch((err) => setError(err instanceof Error ? err.message : "Failed to unlink"))}
                   >
                     Remove
                   </button>
@@ -330,11 +341,11 @@ export function RecordDrawer({
                 onClick={() => {
                   void apiFetch(`/api/board/${note.id}/links`, {
                     method: "POST",
-                    headers: versionHeaders(note.version),
+                    headers: versionHeaders(linkVersion()),
                     body: JSON.stringify({ toId: linkTarget, kind: linkKind, actor_id: actorId || undefined }),
                   }).then(() => {
                     setLinkTarget("");
-                    return onReload();
+                    return refreshAfterOwnLink();
                   }).catch((err) => setError(err instanceof Error ? err.message : "Failed to link"));
                 }}
               >

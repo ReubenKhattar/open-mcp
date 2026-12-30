@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { CORE_MIGRATIONS, createDbClient, McpToolRegistry, runMigrations, type DbClient } from "@open-mcp/core";
-import { createNotesToolModule, NOTES_MIGRATIONS, NotesStore, VersionConflictError } from "../src/index.js";
+import { createNotesToolModule, MAX_VERSION, NOTES_MIGRATIONS, NotesStore, parseIfMatch, VersionConflictError } from "../src/index.js";
 
 describe("record versions, atomic claim, and import conflicts", () => {
   let db: DbClient;
@@ -104,13 +104,14 @@ describe("record versions, atomic claim, and import conflicts", () => {
     expect((await store.getNoteById(note.id))?.body).toBe("local");
   });
 
-  it("returns MCP -32009 when expected_version is stale or omitted", async () => {
+  it("returns MCP -32009 when expected_version is stale and -32602 when it is omitted", async () => {
     const note = await store.createNote({ title: "MCP conflict", body: "x", kind: "note" });
     const stale = await registry.callTool("update_note", { id: note.id, body: "y", expected_version: 99 }, ctx);
     expect(stale.rpcError?.code).toBe(-32009);
     expect(stale.rpcError?.message).toBe(`Version conflict: current version is ${note.version}. Reload and retry.`);
     const omitted = await registry.callTool("update_note", { id: note.id, body: "z" }, ctx);
-    expect(omitted.rpcError?.code).toBe(-32009);
+    expect(omitted.rpcError?.code).toBe(-32602);
+    expect(omitted.rpcError?.message).toBe("Version required.");
     const read = await registry.callTool("get_note", { id: note.id }, ctx);
     expect(read.isError).toBeFalsy();
     expect(read.text).toContain(`version: ${note.version}`);
@@ -263,6 +264,7 @@ describe("record versions, atomic claim, and import conflicts", () => {
     const current = await store.getNoteById(note.id);
     expect(current?.title).toBe("Needs blocker updated");
     expect(current?.blockedBy.map((item) => item.id)).toEqual([blocker.id]);
+    expect((await store.getNoteById(blocker.id))?.version).toBe(blocker.version + 1);
   });
 
   it("rolls back a stale MCP update that also replaces links", async () => {
@@ -354,6 +356,150 @@ describe("record versions, atomic claim, and import conflicts", () => {
       expect(spaces.rows).toHaveLength(1);
     } finally {
       await isolated.close();
+    }
+  });
+
+  it("accepts quoted and bare If-Match values and rejects weak tags, stars, and lists", () => {
+    expect(parseIfMatch('"5"')).toBe(5);
+    expect(parseIfMatch("5")).toBe(5);
+    expect(() => parseIfMatch('W/"5"')).toThrow(/If-Match/);
+    expect(() => parseIfMatch("*")).toThrow(/If-Match/);
+    expect(() => parseIfMatch('"5", "6"')).toThrow(/If-Match/);
+    expect(() => parseIfMatch("abc")).toThrow(/If-Match/);
+  });
+
+  it("clears claimedBy when assigned_to_id is emptied", async () => {
+    const member = await store.createMember({ name: "Clear Claim", handle: "clear-claim", kind: "user" });
+    const note = await store.createNote({
+      title: "Claimed assignment",
+      kind: "task",
+      status: "claimed",
+      assignedToId: member.id,
+    });
+    expect(note.claimedBy).toBeTruthy();
+    const cleared = await store.updateNote(note.id, { assignedToId: "", expectedVersion: note.version });
+    expect(cleared.assignedToId).toBe("");
+    expect(cleared.claimedBy).toBe("");
+    const mcpNote = await store.createNote({
+      title: "MCP claimed assignment",
+      kind: "task",
+      status: "claimed",
+      assignedToId: member.id,
+    });
+    const mcpCleared = await registry.callTool(
+      "update_note",
+      { id: mcpNote.id, assigned_to_id: "", expected_version: mcpNote.version },
+      ctx,
+    );
+    expect(mcpCleared.isError).toBeFalsy();
+    const after = await store.getNoteById(mcpNote.id);
+    expect(after?.assignedToId).toBe("");
+    expect(after?.claimedBy).toBe("");
+  });
+
+  it("returns a version conflict when a record is already at the version cap", async () => {
+    const note = await store.createNote({ title: "Max version", kind: "note" });
+    await db.query("update board_notes set version = $2 where id = $1", [note.id, MAX_VERSION]);
+    await expect(store.updateNote(note.id, { body: "overflow", expectedVersion: MAX_VERSION })).rejects.toMatchObject({
+      code: "version_conflict",
+    });
+    expect((await store.getNoteById(note.id))?.body).toBe(note.body);
+    expect((await store.getNoteById(note.id))?.version).toBe(MAX_VERSION);
+  });
+
+  it("lets only one concurrent roster add or remove win", async () => {
+    for (let i = 0; i < 5; i++) {
+      const group = await store.createGroup({ name: `Race roster ${i} ${Date.now()}` });
+      const first = await store.createMember({ name: `Race A ${i}`, handle: `race-a-${i}-${Date.now()}`, kind: "bot" });
+      const second = await store.createMember({ name: `Race B ${i}`, handle: `race-b-${i}-${Date.now()}`, kind: "bot" });
+      const added = await Promise.allSettled([
+        store.addGroupMember(group.id, first.id, group.version),
+        store.addGroupMember(group.id, second.id, group.version),
+      ]);
+      expect(added.filter((item) => item.status === "fulfilled")).toHaveLength(1);
+      expect(added.filter((item) => item.status === "rejected")).toHaveLength(1);
+      const roster = await store.listGroupMembers(group.id);
+      expect(roster).toHaveLength(1);
+      const afterAdd = (await store.listGroups()).find((item) => item.id === group.id)!;
+      expect(afterAdd.version).toBe(group.version + 1);
+
+      const removed = await Promise.allSettled([
+        store.removeGroupMember(group.id, roster[0]!.id, afterAdd.version),
+        store.removeGroupMember(group.id, roster[0]!.id, afterAdd.version),
+      ]);
+      expect(removed.filter((item) => item.status === "fulfilled")).toHaveLength(1);
+      expect(removed.filter((item) => item.status === "rejected")).toHaveLength(1);
+      expect(await store.listGroupMembers(group.id)).toHaveLength(0);
+      expect((await store.listGroups()).find((item) => item.id === group.id)?.version).toBe(afterAdd.version + 1);
+    }
+  });
+
+  it("lets only one concurrent MCP roster add win", async () => {
+    for (let i = 0; i < 5; i++) {
+      const group = await store.createGroup({ name: `MCP roster ${i} ${Date.now()}` });
+      const first = await store.createMember({ name: `MCP A ${i}`, handle: `mcp-a-${i}-${Date.now()}`, kind: "bot" });
+      const second = await store.createMember({ name: `MCP B ${i}`, handle: `mcp-b-${i}-${Date.now()}`, kind: "bot" });
+      const results = await Promise.all([
+        registry.callTool("add_group_member", { id: group.id, member: first.id, expected_version: group.version }, ctx),
+        registry.callTool("add_group_member", { id: group.id, member: second.id, expected_version: group.version }, ctx),
+      ]);
+      expect(results.filter((item) => !item.isError)).toHaveLength(1);
+      expect(results.filter((item) => item.rpcError?.code === -32009)).toHaveLength(1);
+      expect(await store.listGroupMembers(group.id)).toHaveLength(1);
+      expect((await store.listGroups()).find((item) => item.id === group.id)?.version).toBe(group.version + 1);
+    }
+  });
+
+  it("lets only one concurrent member patch or delete win", async () => {
+    for (let i = 0; i < 5; i++) {
+      const member = await store.createMember({
+        name: `Race member ${i}`,
+        handle: `race-member-${i}-${Date.now()}`,
+        kind: "bot",
+      });
+      const results = await Promise.allSettled([
+        store.updateMember(member.id, { role: "Winner", expectedVersion: member.version }),
+        store.deleteMember(member.id, { expectedVersion: member.version, revokeKeys: false }),
+      ]);
+      const wins = results.filter((item) => item.status === "fulfilled" && item.value);
+      expect(wins).toHaveLength(1);
+      const current = await store.findMember(member.id);
+      if (results[1]?.status === "fulfilled" && results[1].value) {
+        expect(current).toBeNull();
+      } else {
+        expect(current?.role).toBe("Winner");
+        expect(current?.version).toBe(member.version + 1);
+      }
+    }
+  });
+
+  it("lets only one concurrent member delete win", async () => {
+    for (let i = 0; i < 5; i++) {
+      const member = await store.createMember({
+        name: `Delete race ${i}`,
+        handle: `delete-race-${i}-${Date.now()}`,
+        kind: "bot",
+      });
+      const results = await Promise.allSettled([
+        store.deleteMember(member.id, { expectedVersion: member.version, revokeKeys: false }),
+        store.deleteMember(member.id, { expectedVersion: member.version, revokeKeys: false }),
+      ]);
+      const wins = results.filter((item) => item.status === "fulfilled" && item.value);
+      expect(wins).toHaveLength(1);
+      expect(await store.findMember(member.id)).toBeNull();
+    }
+  });
+
+  it("lets only one concurrent group delete win", async () => {
+    for (let i = 0; i < 5; i++) {
+      const group = await store.createGroup({ name: `Delete group ${i} ${Date.now()}` });
+      const results = await Promise.allSettled([
+        store.deleteGroup(group.id, group.version),
+        store.deleteGroup(group.id, group.version),
+      ]);
+      const wins = results.filter((item) => item.status === "fulfilled" && item.value);
+      expect(wins).toHaveLength(1);
+      expect(await store.getGroup(group.id)).toBeNull();
     }
   });
 });

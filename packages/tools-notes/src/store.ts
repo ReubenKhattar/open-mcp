@@ -77,7 +77,7 @@ import {
   isGrandfatheredLanHttpUrl,
   type WebhookUrlPolicy,
 } from "./webhook-url.js";
-import { VersionConflictError, VersionRequiredError } from "./versions.js";
+import { MAX_VERSION, VersionConflictError, VersionRequiredError } from "./versions.js";
 
 type NoteRow = {
   id: string;
@@ -972,6 +972,7 @@ export class NotesStore {
            webhook_labels = $9, webhook_events = $10, updated_at = now(),
            version = version + 1
        where id = $1
+         and version < 2147483647
          and ($11::int is null or version = $11)
        returning *`,
       [existing.id, nextName, nextHandle, nextKind, nextRole, nextUrl, nextSecret, nextSigning, nextLabels, nextEvents, input.expectedVersion ?? null],
@@ -1008,7 +1009,6 @@ export class NotesStore {
     const existing = await this.findMember(idOrHandle);
     if (!existing) return null;
     if (options.expectedVersion == null) throw new VersionRequiredError();
-    if (options.expectedVersion !== existing.version) throw new VersionConflictError(existing, existing.version);
     const revokeKeys = options.revokeKeys !== false;
     const actor = await this.resolveActor(options.actor ?? {});
     const preview = await this.collectDeletePreview(existing);
@@ -1026,7 +1026,13 @@ export class NotesStore {
       [`%${existing.id}%`],
     );
 
-    await this.db.withTransaction(async (tx) => {
+    let revokedKeys: { id: string; tokenHash: string }[] = [];
+    const deleted = await this.db.withTransaction(async (tx) => {
+      const gone = await tx.query<{ id: string }>(
+        "delete from directory_members where id = $1 and version = $2 returning id",
+        [existing.id, options.expectedVersion],
+      );
+      if (!gone.rows[0]) return false;
       await tx.query(
         `update board_notes
             set caller_name = $2, caller_handle = $3, caller_kind = $4
@@ -1039,17 +1045,18 @@ export class NotesStore {
                 claimed_by = '',
                 updated_at = now(),
                 version = version + 1
-          where assigned_to_id = $1
+          where (assigned_to_id = $1
              or claimed_by = $2
-             or ($3::boolean and claimed_by = $4)`,
+             or ($3::boolean and claimed_by = $4))
+            and version < 2147483647`,
         [existing.id, existing.handle, nameIsUnique, existing.name],
       );
       for (const note of watched.rows) {
         const next = parseWatchList(note.watch_list).filter((id) => id !== existing.id);
-        await tx.query("update board_notes set watch_list = $2, updated_at = now(), version = version + 1 where id = $1", [
-          note.id,
-          serializeWatchList(next),
-        ]);
+        await tx.query(
+          "update board_notes set watch_list = $2, updated_at = now(), version = version + 1 where id = $1 and version < 2147483647",
+          [note.id, serializeWatchList(next)],
+        );
       }
       const roster = await tx.query<{ group_id: string }>(
         "select group_id from group_members where member_id = $1",
@@ -1058,19 +1065,16 @@ export class NotesStore {
       await tx.query("delete from group_members where member_id = $1", [existing.id]);
       for (const row of roster.rows) {
         await tx.query(
-          "update assignment_groups set version = version + 1, updated_at = now() where id = $1",
+          "update assignment_groups set version = version + 1, updated_at = now() where id = $1 and version < 2147483647",
           [row.group_id],
         );
       }
       if (revokeKeys) {
-        if (this.revocation) {
-          const bound = await tx.query<{ id: string; token_hash: string }>(
-            "select id, token_hash from mcp_keys where member_id = $1 and status = 'active'",
-            [existing.id],
-          );
-          const { appendRevocations } = await import("@open-mcp/core");
-          appendRevocations(this.revocation, bound.rows.map((row) => ({ id: row.id, tokenHash: row.token_hash })));
-        }
+        const bound = await tx.query<{ id: string; token_hash: string }>(
+          "select id, token_hash from mcp_keys where member_id = $1 and status = 'active'",
+          [existing.id],
+        );
+        revokedKeys = bound.rows.map((row) => ({ id: row.id, tokenHash: row.token_hash }));
         await tx.query(
           `update mcp_keys
               set status = 'revoked', revoked_at = now(), member_id = null
@@ -1093,8 +1097,17 @@ export class NotesStore {
             and status in ('pending', 'retrying')`,
         [existing.id],
       );
-      await tx.query("delete from directory_members where id = $1", [existing.id]);
+      return true;
     });
+    if (!deleted) {
+      const current = await this.findMember(existing.id);
+      if (!current) return null;
+      throw new VersionConflictError(current, current.version);
+    }
+    if (revokeKeys && this.revocation && revokedKeys.length > 0) {
+      const { appendRevocations } = await import("@open-mcp/core");
+      appendRevocations(this.revocation, revokedKeys);
+    }
 
     for (const row of assigned.rows) {
       const note = await this.getNoteById(row.id);
@@ -1339,9 +1352,10 @@ export class NotesStore {
     if (existing) {
       if (existing.archivedAt) {
         const res = await this.db.query<ProjectRow>(
-          "update projects set name = $2, description = $3, archived_at = null, updated_at = now(), version = version + 1 where id = $1 returning *",
+          "update projects set name = $2, description = $3, archived_at = null, updated_at = now(), version = version + 1 where id = $1 and version < 2147483647 returning *",
           [existing.id, name, description || existing.description],
         );
+        if (!res.rows[0]) throw new VersionConflictError(existing, existing.version);
         const restored = toProject(res.rows[0]);
         this.emitChange("projects", restored.id);
         return restored;
@@ -1396,6 +1410,7 @@ export class NotesStore {
       `update projects
        set name = $2, slug = $3, description = $4, updated_at = now(), version = version + 1
        where id = $1
+         and version < 2147483647
          and ($5::int is null or version = $5)
        returning *`,
       [existing.id, nextName, nextSlug, nextDesc, input.expectedVersion ?? null],
@@ -1408,7 +1423,7 @@ export class NotesStore {
     }
     if (existing.name !== nextName) {
       await this.db.query(
-        "update board_notes set project = $2, updated_at = now(), version = version + 1 where lower(project) = lower($1)",
+        "update board_notes set project = $2, updated_at = now(), version = version + 1 where lower(project) = lower($1) and version < 2147483647",
         [existing.name, nextName],
       );
     }
@@ -1427,6 +1442,7 @@ export class NotesStore {
        set archived_at = now(), updated_at = now(), version = version + 1
        where (id = $1 or slug = $2 or lower(name) = lower($1))
          and archived_at is null
+         and version < 2147483647
          and ($3::int is null or version = $3)
        returning *`,
       [trimmed, slug, expectedVersion ?? null],
@@ -1445,6 +1461,7 @@ export class NotesStore {
     if (expectedVersion != null && current.version !== expectedVersion) {
       throw new VersionConflictError(current, current.version);
     }
+    if (current.version >= MAX_VERSION) throw new VersionConflictError(current, current.version);
     return current.archivedAt ? current : null;
   }
 
@@ -1489,31 +1506,37 @@ export class NotesStore {
       .filter((item): item is MemberSummary => Boolean(item));
   }
 
+  private async bumpGroupVersionOrConflict(groupId: string, expectedVersion: number): Promise<void> {
+    const bumped = await this.db.query(
+      `update assignment_groups
+          set version = version + 1, updated_at = now()
+        where id = $1
+          and version = $2
+          and version < 2147483647`,
+      [groupId, expectedVersion],
+    );
+    if ((bumped.rowCount ?? 0) === 0) {
+      const latest = await this.getGroup(groupId);
+      if (!latest) throw new Error(`Assignment group not found: ${groupId}`);
+      throw new VersionConflictError(latest, latest.version);
+    }
+  }
+
   async addGroupMember(idOrName: string, memberIdOrHandle: string, expectedVersion?: number): Promise<MemberSummary[]> {
     const group = await this.findGroup(idOrName);
     if (!group) throw new Error(`Assignment group not found: ${idOrName}`);
     if (expectedVersion == null) throw new VersionRequiredError();
-    const current = await this.getGroup(group.id);
-    if (!current) throw new Error(`Assignment group not found: ${idOrName}`);
-    if (expectedVersion !== current.version) throw new VersionConflictError(current, current.version);
     const member = await this.findMember(memberIdOrHandle);
     if (!member) throw new Error(`Directory member not found: ${memberIdOrHandle}`);
-    const inserted = await this.db.query(
-      `insert into group_members (id, group_id, member_id)
-       values ($1, $2, $3)
-       on conflict (group_id, member_id) do nothing`,
-      [randomUUID(), group.id, member.id],
-    );
-    if ((inserted.rowCount ?? 0) > 0) {
-      const bumped = await this.db.query(
-        "update assignment_groups set version = version + 1, updated_at = now() where id = $1 and version = $2",
-        [group.id, expectedVersion],
+    await this.db.withTransaction(async () => {
+      await this.bumpGroupVersionOrConflict(group.id, expectedVersion);
+      await this.db.query(
+        `insert into group_members (id, group_id, member_id)
+         values ($1, $2, $3)
+         on conflict (group_id, member_id) do nothing`,
+        [randomUUID(), group.id, member.id],
       );
-      if ((bumped.rowCount ?? 0) === 0) {
-        const latest = await this.getGroup(group.id);
-        throw new VersionConflictError(latest ?? current, latest?.version ?? current.version);
-      }
-    }
+    });
     this.emitChange("groups", group.id);
     return this.listGroupMembers(group.id);
   }
@@ -1522,22 +1545,12 @@ export class NotesStore {
     const group = await this.findGroup(idOrName);
     if (!group) throw new Error(`Assignment group not found: ${idOrName}`);
     if (expectedVersion == null) throw new VersionRequiredError();
-    const current = await this.getGroup(group.id);
-    if (!current) throw new Error(`Assignment group not found: ${idOrName}`);
-    if (expectedVersion !== current.version) throw new VersionConflictError(current, current.version);
     const member = await this.findMember(memberIdOrHandle);
     if (!member) throw new Error(`Directory member not found: ${memberIdOrHandle}`);
-    const removed = await this.db.query("delete from group_members where group_id = $1 and member_id = $2", [group.id, member.id]);
-    if ((removed.rowCount ?? 0) > 0) {
-      const bumped = await this.db.query(
-        "update assignment_groups set version = version + 1, updated_at = now() where id = $1 and version = $2",
-        [group.id, expectedVersion],
-      );
-      if ((bumped.rowCount ?? 0) === 0) {
-        const latest = await this.getGroup(group.id);
-        throw new VersionConflictError(latest ?? current, latest?.version ?? current.version);
-      }
-    }
+    await this.db.withTransaction(async () => {
+      await this.bumpGroupVersionOrConflict(group.id, expectedVersion);
+      await this.db.query("delete from group_members where group_id = $1 and member_id = $2", [group.id, member.id]);
+    });
     this.emitChange("groups", group.id);
     return this.listGroupMembers(group.id);
   }
@@ -1724,6 +1737,7 @@ export class NotesStore {
            webhook_signing_secret_enc = $7, webhook_labels = $8, updated_at = now(),
            version = version + 1
        where id = $1
+         and version < 2147483647
          and ($9::int is null or version = $9)
        returning *`,
       [existing.id, nextName, nextSlug, nextDesc, nextUrl, nextBearerEnc, nextSigning, nextLabels, input.expectedVersion ?? null],
@@ -1744,10 +1758,24 @@ export class NotesStore {
     const current = await this.getGroup(existing.id);
     if (!current) return null;
     if (expectedVersion == null) throw new VersionRequiredError();
-    if (expectedVersion !== current.version) throw new VersionConflictError(current, current.version);
-    await this.db.query("delete from assignment_groups where id = $1", [existing.id]);
-    await this.db.query("delete from group_members where group_id = $1", [existing.id]);
-    await this.db.query("update board_notes set group_id = '', updated_at = now(), version = version + 1 where group_id = $1", [existing.id]);
+    const deleted = await this.db.withTransaction(async () => {
+      const gone = await this.db.query<{ id: string }>(
+        "delete from assignment_groups where id = $1 and version = $2 returning id",
+        [existing.id, expectedVersion],
+      );
+      if (!gone.rows[0]) return false;
+      await this.db.query("delete from group_members where group_id = $1", [existing.id]);
+      await this.db.query(
+        "update board_notes set group_id = '', updated_at = now(), version = version + 1 where group_id = $1 and version < 2147483647",
+        [existing.id],
+      );
+      return true;
+    });
+    if (!deleted) {
+      const latest = await this.getGroup(existing.id);
+      if (!latest) return null;
+      throw new VersionConflictError(latest, latest.version);
+    }
     this.emitChange("groups", existing.id);
     this.emitChange("board");
     return toGroup(existing);
@@ -1823,6 +1851,7 @@ export class NotesStore {
                 signing_secret_enc = $6, webhook_labels = $7, updated_at = now(),
                 version = version + 1
          where id = $1
+           and version < 2147483647
            and ($8::int is null or version = $8)
          returning *`,
         [input.id, name, url, bearerEnc, environment, signingEnc, labels, input.expectedVersion ?? null],
@@ -1852,11 +1881,7 @@ export class NotesStore {
   }
 
   async deleteHook(id: string, expectedVersion?: number): Promise<boolean> {
-    const hooks = await this.listHooks();
-    const current = hooks.find((hook) => hook.id === id);
-    if (!current) return false;
     if (expectedVersion == null) throw new VersionRequiredError();
-    if (expectedVersion !== current.version) throw new VersionConflictError(current, current.version);
     const res = await this.db.query("delete from note_hooks where id = $1 and version = $2", [id, expectedVersion]);
     if ((res.rowCount ?? 0) === 0) {
       const latest = (await this.listHooks()).find((hook) => hook.id === id);
@@ -2158,7 +2183,10 @@ export class NotesStore {
       if (member && input.assignedToId !== undefined) claimedBy = member.name;
       if (member && input.assignedTo !== undefined) claimedBy = member.name;
     }
-    if (!assignedToId && input.assignedToId === null) claimedBy = input.claimedBy !== undefined ? claimedBy : "";
+    if (!assignedToId && input.assignedToId !== undefined && input.claimedBy === undefined) claimedBy = "";
+    if (!assignedToId && input.assignedTo !== undefined && !(input.assignedTo ?? "").trim() && input.claimedBy === undefined) {
+      claimedBy = "";
+    }
     if (input.assignedTo === null || input.assignedToId === null) {
       assignedToId = "";
       if (input.claimedBy === undefined) claimedBy = "";
@@ -2373,6 +2401,7 @@ export class NotesStore {
            updated_at = now(),
            version = version + 1
        where id = $1
+         and version < 2147483647
          and ($25::int is null or version = $25)
        returning *`,
       [
@@ -2559,6 +2588,7 @@ export class NotesStore {
       `update board_notes
           set trashed_at = now(), updated_at = now(), version = version + 1
         where id = $1
+          and version < 2147483647
           and ($2::int is null or version = $2)
         returning *`,
       [id, actorInput?.expectedVersion ?? null],
@@ -2587,6 +2617,7 @@ export class NotesStore {
       `update board_notes
           set trashed_at = null, updated_at = now(), version = version + 1
         where id = $1
+          and version < 2147483647
           and ($2::int is null or version = $2)
         returning *`,
       [id, actorInput?.expectedVersion ?? null],
@@ -2644,6 +2675,7 @@ export class NotesStore {
         where id = $1
           and trashed_at is null
           and status <> 'done'
+          and version < 2147483647
           and (coalesce(claimed_by, '') = '' or claimed_by = $2 or ($4 <> '' and assigned_to_id = $4))
           and ($5::int is null or version = $5)
         returning *`,
@@ -3486,7 +3518,8 @@ export class NotesStore {
       const updatedAt = updatedRaw && !Number.isNaN(Date.parse(updatedRaw)) ? new Date(updatedRaw).toISOString() : createdAt;
 
       const incomingVersion = Number(raw.version ?? 1);
-      const version = Number.isInteger(incomingVersion) && incomingVersion >= 1 ? incomingVersion : 1;
+      const version =
+        Number.isInteger(incomingVersion) && incomingVersion >= 1 && incomingVersion <= MAX_VERSION ? incomingVersion : 1;
       const existing = await this.getNoteById(id);
       if (existing) {
         const sameContent =
@@ -3643,7 +3676,7 @@ export class NotesStore {
           metadata: { to_id: from.id, kind: linkKind },
         });
       }
-      if (actor?.bumpVersion !== false) await this.bumpNoteVersion(to.id);
+      await this.bumpNoteVersion(to.id);
       this.emitChange("board", from.id);
       this.emitChange("record_updated", from.id);
       this.emitChange("record_updated", to.id);
@@ -3678,6 +3711,7 @@ export class NotesStore {
       } else if (actor?.expectedVersion != null && actor.expectedVersion !== from.version) {
         throw new VersionConflictError(from, from.version);
       }
+      await this.bumpNoteVersion(to.id);
       const res = await this.db.query(
         `delete from record_links
          where kind = $3 and ((from_id = $1 and to_id = $2) or ($3 = 'related_to' and from_id = $2 and to_id = $1))`,
@@ -3696,7 +3730,6 @@ export class NotesStore {
             : `Removed related record "${to.title || "Untitled"}"`,
         metadata: { to_id: to.id, kind: linkKind },
       });
-      if (actor?.bumpVersion !== false) await this.bumpNoteVersion(to.id);
       this.emitChange("board", from.id);
       this.emitChange("record_updated", from.id);
       this.emitChange("record_updated", to.id);
@@ -3709,6 +3742,7 @@ export class NotesStore {
       `update board_notes
           set version = version + 1, updated_at = now()
         where id = $1
+          and version < 2147483647
           and ($2::int is null or version = $2)
         returning *`,
       [id, expectedVersion ?? null],
@@ -3790,14 +3824,14 @@ export class NotesStore {
       const slaHit = isSlaBreached(note, now.getTime()) && !note.slaEscalatedAt;
       if (!dueHit && !slaHit) continue;
       if (dueHit) {
-        await this.db.query("update board_notes set due_escalated_at = $2, updated_at = now(), version = version + 1 where id = $1", [
+        await this.db.query("update board_notes set due_escalated_at = $2, updated_at = now(), version = version + 1 where id = $1 and version < 2147483647", [
           note.id,
           now.toISOString(),
         ]);
         due += 1;
       }
       if (slaHit) {
-        await this.db.query("update board_notes set sla_escalated_at = $2, updated_at = now(), version = version + 1 where id = $1", [
+        await this.db.query("update board_notes set sla_escalated_at = $2, updated_at = now(), version = version + 1 where id = $1 and version < 2147483647", [
           note.id,
           now.toISOString(),
         ]);

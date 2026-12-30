@@ -354,6 +354,187 @@ describe("REST version conflicts", () => {
     expect(missingGroup.res.status).toBe(428);
   });
 
+  it("accepts quoted and bare If-Match and rejects weak tags, stars, lists, and archive junk", async () => {
+    const created = await json("/api/board", {
+      method: "POST",
+      body: JSON.stringify({ title: "If-Match forms", kind: "note" }),
+    });
+    const note = created.body.note as { id: string; version: number };
+    const quoted = await json(`/api/board/${note.id}`, {
+      method: "PATCH",
+      skipVersion: true,
+      headers: { "If-Match": `"${note.version}"` },
+      body: JSON.stringify({ body: "quoted" }),
+    });
+    expect(quoted.res.status).toBe(200);
+    const afterQuoted = quoted.body.note as { version: number };
+    const bare = await json(`/api/board/${note.id}`, {
+      method: "PATCH",
+      skipVersion: true,
+      headers: { "If-Match": String(afterQuoted.version) },
+      body: JSON.stringify({ body: "bare" }),
+    });
+    expect(bare.res.status).toBe(200);
+
+    for (const header of ['W/"3"', "*", '"3", "4"', "abc"]) {
+      const rejected = await json(`/api/board/${note.id}`, {
+        method: "PATCH",
+        skipVersion: true,
+        headers: { "If-Match": header },
+        body: JSON.stringify({ body: "nope", version: 3 }),
+      });
+      expect(rejected.res.status).toBe(400);
+      expect(rejected.body.code).toBe("invalid_if_match");
+    }
+
+    const project = await json("/api/projects", { method: "POST", body: JSON.stringify({ name: `Archive Match ${Date.now()}` }) });
+    const projectId = (project.body.project as { id: string }).id;
+    for (const header of ["*", "abc"]) {
+      const archived = await json(`/api/projects/${projectId}/archive`, {
+        method: "POST",
+        skipVersion: true,
+        headers: { "If-Match": header },
+        body: JSON.stringify({}),
+      });
+      expect(archived.res.status).toBe(400);
+      expect(archived.body.code).toBe("invalid_if_match");
+    }
+  });
+
+  it("rejects non-integer and over-cap bulk versions", async () => {
+    const created = await json("/api/board", {
+      method: "POST",
+      body: JSON.stringify({ title: "Bulk types", kind: "task" }),
+    });
+    const note = created.body.note as { id: string };
+    const truthy = await json("/api/board/bulk", {
+      method: "POST",
+      skipVersion: true,
+      body: JSON.stringify({ ids: [note.id], expected_versions: { [note.id]: true }, status: "done" }),
+    });
+    expect(truthy.res.status).toBe(400);
+    const over = await json("/api/board/bulk", {
+      method: "POST",
+      skipVersion: true,
+      body: JSON.stringify({ ids: [note.id], expected_versions: { [note.id]: 2147483648 }, status: "done" }),
+    });
+    expect(over.res.status).toBe(400);
+  });
+
+  it("clears claimedBy when assigned_to_id is empty and bumps the other end of a replaced link", async () => {
+    const member = await json("/api/directory", {
+      method: "POST",
+      body: JSON.stringify({ name: "REST Clear", handle: `rest-clear-${Date.now()}`, kind: "user" }),
+    });
+    const memberId = (member.body.member as { id: string }).id;
+    const created = await json("/api/board", {
+      method: "POST",
+      body: JSON.stringify({ title: "REST claimed", kind: "task", assignedToId: memberId, status: "claimed" }),
+    });
+    const note = created.body.note as { id: string; version: number; claimedBy: string };
+    expect(note.claimedBy).toBeTruthy();
+    const cleared = await json(`/api/board/${note.id}`, {
+      method: "PATCH",
+      headers: { "If-Match": `"${note.version}"` },
+      body: JSON.stringify({ assigned_to_id: "" }),
+    });
+    expect(cleared.res.status).toBe(200);
+    expect((cleared.body.note as { assignedToId: string; claimedBy: string }).assignedToId).toBe("");
+    expect((cleared.body.note as { claimedBy: string }).claimedBy).toBe("");
+
+    const blocker = await json("/api/board", {
+      method: "POST",
+      body: JSON.stringify({ title: "REST blocker", kind: "task" }),
+    });
+    const blocked = await json("/api/board", {
+      method: "POST",
+      body: JSON.stringify({ title: "REST blocked", kind: "task" }),
+    });
+    const blockerNote = blocker.body.note as { id: string; version: number };
+    const blockedNote = blocked.body.note as { id: string; version: number };
+    const linked = await json(`/api/board/${blockedNote.id}`, {
+      method: "PATCH",
+      headers: { "If-Match": `"${blockedNote.version}"` },
+      body: JSON.stringify({ blockedBy: [blockerNote.id] }),
+    });
+    expect(linked.res.status).toBe(200);
+    const blockerAfter = await json(`/api/board/${blockerNote.id}`);
+    expect((blockerAfter.body.note as { version: number }).version).toBe(blockerNote.version + 1);
+  });
+
+  it("returns 409 when a record is already at the version cap", async () => {
+    const created = await json("/api/board", {
+      method: "POST",
+      body: JSON.stringify({ title: "REST max version", kind: "note" }),
+    });
+    const note = created.body.note as { id: string };
+    await instance.db.query("update board_notes set version = $2 where id = $1", [note.id, 2147483647]);
+    const overflow = await json(`/api/board/${note.id}`, {
+      method: "PATCH",
+      skipVersion: true,
+      headers: { "If-Match": '"2147483647"' },
+      body: JSON.stringify({ body: "nope" }),
+    });
+    expect(overflow.res.status).toBe(409);
+    expect(overflow.body.code).toBe("version_conflict");
+    expect(String(overflow.body.error)).not.toMatch(/integer out of range/i);
+  });
+
+  it("lets only one concurrent REST roster add or member delete win", async () => {
+    for (let i = 0; i < 5; i++) {
+      const group = await json("/api/groups", { method: "POST", body: JSON.stringify({ name: `REST roster ${i} ${Date.now()}` }) });
+      const groupRow = group.body.group as { id: string; version: number };
+      const first = await json("/api/directory", {
+        method: "POST",
+        body: JSON.stringify({ name: `REST A ${i}`, handle: `rest-a-${i}-${Date.now()}`, kind: "bot" }),
+      });
+      const second = await json("/api/directory", {
+        method: "POST",
+        body: JSON.stringify({ name: `REST B ${i}`, handle: `rest-b-${i}-${Date.now()}`, kind: "bot" }),
+      });
+      const firstId = (first.body.member as { id: string }).id;
+      const secondId = (second.body.member as { id: string }).id;
+      const adds = await Promise.all([
+        json(`/api/groups/${groupRow.id}/members`, {
+          method: "POST",
+          skipVersion: true,
+          headers: { "If-Match": `"${groupRow.version}"` },
+          body: JSON.stringify({ member: firstId }),
+        }),
+        json(`/api/groups/${groupRow.id}/members`, {
+          method: "POST",
+          skipVersion: true,
+          headers: { "If-Match": `"${groupRow.version}"` },
+          body: JSON.stringify({ member: secondId }),
+        }),
+      ]);
+      expect(adds.filter((item) => item.res.status === 201)).toHaveLength(1);
+      expect(adds.filter((item) => item.res.status === 409)).toHaveLength(1);
+      const roster = await json(`/api/groups/${groupRow.id}/members`);
+      expect((roster.body.members as unknown[]).length).toBe(1);
+      const afterAdd = await json("/api/groups");
+      const currentGroup = (afterAdd.body.groups as { id: string; version: number }[]).find((item) => item.id === groupRow.id)!;
+      expect(currentGroup.version).toBe(groupRow.version + 1);
+
+      const member = first.body.member as { id: string; version: number };
+      const raced = await Promise.all([
+        json(`/api/directory/${member.id}`, {
+          method: "PATCH",
+          skipVersion: true,
+          headers: { "If-Match": `"${member.version}"` },
+          body: JSON.stringify({ role: "Race" }),
+        }),
+        json(`/api/directory/${member.id}`, {
+          method: "DELETE",
+          skipVersion: true,
+          headers: { "If-Match": `"${member.version}"` },
+        }),
+      ]);
+      expect(raced.filter((item) => item.res.status === 200)).toHaveLength(1);
+      expect(raced.filter((item) => item.res.status === 409 || item.res.status === 404)).toHaveLength(1);
+    }
+  });
+
   it("lets read, search, and create proceed without a version", async () => {
     const created = await json("/api/board", {
       method: "POST",

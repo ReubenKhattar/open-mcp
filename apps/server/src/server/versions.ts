@@ -16,7 +16,7 @@ export function expectedVersionFrom(c: Context, body?: Record<string, unknown>):
 }
 
 export function invalidIfMatch(c: Context) {
-  return c.json({ error: "If-Match must be a quoted record version.", code: "invalid_if_match" }, 400);
+  return c.json({ error: 'If-Match must be a quoted ETag ("5") or a bare integer (5).', code: "invalid_if_match" }, 400);
 }
 
 export function versionRequired(c: Context) {

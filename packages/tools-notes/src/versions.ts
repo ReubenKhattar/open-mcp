@@ -45,7 +45,7 @@ export class InvalidIfMatchError extends Error {
   readonly code = "invalid_if_match" as const;
 
   constructor() {
-    super("If-Match must be a quoted record version.");
+    super('If-Match must be a quoted ETag ("5") or a bare integer (5).');
     this.name = "InvalidIfMatchError";
   }
 }
@@ -62,9 +62,11 @@ export function parseVersionValue(value: unknown): number | null {
 export function parseIfMatch(header: string | undefined | null): number | null {
   const raw = String(header ?? "").trim();
   if (!raw) return null;
-  if (raw === "*") throw new InvalidIfMatchError();
-  const unquoted = raw.replace(/^W\//i, "").replace(/^"(.*)"$/, "$1").trim();
-  const parsed = parseVersionValue(unquoted);
+  const quoted = raw.match(/^"([1-9]\d*)"$/);
+  const bare = raw.match(/^([1-9]\d*)$/);
+  const digits = quoted?.[1] ?? bare?.[1];
+  if (!digits) throw new InvalidIfMatchError();
+  const parsed = parseVersionValue(digits);
   if (parsed == null) throw new InvalidIfMatchError();
   return parsed;
 }

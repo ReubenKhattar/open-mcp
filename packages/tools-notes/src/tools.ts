@@ -11,7 +11,7 @@ import { parseLabelFilters } from "./labels.js";
 import { alreadyShipped, namesPerson, normalizeTags, slugify, titleScore } from "./match.js";
 import type { NotesStore } from "./store.js";
 import type { BoardNote, MutationActorInput } from "./types.js";
-import { parseVersionValue, VersionConflictError } from "./versions.js";
+import { parseVersionValue, VersionConflictError, VersionRequiredError } from "./versions.js";
 
 type Args = Record<string, unknown>;
 
@@ -158,7 +158,7 @@ async function requireNoteVersion(
   const expected = parseVersionValue(args.expected_version ?? args.expectedVersion);
   if (expected == null) {
     if (optional) return undefined;
-    throw new VersionConflictError(note, note.version);
+    throw new VersionRequiredError();
   }
   if (expected !== note.version) throw new VersionConflictError(note, note.version);
   return expected;
@@ -171,7 +171,8 @@ async function requireEntityVersion<T extends { version: number }>(
 ): Promise<number> {
   if (!entity) throw new Error(missing);
   const expected = parseVersionValue(args.expected_version ?? args.expectedVersion);
-  if (expected == null || expected !== entity.version) throw new VersionConflictError(entity, entity.version);
+  if (expected == null) throw new VersionRequiredError();
+  if (expected !== entity.version) throw new VersionConflictError(entity, entity.version);
   return expected;
 }
 
@@ -321,7 +322,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     // 3. claim
     {
       name: "claim",
-      description: "Claim an open handoff or task by title or id so another agent does not take it. Claim by id requires expected_version. Claim by title may omit expected_version; the atomic claim still decides the winner. A stale or missing expected_version on claim by id returns JSON-RPC -32009.",
+      description: "Claim an open handoff or task by title or id so another agent does not take it. Claim by id requires expected_version. Claim by title may omit expected_version; the atomic claim still decides the winner. A missing expected_version on claim by id returns JSON-RPC -32602 Version required. A stale expected_version returns JSON-RPC -32009.",
       inputSchema: schema({
         name: str,
         project: str,
@@ -354,7 +355,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     // 4. complete
     {
       name: "complete",
-      description: "Mark a handoff or task as done, optionally appending a short completion note. Requires expected_version. A stale or omitted expected_version returns JSON-RPC -32009.",
+      description: "Mark a handoff or task as done, optionally appending a short completion note. Requires expected_version. A missing expected_version returns JSON-RPC -32602 Version required. A stale expected_version returns JSON-RPC -32009.",
       inputSchema: schema({ name: str, note: str, project: str, actor: str, actor_id: str, expected_version: { type: "integer" } }, ["name"]),
       async handler(args, ctx): Promise<McpToolResult> {
         const name = need(args, "name", 200);
@@ -759,7 +760,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     // 16. update_note
     {
       name: "update_note",
-      description: "Update a note, including caller, assigned_to, watch_list, optional assignment group, and status. Requires expected_version. Pass actor/actor_id so self-actions do not webhook the actor. Status/comment changes notify Caller and Watch List. A stale or omitted expected_version returns JSON-RPC -32009.",
+      description: "Update a note, including caller, assigned_to, watch_list, optional assignment group, and status. Requires expected_version. Pass actor/actor_id so self-actions do not webhook the actor. Status/comment changes notify Caller and Watch List. assigned_to_id \"\" clears Assigned To and claimed_by. Replacing blocked_by or related_to bumps the other-end records. A missing expected_version returns JSON-RPC -32602 Version required. A stale expected_version returns JSON-RPC -32009.",
       inputSchema: schema(
         {
           id: str,
@@ -1756,7 +1757,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     {
       name: "link_records",
       description:
-        "Link two Board records. kind is blocked_by (from is blocked by to) or related_to. Self-links and blocked_by cycles are rejected. Requires expected_version for the from record. The link and version bump commit together.",
+        "Link two Board records. kind is blocked_by (from is blocked by to) or related_to. Self-links and blocked_by cycles are rejected. Requires expected_version for the from record. A successful link bumps both records and commits with the version check.",
       inputSchema: schema(
         {
           from_id: str,

@@ -47,6 +47,36 @@ test.describe("Board version UI", () => {
     await expect(page.getByPlaceholder("Add a work note. Caller and Watch List are notified unless you are the actor.")).toHaveValue(`Draft comment ${stamp}`);
   });
 
+  test("keeps the draft and saves after the drawer's own link", async ({ page, baseURL }) => {
+    const origin = baseURL!;
+    await signInUi(page, origin);
+    const stamp = Date.now();
+    const first = await json(origin, "/api/board", {
+      method: "POST",
+      body: JSON.stringify({ title: `Own link ${stamp}`, body: "Original body", kind: "task" }),
+    });
+    const second = await json(origin, "/api/board", {
+      method: "POST",
+      body: JSON.stringify({ title: `Own link target ${stamp}`, body: "Link target", kind: "task" }),
+    });
+    const target = second.body.note as { id: string; title: string };
+    void first;
+
+    await page.goto("/#board");
+    await page.getByText(`Own link ${stamp}`).click();
+    await expect(page.getByRole("dialog")).toBeVisible();
+    await page.getByRole("button", { name: "Edit" }).click();
+    await page.getByRole("dialog").locator("input").first().fill(`Saved after link ${stamp}`);
+    await page.getByLabel("Link target record").selectOption(target.id);
+    await page.getByRole("button", { name: "Add link" }).click();
+    await expect(page.getByRole("dialog").getByRole("button", { name: target.title })).toBeVisible();
+    await expect(page.getByText("This record changed while you were editing.")).toHaveCount(0);
+    await expect(page.getByRole("dialog").locator("input").first()).toHaveValue(`Saved after link ${stamp}`);
+    await page.getByRole("button", { name: "Save" }).click();
+    await expect(page.getByRole("dialog").getByText(`Saved after link ${stamp}`)).toBeVisible();
+    await expect(page.getByText("This record changed while you were editing.")).toHaveCount(0);
+  });
+
   test("keeps bulk conflict messages after reload", async ({ page, baseURL }) => {
     const origin = baseURL!;
     await signInUi(page, origin);
