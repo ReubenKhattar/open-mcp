@@ -260,7 +260,6 @@ export const NOTES_MIGRATIONS: DbMigration[] = [
          and coalesce(n.caller_name, '') = '';
     `,
   },
-<<<<<<< HEAD
   {
     id: "notes_0009_spaces",
     sql: `

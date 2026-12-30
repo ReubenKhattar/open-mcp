@@ -30,6 +30,8 @@ import {
   sha256Hex,
   timingSafeEqualStr,
   AdminStore,
+  boardHasExistingData,
+  ensureInstallMarkers,
   registerAllowedHostFromUrl,
   validateNewAdminPassword,
   type DbClient,
@@ -134,6 +136,9 @@ export async function createOpenMcpApp(
     revokeGrandfatheredLanHttp: config.revokeGrandfatheredLanHttp,
     onChange: (event) => bus.emit(event.type, event.recordId, event.spaceId),
   });
+  const adminStore = new AdminStore(db);
+  await registerAllowedHostFromUrl(adminStore, config.publicUrl);
+  await ensureInstallMarkers(adminStore, await boardHasExistingData(db));
   if ((await notesStore.listMembers()).length === 0) {
     await notesStore.ensureOwnerMember({
       name: process.env.OPEN_MCP_OWNER_NAME?.trim() || "Owner",
@@ -154,13 +159,10 @@ export async function createOpenMcpApp(
     serverVersion: "0.1.0",
     publicOrigin: config.publicUrl,
     staticToken: config.staticToken,
-    staticTokenSpace: config.mcpTokenSpace,
     allowQueryToken: config.allowQueryToken,
     trustProxy: config.trustProxy,
   });
 
-  const adminStore = new AdminStore(db);
-  await registerAllowedHostFromUrl(adminStore, config.publicUrl);
   let hasUiPassword = await adminStore.hasUiPassword();
   let openAdminDisabled = await adminStore.isOpenAdminDisabled();
   const persistedHosts = await adminStore.listAllowedHosts();
