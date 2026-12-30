@@ -279,9 +279,10 @@ textarea {
 }
 
 .icon-btn {
-  width: 34px;
-  height: 34px;
-  min-height: 34px;
+  width: 44px;
+  height: 44px;
+  min-height: 44px;
+  min-width: 44px;
   padding: 0;
   border-radius: 7px;
   background: var(--surface-2);
@@ -702,6 +703,22 @@ table.data-table td.title-cell {
   background: var(--overlay);
   z-index: 40;
   touch-action: manipulation;
+}
+
+.record-drawer.inline {
+  position: static;
+  width: 100%;
+  height: auto;
+  max-height: none;
+  border: 0;
+  box-shadow: none;
+  z-index: auto;
+}
+
+.record-drawer.inline .drawer-actions {
+  position: sticky;
+  bottom: 0;
+  background: var(--surface);
 }
 
 .record-drawer,

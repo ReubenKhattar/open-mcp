@@ -97,6 +97,7 @@ export function App() {
   const [offline, setOffline] = useState(() => (typeof navigator === "undefined" ? false : !navigator.onLine));
   const [movedNote, setMovedNote] = useState(false);
   const [spaceSheet, setSpaceSheet] = useState(false);
+  const [recordDirty, setRecordDirty] = useState(false);
   const [passwordSheet, setPasswordSheet] = useState(false);
   const [firstRunIncomplete, setFirstRunIncomplete] = useState(false);
   const [firstRunReady, setFirstRunReady] = useState(false);
@@ -867,14 +868,11 @@ export function App() {
       {selected && phone && (
         <Sheet
           title={selected.title}
-          onClose={() => navigate({ ...route, recordId: null })}
-          actions={(
-            <>
-              <button type="button" onClick={() => void patchNote(selected.id, { status: "claimed" })}>Claim</button>
-              <button type="button" onClick={() => (document.getElementById("record-save") ?? document.querySelector<HTMLButtonElement>(".record-save"))?.click()}>Save</button>
-              <button type="button" className="secondary" onClick={() => void trashNote(selected)}>Archive</button>
-            </>
-          )}
+          dirty={recordDirty}
+          onClose={() => {
+            setRecordDirty(false);
+            navigate({ ...route, recordId: null });
+          }}
         >
           <RecordDrawer
             note={selected}
@@ -883,6 +881,8 @@ export function App() {
             groups={groups}
             members={members}
             actorId={actingAsId}
+            inline
+            onDirtyChange={setRecordDirty}
             onClose={() => navigate({ ...route, recordId: null })}
             onPatch={patchNote}
             onTrash={trashNote}

@@ -104,10 +104,12 @@ test.describe("Board v2 mobile standards", () => {
     await page.goto(`${baseURL}/#/work/record/${recordId}`);
     const sheet = page.getByRole("dialog").first();
     await expect(sheet).toBeVisible();
-    const actions = page.locator(".sheet-actions");
+    await expect(page.locator(".sheet-actions")).toHaveCount(0);
+    const actions = page.locator(".record-drawer.inline .drawer-actions");
     await assertTapTarget(actions.getByRole("button", { name: "Claim" }), "Claim");
     await assertTapTarget(actions.getByRole("button", { name: "Save" }), "Save");
     await assertTapTarget(actions.getByRole("button", { name: "Archive" }), "Archive");
+    await assertTapTarget(sheet.getByRole("button", { name: "Close" }), "Close record sheet");
   });
 
   test("field table attributes match section 6.2", async ({ page, baseURL }, testInfo) => {

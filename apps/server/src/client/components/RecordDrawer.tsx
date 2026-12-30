@@ -21,6 +21,8 @@ export function RecordDrawer({
   onRestore,
   onFilter,
   onOpen,
+  inline = false,
+  onDirtyChange,
 }: {
   note: BoardNote;
   notes: BoardNote[];
@@ -34,6 +36,8 @@ export function RecordDrawer({
   onRestore: (note: BoardNote) => Promise<void>;
   onFilter: (patch: Partial<{ project: string; group: string; kind: string; status: string; priority: string; tag: string; callerId: string; assignedToId: string }>) => void;
   onOpen: (id: string) => void;
+  inline?: boolean;
+  onDirtyChange?: (dirty: boolean) => void;
 }) {
   const [editing, setEditing] = useState(false);
   const [title, setTitle] = useState(note.title);
@@ -144,11 +148,17 @@ export function RecordDrawer({
   }
 
   const status = displayStatus(note);
+  const dirty = editing && (title !== note.title || body !== note.body || tagsText !== note.tags.join(", ")) || Boolean(comment.trim());
+
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+    return () => onDirtyChange?.(false);
+  }, [dirty, onDirtyChange]);
 
   return (
     <>
-      <div className="drawer-backdrop" onClick={onClose} />
-      <aside className="record-drawer" role="dialog" aria-modal="true" aria-labelledby="record-title">
+      {!inline && <div className="drawer-backdrop" onClick={onClose} />}
+      <aside className={`record-drawer${inline ? " inline" : ""}`} role={inline ? "region" : "dialog"} aria-modal={inline ? undefined : true} aria-labelledby="record-title">
         <div className="drawer-head">
           <div>
             <div className="muted">REC {shortId(note.id)}</div>
@@ -170,9 +180,11 @@ export function RecordDrawer({
               <GroupPill name={note.audience} onClick={() => onFilter({ group: note.audience })} />
             </div>
           </div>
-          <button type="button" className="icon-btn" onClick={onClose} aria-label="Close record">
-            <X size={16} />
-          </button>
+          {!inline && (
+            <button type="button" className="icon-btn" onClick={onClose} aria-label="Close record">
+              <X size={16} />
+            </button>
+          )}
         </div>
 
         <div className="drawer-body">
