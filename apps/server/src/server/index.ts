@@ -5,12 +5,6 @@ import { createOpenMcpApp, type OpenMcpAppInstance } from "./app.js";
 import { assertSafeBind, listenLogLines, loadConfig } from "./config.js";
 
 const config = loadConfig();
-try {
-  assertSafeBind(config);
-} catch (err) {
-  console.error(`[open-mcp] ${err instanceof Error ? err.message : String(err)}`);
-  process.exit(1);
-}
 
 const stateDir = resolveStateDir({ databaseUrl: config.databaseUrl, pgliteDataDir: config.pgliteDataDir });
 mkdirSync(stateDir, { recursive: true });
@@ -21,6 +15,21 @@ try {
 } catch (err) {
   const message = err instanceof Error ? err.stack ?? err.message : JSON.stringify(err);
   console.error(`[open-mcp] Failed to start: ${message}`);
+  process.exit(1);
+}
+
+try {
+  assertSafeBind({
+    host: config.host,
+    adminPassword: config.adminPassword,
+    adminToken: config.adminToken,
+    hasUiPassword: instance.hasUiPassword,
+    insecureOpenAdmin: config.insecureOpenAdmin,
+    openAdminDisabled: instance.openAdminDisabled,
+  });
+} catch (err) {
+  console.error(`[open-mcp] ${err instanceof Error ? err.message : String(err)}`);
+  await instance.close();
   process.exit(1);
 }
 

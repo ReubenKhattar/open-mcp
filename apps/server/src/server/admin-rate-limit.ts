@@ -58,18 +58,26 @@ export function socketRemoteAddress(c: { env?: unknown; req: { raw: Request } })
   return socketAddress || "unknown";
 }
 
+function isLoopbackPeer(address: string): boolean {
+  const value = address.trim().toLowerCase().replace(/^::ffff:/, "");
+  return value === "127.0.0.1" || value === "::1" || value === "localhost" || value === "0:0:0:0:0:0:0:1";
+}
+
 export function adminClientIp(
   c: { env?: unknown; req: { raw: Request; header(name: string): string | undefined } },
   trustProxy: boolean,
 ): string {
-  if (trustProxy) {
+  const socket = socketRemoteAddress(c);
+  // Forwarded identity is trusted only from a loopback proxy such as Tailscale Serve.
+  if (trustProxy && isLoopbackPeer(socket)) {
+    const login = c.req.header("tailscale-user-login")?.trim();
+    if (login) return `tailscale:${login}`;
     const forwarded = c.req.header("x-forwarded-for") ?? "";
     const hops = forwarded.split(",").map((part) => part.trim()).filter(Boolean);
-    // Rightmost hop is the address the trusted proxy observed.
     const rightmost = hops.at(-1);
     if (rightmost) return rightmost;
   }
-  return socketRemoteAddress(c);
+  return socket;
 }
 
 export function parsePositiveInt(value: string | undefined, fallback: number): number {

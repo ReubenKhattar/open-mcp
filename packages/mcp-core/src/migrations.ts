@@ -76,4 +76,67 @@ export const CORE_MIGRATIONS: DbMigration[] = [
       create index if not exists mcp_keys_member_id_idx on mcp_keys (member_id);
     `,
   },
+  {
+    id: "core_0004_admin_auth",
+    sql: `
+      create table if not exists board_settings (
+        key text primary key,
+        value text not null default '',
+        updated_at timestamptz not null default now()
+      );
+
+      create table if not exists admin_password (
+        id text primary key,
+        password_hash text not null,
+        updated_at timestamptz not null default now()
+      );
+
+      create table if not exists admin_setup_codes (
+        id text primary key,
+        code_hash text not null unique,
+        expires_at timestamptz not null,
+        consumed_at timestamptz,
+        created_at timestamptz not null default now()
+      );
+
+      create table if not exists admin_setup_grants (
+        id text primary key,
+        code_id text not null,
+        expires_at timestamptz not null,
+        consumed_at timestamptz,
+        created_at timestamptz not null default now()
+      );
+
+      create table if not exists admin_audit_log (
+        id text primary key,
+        space_id text not null default 'board',
+        at timestamptz not null default now(),
+        actor_type text not null,
+        actor_id text not null default '',
+        actor_label text not null default '',
+        action text not null,
+        entity_type text not null default '',
+        entity_id text not null default '',
+        summary text not null default ''
+      );
+
+      create index if not exists admin_audit_log_at_idx on admin_audit_log (at desc);
+      create index if not exists admin_audit_log_action_idx on admin_audit_log (action, at desc);
+    `,
+  },
+  {
+    id: "core_0005_admin_sessions",
+    sql: `
+      create table if not exists admin_sessions (
+        id text primary key,
+        token_hash text not null unique,
+        created_at timestamptz not null default now(),
+        last_seen_at timestamptz not null default now(),
+        expires_at timestamptz not null,
+        user_agent text not null default ''
+      );
+
+      create index if not exists admin_sessions_expires_idx on admin_sessions (expires_at);
+    `,
+  },
 ];
