@@ -35,8 +35,8 @@ function rpcResult(id: JsonRpcId, result: unknown) {
   return { jsonrpc: "2.0", id, result };
 }
 
-function rpcError(id: JsonRpcId, code: number, message: string) {
-  return { jsonrpc: "2.0", id, error: { code, message } };
+function rpcError(id: JsonRpcId, code: number, message: string, data?: Record<string, unknown>) {
+  return { jsonrpc: "2.0", id, error: data ? { code, message, data } : { code, message } };
 }
 
 function spaceArgMatches(boundSpace: string, spaceArg: string): boolean {
@@ -198,6 +198,9 @@ export function createMcpHttpHandler(options: McpHandlerOptions) {
         const result = await runWithSpace(boundSpace, () =>
           options.registry.callTool(toolName, args, { identity, request }),
         );
+        if (result.isError && /actor_override_forbidden/i.test(result.text)) {
+          return rpcError(id, -32003, "This key cannot act as another member.", { code: "actor_override_forbidden" });
+        }
         if (result.isError && /not found|no matching|foreign key|violates foreign key/i.test(result.text)) {
           return rpcError(id, -32004, "Not found.");
         }

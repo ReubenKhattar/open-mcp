@@ -155,7 +155,23 @@ function callerLabel(ctx: McpCallContext): string {
   return ctx.identity.label || ctx.identity.id || "agent";
 }
 
-function actorFrom(args: Args, ctx: McpCallContext): MutationActorInput {
+export const ACTOR_OVERRIDE_FORBIDDEN = "actor_override_forbidden";
+
+async function assertBoundKeyActor(args: Args, ctx: McpCallContext, store: NotesStore): Promise<void> {
+  const boundId = ctx.identity.memberId?.trim();
+  if (!boundId) return;
+  const actorId = optional(args, "actor_id", 120);
+  const actorHandle = optional(args, "actor_handle", 80);
+  const actor = optional(args, "actor", 80);
+  if (!actorId && !actorHandle && !actor) return;
+  const member = await store.findMember(actorId || actorHandle || actor);
+  if (!member || member.id !== boundId) {
+    throw new Error(ACTOR_OVERRIDE_FORBIDDEN);
+  }
+}
+
+async function actorFrom(args: Args, ctx: McpCallContext, store: NotesStore): Promise<MutationActorInput> {
+  await assertBoundKeyActor(args, ctx, store);
   const actorId = optional(args, "actor_id", 120) || undefined;
   const actorHandle = optional(args, "actor_handle", 80) || undefined;
   const actor = optional(args, "actor", 80) || undefined;
@@ -169,6 +185,7 @@ function actorFrom(args: Args, ctx: McpCallContext): MutationActorInput {
 }
 
 async function resolveClaimActor(args: Args, ctx: McpCallContext, store: NotesStore): Promise<MutationActorInput & { actor: string; actorId: string }> {
+  await assertBoundKeyActor(args, ctx, store);
   const actorId = optional(args, "actor_id", 120);
   const actorHandle = optional(args, "actor_handle", 80);
   const actor = optional(args, "actor", 80);
@@ -308,7 +325,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           callerId: ownership.callerId,
           watchList: ownership.watchList,
           status: "open",
-          ...actorFrom(args, ctx),
+          ...(await actorFrom(args, ctx, store)),
         });
 
         const dest = note.assignedTo ? `@${note.assignedTo.handle}` : note.audience;
@@ -360,7 +377,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
         const project = optional(args, "project", 80);
         const completionNote = optional(args, "note", 10_000);
         const found = await resolveNoteByNameOrId(store, name, project);
-        const actor = actorFrom(args, ctx);
+        const actor = await actorFrom(args, ctx, store);
         const actorName = actor.actor || callerLabel(ctx);
 
         const body = completionNote
@@ -455,7 +472,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           kind: isHandoff ? "handoff" : "note",
           tags: isHandoff ? ["handoff"] : [],
           status: isHandoff ? "open" : "",
-          ...actorFrom(args, ctx),
+          ...(await actorFrom(args, ctx, store)),
         });
         return {
           text: `Captured "${note.title}" in ${note.project} (id: ${note.id}).`,
@@ -478,7 +495,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
         const notes = await store.listAllNotes(false);
         const matches = matchesByName(notes, name);
         if (matches.length > 0) {
-          const updated = await store.appendToNote(matches[0].id, text, actorFrom(args, ctx));
+          const updated = await store.appendToNote(matches[0].id, text, await actorFrom(args, ctx, store));
           return {
             text: `Appended to "${updated.title}" (id: ${updated.id}).`,
             target: updated.id,
@@ -491,7 +508,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           project,
           folder,
           source: callerLabel(ctx),
-          ...actorFrom(args, ctx),
+          ...(await actorFrom(args, ctx, store)),
         });
         return {
           text: `Created "${created.title}" in ${created.project} (id: ${created.id}).`,
@@ -743,7 +760,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           ...(slaAt ? { slaAt } : {}),
           ...(Array.isArray(args.blocked_by) ? { blockedBy: args.blocked_by.map(String) } : {}),
           ...(Array.isArray(args.related_to) ? { relatedTo: args.related_to.map(String) } : {}),
-          ...actorFrom(args, ctx),
+          ...(await actorFrom(args, ctx, store)),
         });
         return {
           text: `Created note "${note.title}"\nid: ${note.id}\nproject: ${note.project}${note.assignedTo ? `\nassigned_to: @${note.assignedTo.handle}` : ""}${note.audience ? `\nfor: ${note.audience}` : ""}`,
@@ -806,7 +823,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           ...(args.sla_at !== undefined ? { slaAt: cut(args.sla_at, 40) } : {}),
           ...(args.blocked_by !== undefined ? { blockedBy: Array.isArray(args.blocked_by) ? args.blocked_by.map(String) : [] } : {}),
           ...(args.related_to !== undefined ? { relatedTo: Array.isArray(args.related_to) ? args.related_to.map(String) : [] } : {}),
-          ...actorFrom(args, ctx),
+          ...(await actorFrom(args, ctx, store)),
         });
         return {
           text: `Updated "${updated.title}" (id: ${updated.id}).`,
@@ -823,7 +840,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
       async handler(args, ctx): Promise<McpToolResult> {
         const id = need(args, "id", 120);
         const text = need(args, "text", 50_000);
-        const updated = await store.appendToNote(id, text, actorFrom(args, ctx));
+        const updated = await store.appendToNote(id, text, await actorFrom(args, ctx, store));
         return {
           text: `Appended to "${updated.title}" (id: ${updated.id}).`,
           target: updated.id,
@@ -885,7 +902,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
       inputSchema: schema({ id: str, actor: str, actor_id: str }, ["id"]),
       async handler(args, ctx): Promise<McpToolResult> {
         const id = need(args, "id", 120);
-        const trashed = await store.trashNote(id, actorFrom(args, ctx));
+        const trashed = await store.trashNote(id, await actorFrom(args, ctx, store));
         return {
           text: `Moved "${trashed.title}" (id: ${trashed.id}) to trash.`,
           target: trashed.id,
@@ -900,7 +917,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
       inputSchema: schema({ id: str, actor: str, actor_id: str }, ["id"]),
       async handler(args, ctx): Promise<McpToolResult> {
         const id = need(args, "id", 120);
-        const restored = await store.restoreNote(id, actorFrom(args, ctx));
+        const restored = await store.restoreNote(id, await actorFrom(args, ctx, store));
         return {
           text: `Restored "${restored.title}" (id: ${restored.id}).`,
           target: restored.id,
@@ -950,7 +967,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           claimedBy: "",
           ...(nextFor ? { audience: nextFor } : {}),
           ...(assignedTo ? { assignedTo } : {}),
-          ...actorFrom(args, ctx),
+          ...(await actorFrom(args, ctx, store)),
         });
         return {
           text: `Reopened "${updated.title}" (id: ${updated.id}, status: open${updated.audience ? `, for: ${updated.audience}` : ""}).`,
@@ -1280,7 +1297,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
         const revokeKeys = revokeRaw === undefined
           ? true
           : !(revokeRaw === false || revokeRaw === "false" || revokeRaw === 0 || revokeRaw === "0");
-        const deleted = await store.deleteMember(key, { revokeKeys, actor: actorFrom(args, ctx) });
+        const deleted = await store.deleteMember(key, { revokeKeys, actor: await actorFrom(args, ctx, store) });
         if (!deleted) throw new Error(`Directory member not found: ${cut(key, 120)}`);
         return {
           text: `Deleted Directory member ${deleted.member.name} (@${deleted.member.handle}). revoke_keys=${deleted.revokeKeys}; assigned_records=${deleted.preview.assignedRecords}; bound_keys=${deleted.preview.boundKeys}; pending_deliveries=${deleted.preview.pendingDeliveries}.`,
@@ -1303,7 +1320,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
         ["id"],
       ),
       async handler(args, ctx): Promise<McpToolResult> {
-        const actor = await store.resolveActor(actorFrom(args, ctx));
+        const actor = await store.resolveActor(await actorFrom(args, ctx, store));
         const result = await store.testMemberWebhook(need(args, "id", 120), actor);
         if (!result.ok) throw new Error(result.text);
         return { text: `${result.text} status=${result.status ?? "n/a"} latency_ms=${result.latencyMs}` };
@@ -1439,7 +1456,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
         const found = await resolveNoteByNameOrId(store, need(args, "id", 200));
         const text = optional(args, "comment", 10_000) || optional(args, "body", 10_000);
         if (!text) throw new Error("comment is required");
-        const updated = await store.appendToNote(found.id, text, actorFrom(args, ctx));
+        const updated = await store.appendToNote(found.id, text, await actorFrom(args, ctx, store));
         return { text: `Comment added to "${updated.title}" (id: ${updated.id}).`, target: updated.id };
       },
     },
@@ -1544,7 +1561,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
       ),
       async handler(args, ctx): Promise<McpToolResult> {
         const found = await resolveNoteByNameOrId(store, need(args, "id", 200));
-        const updated = await store.addWatcher(found.id, need(args, "member", 120), actorFrom(args, ctx));
+        const updated = await store.addWatcher(found.id, need(args, "member", 120), await actorFrom(args, ctx, store));
         return {
           text: `Watch List for "${updated.title}": ${updated.watchers.map((m) => `@${m.handle}`).join(", ") || "(empty)"}`,
           target: updated.id,
@@ -1566,7 +1583,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
       ),
       async handler(args, ctx): Promise<McpToolResult> {
         const found = await resolveNoteByNameOrId(store, need(args, "id", 200));
-        const updated = await store.removeWatcher(found.id, need(args, "member", 120), actorFrom(args, ctx));
+        const updated = await store.removeWatcher(found.id, need(args, "member", 120), await actorFrom(args, ctx, store));
         return {
           text: `Watch List for "${updated.title}": ${updated.watchers.map((m) => `@${m.handle}`).join(", ") || "(empty)"}`,
           target: updated.id,
@@ -1586,7 +1603,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
         ["id"],
       ),
       async handler(args, ctx): Promise<McpToolResult> {
-        const actor = await store.resolveActor(actorFrom(args, ctx));
+        const actor = await store.resolveActor(await actorFrom(args, ctx, store));
         const result = await store.testGroupWebhook(need(args, "id", 120), actor);
         if (!result.ok) throw new Error(result.text);
         return { text: `${result.text} status=${result.status ?? "n/a"} latency_ms=${result.latencyMs}` };
@@ -1689,7 +1706,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
         const fromId = need(args, "from_id", 120);
         const toId = need(args, "to_id", 120);
         const kind = need(args, "kind", 20);
-        const link = await store.linkRecords(fromId, toId, kind, actorFrom(args, ctx));
+        const link = await store.linkRecords(fromId, toId, kind, await actorFrom(args, ctx, store));
         return { text: `Linked ${link.fromId} ${link.kind} ${link.toId}`, target: link.fromId };
       },
     },
@@ -1711,7 +1728,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
         const fromId = need(args, "from_id", 120);
         const toId = need(args, "to_id", 120);
         const kind = need(args, "kind", 20);
-        const result = await store.unlinkRecords(fromId, toId, kind, actorFrom(args, ctx));
+        const result = await store.unlinkRecords(fromId, toId, kind, await actorFrom(args, ctx, store));
         return { text: result.removed ? `Unlinked ${fromId} ${kind} ${toId}` : "No matching link found.", target: fromId };
       },
     },
