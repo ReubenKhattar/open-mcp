@@ -124,10 +124,13 @@ describe("Space isolation on REST, MCP, SSE, search, counts, and sweeps", () => 
   });
 
   it("GET /api/spaces and GET /api/settings stay Board-wide without a Space header", async () => {
-    const spaces = await rest("/api/spaces");
-    const settings = await rest("/api/settings");
+    const headers = { "X-Open-MCP-Space": "" };
+    const spaces = await rest("/api/spaces", { headers });
+    const settings = await rest("/api/settings", { headers });
+    const hosts = await rest("/api/allowed-hosts", { headers });
     expect(spaces.res.status).toBe(200);
     expect(settings.res.status).toBe(200);
+    expect(hosts.res.status).toBe(200);
   });
 
   it("unknown Space header returns 404 not_found", async () => {

@@ -153,6 +153,9 @@ export function isBoardWideApiPath(path: string): boolean {
     path === "/api/auth/password" ||
     path.startsWith("/api/auth/") ||
     path === "/api/first-run" ||
-    path.startsWith("/api/sessions")
+    path.startsWith("/api/sessions") ||
+    path === "/api/allowed-hosts" ||
+    path.startsWith("/api/allowed-hosts/") ||
+    path === "/api/public-url"
   );
 }
