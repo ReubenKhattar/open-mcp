@@ -12,6 +12,8 @@ export const SETUP_CODE_TTL_MS = 10 * 60 * 1000;
 export const SETUP_GRANT_TTL_MS = 10 * 60 * 1000;
 export const OPEN_ADMIN_DISABLED_KEY = "open_admin_disabled";
 export const ALLOWED_HOSTS_KEY = "allowed_hosts";
+export const INSTALL_KIND_KEY = "install_kind";
+export const FIRST_RUN_KEY = "first_run";
 
 export interface AllowedHostRecord {
   host: string;
@@ -360,6 +362,33 @@ export class AdminStore {
       return false;
     }
   }
+}
+
+export async function boardHasExistingData(db: DbClient): Promise<boolean> {
+  const tables = ["board_notes", "mcp_keys", "directory_members"];
+  for (const table of tables) {
+    try {
+      const res = await db.query<{ count: string }>(`select count(*)::text as count from ${table}`);
+      if (Number(res.rows[0]?.count ?? 0) > 0) return true;
+    } catch {
+      // Table may not exist yet on a brand-new database.
+    }
+  }
+  return false;
+}
+
+export async function ensureInstallMarkers(store: AdminStore, hadData: boolean): Promise<"fresh" | "upgrade"> {
+  const existing = (await store.getSetting(INSTALL_KIND_KEY))?.trim();
+  const kind = existing === "fresh" || existing === "upgrade" ? existing : hadData ? "upgrade" : "fresh";
+  if (!existing) await store.setSetting(INSTALL_KIND_KEY, kind);
+  const firstRun = await store.getSetting(FIRST_RUN_KEY);
+  if (!firstRun) {
+    const payload = kind === "upgrade"
+      ? { status: "done", step: "done", memberId: null, keyId: null, updatedAt: new Date().toISOString() }
+      : { status: "in_progress", step: "A", memberId: null, keyId: null, updatedAt: new Date().toISOString() };
+    await store.setSetting(FIRST_RUN_KEY, JSON.stringify(payload));
+  }
+  return kind;
 }
 
 export async function registerAllowedHostFromUrl(store: AdminStore, url: string | undefined): Promise<void> {
