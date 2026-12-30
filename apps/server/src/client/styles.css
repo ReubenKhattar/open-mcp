@@ -980,7 +980,10 @@ button, .btn-label {
   white-space: nowrap;
 }
 
-button:hover, .btn-label:hover { background: var(--accent-hover); }
+@media (hover: hover) {
+  button:hover, .btn-label:hover { background: var(--accent-hover); }
+  .record-card:hover { border-color: var(--accent); }
+}
 button:disabled { opacity: 0.55; cursor: not-allowed; }
 
 button.sm { min-height: 28px; padding: 0.18rem 0.5rem; font-size: 0.75rem; }
@@ -991,7 +994,9 @@ button.secondary, .btn-label.secondary {
   border: 1px solid var(--border);
 }
 
-button.secondary:hover, .btn-label.secondary:hover { background: var(--surface-hover); }
+@media (hover: hover) {
+  button.secondary:hover, .btn-label.secondary:hover { background: var(--surface-hover); }
+}
 
 button.danger {
   background: var(--danger-soft);
@@ -1507,15 +1512,16 @@ pre.code-block code,
   color: var(--chip-text);
 }
 
-.view-chip:hover,
-.view-chip.active:hover {
-  background: var(--surface-hover);
-  color: var(--text);
-}
+@media (hover: hover) {
+  .view-chip:hover {
+    background: var(--surface-hover);
+    color: var(--text);
+  }
 
-.view-chip.active:hover {
-  background: var(--accent-soft);
-  color: var(--chip-text);
+  .view-chip.active:hover {
+    background: var(--accent-soft);
+    color: var(--chip-text);
+  }
 }
 
 .phone-search input,

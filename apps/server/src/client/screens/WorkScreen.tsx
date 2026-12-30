@@ -72,6 +72,8 @@ export function WorkScreen({
 }) {
   const [localManage, setLocalManage] = useState(false);
   const [filterOpen, setFilterOpen] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const pullStart = useRef<number | null>(null);
   const pressTimer = useRef<number | null>(null);
   const longPressed = useRef(false);
   const manageOpen = manage ?? localManage;
@@ -89,7 +91,22 @@ export function WorkScreen({
   };
 
   return (
-    <section className="work-screen">
+    <section
+      className="work-screen"
+      onTouchStart={(event) => {
+        const top = document.scrollingElement?.scrollTop ?? 0;
+        pullStart.current = phone && top <= 0 ? event.touches[0]?.clientY ?? null : null;
+      }}
+      onTouchEnd={(event) => {
+        const start = pullStart.current;
+        const end = event.changedTouches[0]?.clientY;
+        pullStart.current = null;
+        if (!phone || start == null || end == null || end - start < 72 || !onReload || refreshing) return;
+        setRefreshing(true);
+        void onReload().finally(() => setRefreshing(false));
+      }}
+    >
+      {refreshing && <p className="muted" role="status">Refreshing…</p>}
       <div className="work-toolbar">
         <h1>{strings.work}</h1>
         {!phone && (

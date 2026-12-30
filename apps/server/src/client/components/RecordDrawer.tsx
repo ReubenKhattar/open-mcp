@@ -163,7 +163,10 @@ export function RecordDrawer({
           <div>
             <div className="muted">REC {shortId(note.id)}</div>
             {editing ? (
-              <input value={title} onChange={(e) => setTitle(e.target.value)} style={{ width: "100%", marginTop: 6 }} />
+              <>
+                <label htmlFor="drawer-title">Title</label>
+                <input id="drawer-title" value={title} onChange={(e) => setTitle(e.target.value)} style={{ width: "100%", marginTop: 6 }} />
+              </>
             ) : (
               <h2 id="record-title">{note.title}</h2>
             )}
@@ -223,8 +226,9 @@ export function RecordDrawer({
               </div>
             ) : null}
             <div className="meta-block">
-              <label>Status</label>
+              <label htmlFor="drawer-status">Status</label>
               <select
+                id="drawer-status"
                 value={status}
                 onChange={(e) => {
                   const next = e.target.value;
@@ -241,8 +245,9 @@ export function RecordDrawer({
               </select>
             </div>
             <div className="meta-block">
-              <label>Priority</label>
+              <label htmlFor="drawer-priority">Priority</label>
               <select
+                id="drawer-priority"
                 value={note.priority || "normal"}
                 onChange={(e) => void patch({ priority: e.target.value as NotePriority })}
               >
@@ -253,24 +258,25 @@ export function RecordDrawer({
               </select>
             </div>
             <div className="meta-block">
-              <label>Kind</label>
-              <select value={note.kind} onChange={(e) => void patch({ kind: e.target.value as NoteKind })}>
+              <label htmlFor="drawer-kind">Kind</label>
+              <select id="drawer-kind" value={note.kind} onChange={(e) => void patch({ kind: e.target.value as NoteKind })}>
                 <option value="note">Note</option>
                 <option value="task">Task</option>
                 <option value="handoff">Handoff</option>
               </select>
             </div>
             <div className="meta-block">
-              <label>Caller</label>
-              <MemberSelect members={members} value={note.callerId} onChange={(id) => void patch({ callerId: id })} placeholder="No caller" />
+              <label htmlFor="drawer-caller">Caller</label>
+              <MemberSelect id="drawer-caller" members={members} value={note.callerId} onChange={(id) => void patch({ callerId: id })} placeholder="No caller" />
             </div>
             <div className="meta-block">
               <label htmlFor="drawer-assigned">Assigned To</label>
               <MemberSelect id="drawer-assigned" members={members} value={note.assignedToId} onChange={(id) => void patch({ assignedToId: id, claimedBy: members.find((m) => m.id === id)?.name ?? "" })} />
             </div>
             <div className="meta-block">
-              <label>Project</label>
+              <label htmlFor="drawer-project">Project</label>
               <input
+                id="drawer-project"
                 list="drawer-projects"
                 defaultValue={note.project}
                 key={`${note.id}-project-${note.project}`}
@@ -283,8 +289,9 @@ export function RecordDrawer({
               </datalist>
             </div>
             <div className="meta-block">
-              <label>Assignment Group (optional)</label>
+              <label htmlFor="drawer-group">Assignment Group (optional)</label>
               <select
+                id="drawer-group"
                 value={note.audience}
                 onChange={(e) => void patch({ audience: e.target.value })}
               >
@@ -293,8 +300,10 @@ export function RecordDrawer({
               </select>
             </div>
             <div className="meta-block" style={{ gridColumn: "1 / -1" }}>
-              <label>Watch List</label>
-              <WatchListPicker members={members} value={note.watchList} onChange={(ids) => void patch({ watchList: ids })} />
+              <label id="drawer-watch-label">Watch List</label>
+              <div aria-labelledby="drawer-watch-label">
+                <WatchListPicker members={members} value={note.watchList} onChange={(ids) => void patch({ watchList: ids })} />
+              </div>
             </div>
             <div className="meta-block">
               <label htmlFor="drawer-due">Due Date</label>
@@ -423,10 +432,11 @@ export function RecordDrawer({
 
           {editing ? (
             <>
-              <textarea value={body} onChange={(e) => setBody(e.target.value)} />
+              <label htmlFor="drawer-body">Description</label>
+              <textarea id="drawer-body" value={body} onChange={(e) => setBody(e.target.value)} />
               <div className="field" style={{ marginTop: 10 }}>
-                <label>Tags</label>
-                <input value={tagsText} onChange={(e) => setTagsText(e.target.value)} />
+                <label htmlFor="drawer-tags">Tags</label>
+                <input id="drawer-tags" value={tagsText} onChange={(e) => setTagsText(e.target.value)} />
               </div>
             </>
           ) : (
@@ -469,8 +479,8 @@ export function RecordDrawer({
           </div>
 
           <div className="field" style={{ marginTop: 16 }}>
-            <label>Work note / comment</label>
-            <textarea value={comment} onChange={(e) => setComment(e.target.value)} placeholder="Add a work note. Caller and Watch List are notified unless you are the actor." />
+            <label htmlFor="drawer-comment">Work note / comment</label>
+            <textarea id="drawer-comment" value={comment} onChange={(e) => setComment(e.target.value)} placeholder="Add a work note. Caller and Watch List are notified unless you are the actor." />
             <button
               type="button"
               className="secondary sm"
@@ -527,8 +537,8 @@ export function RecordDrawer({
                 <Archive size={14} /> Restore
               </button>
               <label className="field">
-                <span>Type the record title to delete permanently</span>
-                <input value={confirmPurge} onChange={(e) => setConfirmPurge(e.target.value)} />
+                <label htmlFor="drawer-purge">Type the record title to delete permanently</label>
+                <input id="drawer-purge" value={confirmPurge} onChange={(e) => setConfirmPurge(e.target.value)} />
               </label>
               <button
                 type="button"
