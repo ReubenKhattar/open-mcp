@@ -226,6 +226,7 @@ describe("Space isolation on REST, MCP, SSE, search, counts, and sweeps", () => 
     { name: "DELETE /api/hooks/:id", path: `/api/hooks/${"WORK_HOOK"}`, init: { method: "DELETE" } },
     { name: "POST /api/hooks/:id/test", path: `/api/hooks/${"WORK_HOOK"}/test`, init: { method: "POST", body: "{}" } },
     { name: "POST /api/webhooks/deliveries/:id/retry", path: `/api/webhooks/deliveries/${"WORK_DELIVERY"}/retry`, init: { method: "POST", body: "{}" } },
+    { name: "POST /api/board/bulk", path: "/api/board/bulk", init: { method: "POST", body: JSON.stringify({ ids: ["note-work-iso"], status: "done" }) } },
   ];
 
   it("cross-Space ids return 404 not_found on every REST route", async () => {
@@ -244,6 +245,7 @@ describe("Space isolation on REST, MCP, SSE, search, counts, and sweeps", () => 
         path = path.replace(token, value);
       }
       const result = await rest(path, { space: DEFAULT_SPACE_ID, ...(route.init ?? {}) });
+      expect(result.res.status, route.name).toBe(404);
       expectNotFound(result.res.status, result.body);
     }
   });
@@ -475,5 +477,23 @@ describe("Space isolation on REST, MCP, SSE, search, counts, and sweeps", () => 
     const text = listed.body.result?.content?.[0]?.text ?? "";
     expect(text).toContain("Work isolation");
     expect(text).not.toContain("Default isolation");
+  });
+
+  it("POST /api/board/:id/copy moves a redacted copy into the target Space", async () => {
+    const copy = await rest(`/api/board/${ids.defaultNoteId}/copy`, {
+      space: DEFAULT_SPACE_ID,
+      method: "POST",
+      body: JSON.stringify({ target_space_id: WORK_SPACE_ID }),
+    });
+    expect([200, 201]).toContain(copy.res.status);
+    const copied = copy.body.note as { id: string; title: string; assignedToId?: string; assigned_to_id?: string };
+    expect(copied.id).not.toBe(ids.defaultNoteId);
+    expect(copied.title).toBe("Default isolation");
+    expect(copied.assignedToId || copied.assigned_to_id || "").toBe("");
+
+    const inWork = await rest(`/api/board/${copied.id}`, { space: WORK_SPACE_ID });
+    expect(inWork.res.status).toBe(200);
+    const stillDefault = await rest(`/api/board/${ids.defaultNoteId}`, { space: DEFAULT_SPACE_ID });
+    expect(stillDefault.res.status).toBe(200);
   });
 });
