@@ -2,6 +2,7 @@ import { useRef, useState, type RefObject } from "react";
 import { type BoardFilters } from "../components/BoardWorkspace";
 import { DesktopWorkView } from "../components/desktop/DesktopWorkView";
 import { ManagePanel } from "../components/desktop/ManagePanel";
+import { Sheet } from "../components/shell/Sheet";
 import type { AssignmentGroup, BoardNote, DirectoryMember, ProjectRecord } from "../api";
 import { WORK_VIEWS, type WorkView } from "../lib/routes";
 import { strings } from "../strings";
@@ -70,6 +71,7 @@ export function WorkScreen({
   onNewRecord?: () => void;
 }) {
   const [localManage, setLocalManage] = useState(false);
+  const [filterOpen, setFilterOpen] = useState(false);
   const pressTimer = useRef<number | null>(null);
   const longPressed = useRef(false);
   const manageOpen = manage ?? localManage;
@@ -135,7 +137,10 @@ export function WorkScreen({
         ))}
       </div>
       <div className="work-filters">
-        <button type="button" className="secondary sm" onClick={() => { setLocalManage(true); onManage(); }}>{strings.manage}</button>
+        {phone && (
+          <button type="button" className="secondary" onClick={() => setFilterOpen(true)}>Filters</button>
+        )}
+        <button type="button" className="secondary" onClick={() => { setLocalManage(true); onManage(); }}>{strings.manage}</button>
       </div>
       {stale && <p className="muted stale-note">{strings.staleList}</p>}
       {manageOpen && !phone && (
@@ -144,6 +149,64 @@ export function WorkScreen({
           onClose={() => { setLocalManage(false); onCloseManage?.(); }}
           onReload={async () => { await onReload?.(); }}
         />
+      )}
+      {manageOpen && phone && (
+        <Sheet title={strings.manage} onClose={() => { setLocalManage(false); onCloseManage?.(); }}>
+          <ManagePanel
+            projects={projects}
+            onClose={() => { setLocalManage(false); onCloseManage?.(); }}
+            onReload={async () => { await onReload?.(); }}
+          />
+        </Sheet>
+      )}
+      {filterOpen && phone && (
+        <Sheet title="Filters" onClose={() => setFilterOpen(false)}>
+          <div className="phone-filter-sheet">
+            <label>
+              Project
+              <select value={filters.project} onChange={(e) => onFilters({ ...filters, project: e.target.value })} aria-label="Project filter">
+                <option value="">All projects</option>
+                {projects.map((project) => <option key={project.id} value={project.name}>{project.name}</option>)}
+              </select>
+            </label>
+            <label>
+              Label
+              <select value={filters.tag} onChange={(e) => onFilters({ ...filters, tag: e.target.value })} aria-label="Label filter">
+                <option value="">All labels</option>
+                {[...new Set(notes.flatMap((note) => note.tags))].map((tag) => <option key={tag} value={tag}>{tag}</option>)}
+              </select>
+            </label>
+            <label>
+              Status
+              <select value={filters.status} onChange={(e) => onFilters({ ...filters, status: e.target.value })} aria-label="Status filter">
+                <option value="">All statuses</option>
+                <option value="open">Open</option>
+                <option value="in_progress">In Progress</option>
+                <option value="blocked">Blocked</option>
+                <option value="done">Done</option>
+              </select>
+            </label>
+            <label>
+              Priority
+              <select value={filters.priority} onChange={(e) => onFilters({ ...filters, priority: e.target.value })} aria-label="Priority filter">
+                <option value="">All priorities</option>
+                <option value="critical">Critical</option>
+                <option value="high">High</option>
+                <option value="normal">Normal</option>
+                <option value="low">Low</option>
+              </select>
+            </label>
+            <label>
+              Kind
+              <select value={filters.kind} onChange={(e) => onFilters({ ...filters, kind: e.target.value })} aria-label="Kind filter">
+                <option value="">All kinds</option>
+                <option value="handoff">Handoff</option>
+                <option value="task">Task</option>
+                <option value="note">Note</option>
+              </select>
+            </label>
+          </div>
+        </Sheet>
       )}
       {phone ? (
         <div className="record-cards">

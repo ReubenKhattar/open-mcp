@@ -1653,6 +1653,21 @@ pre.code-block code,
   font-size: 16px;
 }
 
+.phone-filter-sheet {
+  display: grid;
+  gap: 0.75rem;
+}
+
+.phone-filter-sheet label {
+  display: grid;
+  gap: 0.3rem;
+}
+
+.phone-filter-sheet select {
+  min-height: 44px;
+  font-size: 16px;
+}
+
 .space-switcher.compact {
   min-width: 44px;
   min-height: 44px;
