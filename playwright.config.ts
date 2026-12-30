@@ -28,7 +28,7 @@ export default defineConfig({
     },
     {
       name: "iphone-se",
-      testMatch: /(mobile-nav|mobile-standards|journeys-v2|first-run-flow|pwa-logout|directory-remove|admin-auth|public-url|session-security|board-reset|key-rotate)\.spec\.ts/,
+      testMatch: /(mobile-nav|mobile-standards|journeys-v2|first-run-flow|pwa-logout|directory-remove|admin-auth|public-url|session-security|board-reset|key-rotate|security-flows|blocker-flows)\.spec\.ts/,
       use: {
         ...devices["iPhone SE"],
         ...phoneUse,
@@ -38,7 +38,7 @@ export default defineConfig({
     },
     {
       name: "iphone-15-pro-max",
-      testMatch: /(mobile-nav|mobile-standards|journeys-v2|first-run-flow|pwa-logout|directory-remove|admin-auth|public-url|session-security|board-reset|key-rotate)\.spec\.ts/,
+      testMatch: /(mobile-nav|mobile-standards|journeys-v2|first-run-flow|pwa-logout|directory-remove|admin-auth|public-url|session-security|board-reset|key-rotate|security-flows|blocker-flows)\.spec\.ts/,
       use: {
         ...devices["iPhone 14 Pro Max"],
         ...phoneUse,
