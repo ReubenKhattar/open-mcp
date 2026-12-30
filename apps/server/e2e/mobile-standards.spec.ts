@@ -2,6 +2,7 @@ import { expect, test } from "@playwright/test";
 import { adminJson as json } from "./admin";
 import {
   FIELD_ATTRS,
+  allocatePort,
   assertInsideVisualViewport,
   assertMinFontSize,
   assertNoHorizontalOverflow,
@@ -266,9 +267,10 @@ test.describe("Board v2 mobile standards", () => {
 
 test("insecure banner stays compact on a phone and offers a 44px password button", async ({ page }, testInfo) => {
   test.skip(!isPhoneProject(testInfo), "phone insecure banner");
-  const server = await startServer(3471, { OPEN_MCP_INSECURE_OPEN_ADMIN: "1", ADMIN_PASSWORD: "" });
+  const port = await allocatePort();
+  const server = await startServer(port, { OPEN_MCP_INSECURE_OPEN_ADMIN: "1", ADMIN_PASSWORD: "" });
   try {
-    await page.goto("http://127.0.0.1:3471/#/work");
+    await page.goto(`http://127.0.0.1:${port}/#/work`);
     await finishFreshFirstRun(page);
     const banner = page.locator(".insecure-admin-banner");
     await expect(banner).toBeVisible();

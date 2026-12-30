@@ -1,8 +1,8 @@
 import { expect, test } from "@playwright/test";
-import { isPhoneProject, startServer } from "./helpers";
+import { allocatePort, startServer } from "./helpers";
 
-test("settings warns until a host is registered and confirms a Public URL change", async ({ page }, testInfo) => {
-  const port = isPhoneProject(testInfo) ? (testInfo.project.name === "iphone-se" ? 3481 : 3482) : 3483;
+test("settings warns until a host is registered and confirms a Public URL change", async ({ page }) => {
+  const port = await allocatePort();
   const password = "public-url-admin-password";
   const dataDir = `/tmp/open-mcp-e2e-public-url-${port}`;
   const first = await startServer(port, { ADMIN_PASSWORD: password, OPEN_MCP_INSECURE_OPEN_ADMIN: "", PGLITE_DATA_DIR: dataDir });

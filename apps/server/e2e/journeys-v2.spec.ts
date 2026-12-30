@@ -1,11 +1,11 @@
 import { expect, test } from "@playwright/test";
 import { adminJson as json, loginAdmin } from "./admin";
-import { isPhoneProject, openArea, signInBoard, startServer } from "./helpers";
+import { allocatePort, openArea, signInBoard, startServer } from "./helpers";
 
 
 test.describe("Board v2 journeys", () => {
-  test("upgrade install skips the first-run wizard", async ({ page }, testInfo) => {
-    const port = testInfo.project.name === "desktop" ? 3484 : testInfo.project.name === "iphone-se" ? 3485 : 3486;
+  test("upgrade install skips the first-run wizard", async ({ page }) => {
+    const port = await allocatePort();
     const password = "upgrade-admin-password";
     const dataDir = `/tmp/open-mcp-e2e-upgrade-${port}`;
     const first = await startServer(port, { ADMIN_PASSWORD: password, PGLITE_DATA_DIR: dataDir });
@@ -43,8 +43,8 @@ test.describe("Board v2 journeys", () => {
     }
   });
 
-  test("fresh install opens first run, sets a password, and can skip after that", async ({ page }, testInfo) => {
-    const port = isPhoneProject(testInfo) ? 3472 : 3473;
+  test("fresh install opens first run, sets a password, and can skip after that", async ({ page }) => {
+    const port = await allocatePort();
     const server = await startServer(port, {
       OPEN_MCP_INSECURE_OPEN_ADMIN: "1",
       ADMIN_PASSWORD: "",
@@ -185,8 +185,8 @@ test.describe("Board v2 journeys", () => {
     await expect(page.getByText(title)).toBeVisible();
   });
 
-  test("insecure banner offers set password", async ({ page }, testInfo) => {
-    const port = isPhoneProject(testInfo) ? 3474 : 3475;
+  test("insecure banner offers set password", async ({ page }) => {
+    const port = await allocatePort();
     const server = await startServer(port, { OPEN_MCP_INSECURE_OPEN_ADMIN: "1", ADMIN_PASSWORD: "" });
     try {
       await page.goto(`http://127.0.0.1:${port}/#/work`);

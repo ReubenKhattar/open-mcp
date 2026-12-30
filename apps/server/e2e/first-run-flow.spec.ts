@@ -1,11 +1,5 @@
-import { expect, test, type Page, type TestInfo } from "@playwright/test";
-import { isPhoneProject, openArea, startServer } from "./helpers";
-
-function portFor(testInfo: TestInfo, base: number): number {
-  if (testInfo.project.name === "iphone-se") return base + 1;
-  if (testInfo.project.name === "iphone-15-pro-max") return base + 2;
-  return base;
-}
+import { expect, test, type Page } from "@playwright/test";
+import { allocatePort, isPhoneProject, openArea, startServer } from "./helpers";
 
 async function startFresh(port: number) {
   return startServer(port, {
@@ -38,8 +32,8 @@ async function saveOwnerTimezoneSpaces(page: Page) {
 }
 
 test.describe("Board v2 first-run flow", () => {
-  test("fresh board first run saves every step, shows the key once, and connects", async ({ page }, testInfo) => {
-    const port = portFor(testInfo, 3490);
+  test("fresh board first run saves every step, shows the key once, and connects", async ({ page }) => {
+    const port = await allocatePort();
     const origin = `http://127.0.0.1:${port}`;
     const password = "fresh-install-password";
     const server = await startFresh(port);
@@ -109,8 +103,8 @@ test.describe("Board v2 first-run flow", () => {
     }
   });
 
-  test("reload mid-flow resumes at the first incomplete step", async ({ page }, testInfo) => {
-    const port = portFor(testInfo, 3500);
+  test("reload mid-flow resumes at the first incomplete step", async ({ page }) => {
+    const port = await allocatePort();
     const origin = `http://127.0.0.1:${port}`;
     const server = await startFresh(port);
     try {
@@ -126,8 +120,8 @@ test.describe("Board v2 first-run flow", () => {
     }
   });
 
-  test("restart from Settings sends the first-run PATCH and starts over", async ({ page }, testInfo) => {
-    const port = portFor(testInfo, 3510);
+  test("restart from Settings sends the first-run PATCH and starts over", async ({ page }) => {
+    const port = await allocatePort();
     const origin = `http://127.0.0.1:${port}`;
     const password = "fresh-install-password";
     const server = await startFresh(port);
@@ -152,7 +146,7 @@ test.describe("Board v2 first-run flow", () => {
 
   test("first-run phone controls keep 16px inputs and 44px targets", async ({ page }, testInfo) => {
     test.skip(!isPhoneProject(testInfo) && testInfo.project.name !== "desktop", "phone and desktop");
-    const port = portFor(testInfo, 3520);
+    const port = await allocatePort();
     const server = await startFresh(port);
     try {
       await page.goto(`http://127.0.0.1:${port}`);

@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { expect, test } from "@playwright/test";
 import { E2E_ADMIN_PASSWORD } from "./admin";
-import { screenshotPath } from "./helpers";
+import { allocatePort, screenshotPath } from "./helpers";
 
 async function waitForHealth(url: string) {
   const started = Date.now();
@@ -46,10 +46,12 @@ async function applyTheme(page: import("@playwright/test").Page, theme: "light" 
 }
 
 test("locked page, login, and insecure admin banner", async ({ page, baseURL }) => {
-  const locked = await startServer(3461, { OPEN_MCP_INSECURE_OPEN_ADMIN: "" });
-  const insecure = await startServer(3462, { OPEN_MCP_INSECURE_OPEN_ADMIN: "1" });
+  const lockedPort = await allocatePort();
+  const insecurePort = await allocatePort();
+  const locked = await startServer(lockedPort, { OPEN_MCP_INSECURE_OPEN_ADMIN: "" });
+  const insecure = await startServer(insecurePort, { OPEN_MCP_INSECURE_OPEN_ADMIN: "1" });
   try {
-    await page.goto("http://127.0.0.1:3461/");
+    await page.goto(`http://127.0.0.1:${lockedPort}/`);
     await expect(page.getByRole("heading", { name: /Admin locked/ })).toBeVisible();
     await applyTheme(page, "light");
     await page.locator(".locked-card").screenshot({ path: screenshotPath("admin-locked-light.png") });
@@ -73,7 +75,7 @@ test("locked page, login, and insecure admin banner", async ({ page, baseURL }) 
       await expect(page.getByRole("button", { name: /sign out/i })).toBeVisible();
     }
 
-    await page.goto("http://127.0.0.1:3462/");
+    await page.goto(`http://127.0.0.1:${insecurePort}/`);
     await expect(page.locator(".insecure-admin-banner")).toBeVisible();
     await expect(page.getByRole("heading", { name: /First run|Work|Sign In/ }).first()).toBeVisible();
     await applyTheme(page, "light");

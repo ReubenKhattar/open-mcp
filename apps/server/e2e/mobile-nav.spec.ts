@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { finishFreshFirstRun, signInBoard, startServer } from "./helpers";
+import { allocatePort, finishFreshFirstRun, signInBoard, startServer } from "./helpers";
 
 test("phone bottom bar opens Work, Members, Connect, and Settings", async ({ page, baseURL }) => {
   await signInBoard(page, baseURL!);
@@ -19,9 +19,10 @@ test("phone bottom bar opens Work, Members, Connect, and Settings", async ({ pag
 });
 
 test("phone bottom bar stays usable with the insecure banner", async ({ page }) => {
-  const server = await startServer(3463, { OPEN_MCP_INSECURE_OPEN_ADMIN: "1", ADMIN_PASSWORD: "" });
+  const port = await allocatePort();
+  const server = await startServer(port, { OPEN_MCP_INSECURE_OPEN_ADMIN: "1", ADMIN_PASSWORD: "" });
   try {
-    await page.goto("http://127.0.0.1:3463/#/work");
+    await page.goto(`http://127.0.0.1:${port}/#/work`);
     await expect(page.locator(".insecure-admin-banner")).toBeVisible();
     await finishFreshFirstRun(page);
     await expect(page.locator(".bottom-tab-bar")).toBeVisible();
