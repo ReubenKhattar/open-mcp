@@ -23,11 +23,8 @@ describe("PR6 REST API, SSE, bulk, and links", () => {
   });
 
   async function json(path: string, init?: RequestInit) {
-    const res = await instance.app.request(`http://127.0.0.1:3000${path}`, {
-      ...init,
-      headers: { ...adminHeaders(), ...(init?.headers ?? {}) },
-    });
-    return { res, body: (await res.json()) as Record<string, unknown> };
+    const { adminRequest } = await import("./if-match.js");
+    return adminRequest(instance, path, init);
   }
 
   it("emits SSE invalidation events on REST and MCP mutations", async () => {

@@ -344,7 +344,7 @@ describe("backup scheduler and retention", () => {
     const tools = createBackupToolModule(manager);
     const restore = tools.tools.find((tool) => tool.name === "restore_backup");
     expect(restore).toBeTruthy();
-    const ctx = { identity: { kind: "admin_token" as const, id: "admin", label: "admin" } };
+    const ctx = { identity: { kind: "admin" as const, id: "admin", label: "admin" } };
     for (const confirm of ["false", "true", 1, undefined]) {
       await expect(restore!.handler({ id: created.id, confirm }, ctx)).rejects.toThrow("confirm=true");
     }

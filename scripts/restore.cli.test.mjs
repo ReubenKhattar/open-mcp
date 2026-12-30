@@ -137,7 +137,7 @@ describe("scripts/restore.mjs", () => {
     const core = await import(pathToFileURL(resolve(ROOT, "packages/mcp-core/dist/index.js")).href);
     const notes = await import(pathToFileURL(resolve(ROOT, "packages/tools-notes/dist/index.js")).href);
     const preV2 = [
-      ...core.CORE_MIGRATIONS,
+      ...core.CORE_MIGRATIONS.filter((migration) => migration.id < "core_0004"),
       ...notes.NOTES_MIGRATIONS.filter((migration) => migration.id < "notes_0009"),
     ];
 
@@ -225,6 +225,86 @@ describe("scripts/restore.mjs", () => {
       expect(migrations.rows).toHaveLength(0);
     } finally {
       await restored.close();
+    }
+  }, 30000);
+
+  it("keeps install_kind and open_admin_disabled after a CLI restore of a pre-notes_0006 backup", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "open-mcp-restore-markers-cli-"));
+    tempDirs.push(dir);
+    const dataDir = join(dir, "data");
+    const core = await import(pathToFileURL(resolve(ROOT, "packages/mcp-core/dist/index.js")).href);
+    const notes = await import(pathToFileURL(resolve(ROOT, "packages/tools-notes/dist/index.js")).href);
+    const preQueue = [
+      ...core.CORE_MIGRATIONS.filter((migration) => migration.id < "core_0004"),
+      ...notes.NOTES_MIGRATIONS.filter((migration) => migration.id < "notes_0006"),
+    ];
+
+    const db = await core.createDbClient({ pgliteDataDir: dataDir });
+    await core.prepareDatabase({
+      db,
+      migrations: preQueue,
+      stateDir: dataDir,
+      backupDir: join(dataDir, "backups"),
+      hookKey: HOOK,
+    });
+    await db.query(
+      `insert into mcp_keys (id, label, note, token_hash, token_prefix, status, created_by)
+       values ('legacy-marker-cli-key', 'legacy', '', $1, 'omcp_legacy', 'active', 'test')`,
+      [core.sha256Hex("omcp_legacy_marker_cli_token")],
+    );
+    await db.close();
+
+    const upgraded = await core.createDbClient({ pgliteDataDir: dataDir });
+    const prepared = await core.prepareDatabase({
+      db: upgraded,
+      migrations: [...core.CORE_MIGRATIONS, ...notes.NOTES_MIGRATIONS],
+      stateDir: dataDir,
+      backupDir: join(dataDir, "backups"),
+      hookKey: HOOK,
+    });
+    expect(prepared.backupPath).toBeTruthy();
+    const store = new core.AdminStore(upgraded);
+    await store.setSetting("install_kind", "upgrade");
+    await store.setSetting("open_admin_disabled", "true");
+    await upgraded.close();
+
+    const result = await runRestore(["--file", prepared.backupPath, "--yes", "--rollback-pre-v2"], {
+      OPEN_MCP_HOOK_KEY: HOOK,
+      PGLITE_DATA_DIR: dataDir,
+      DATABASE_URL: "",
+      ADMIN_PASSWORD: "rollback-admin-password",
+      OPEN_MCP_INSECURE_OPEN_ADMIN: "",
+    });
+    expect(result.output).toContain("Restore complete.");
+    expect(result.code).toBe(0);
+
+    const restored = await core.createDbClient({ pgliteDataDir: dataDir });
+    try {
+      const markers = await restored.query(
+        "select key, value from board_settings where key in ('install_kind', 'open_admin_disabled') order by key",
+      );
+      expect(markers.rows).toEqual([
+        { key: "install_kind", value: "upgrade" },
+        { key: "open_admin_disabled", value: "true" },
+      ]);
+    } finally {
+      await restored.close();
+    }
+
+    const { createOpenMcpApp } = await import(pathToFileURL(resolve(ROOT, "apps/server/src/server/app.ts")).href);
+    const app = await createOpenMcpApp({
+      pgliteDataDir: dataDir,
+      publicUrl: "http://127.0.0.1:3000",
+      adminPassword: "",
+      adminToken: "",
+      insecureOpenAdmin: true,
+      hookSecret: HOOK,
+    });
+    try {
+      const denied = await app.app.request("http://127.0.0.1:3000/api/keys");
+      expect(denied.status).toBe(403);
+    } finally {
+      await app.close();
     }
   }, 30000);
 });

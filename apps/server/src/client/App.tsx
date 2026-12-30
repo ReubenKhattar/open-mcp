@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ACTING_AS_KEY, apiFetch, setUnauthorizedHandler, type AppConfig, type BoardNote, type BoardPayload, type DirectoryMember } from "./api";
+import { ACTING_AS_KEY, apiFetch, setUnauthorizedHandler, versionHeaders, type AppConfig, type BoardNote, type BoardPayload, type DirectoryMember } from "./api";
 import { BoardWorkspace, EMPTY_FILTERS, type BoardFilters } from "./components/BoardWorkspace";
 import { DirectoryTab } from "./components/DirectoryTab";
 import { GroupsProjectsTab } from "./components/GroupsProjectsTab";
@@ -60,6 +60,7 @@ export function App() {
   const [viewMode, setViewMode] = useState<"table" | "kanban">("table");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [selectedVersions, setSelectedVersions] = useState<Record<string, number>>({});
   const [showNew, setShowNew] = useState(false);
   const [refreshToken, setRefreshToken] = useState(0);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -352,19 +353,36 @@ export function App() {
     await loadSessions();
   }
 
-  async function patchNote(id: string, patch: Record<string, unknown>) {
-    await apiFetch(`/api/board/${id}`, { method: "PATCH", body: JSON.stringify({ ...patch, actor_id: actingAsId || undefined }) });
-    await loadWorkspace();
+  async function patchNote(id: string, patch: Record<string, unknown>, version?: number) {
+    const current = notes.find((note) => note.id === id);
+    try {
+      await apiFetch(`/api/board/${id}`, {
+        method: "PATCH",
+        headers: versionHeaders(version ?? current?.version),
+        body: JSON.stringify({ ...patch, actor_id: actingAsId || undefined }),
+      });
+      await loadWorkspace();
+    } catch (err) {
+      throw err;
+    }
   }
 
   async function trashNote(note: BoardNote) {
-    await apiFetch(`/api/board/${note.id}/trash`, { method: "POST", body: JSON.stringify({ actor_id: actingAsId || undefined }) });
+    await apiFetch(`/api/board/${note.id}/trash`, {
+      method: "POST",
+      headers: versionHeaders(note.version),
+      body: JSON.stringify({ actor_id: actingAsId || undefined }),
+    });
     setSelectedId(null);
     await loadWorkspace();
   }
 
   async function restoreNote(note: BoardNote) {
-    await apiFetch(`/api/board/${note.id}/restore`, { method: "POST", body: JSON.stringify({ actor_id: actingAsId || undefined }) });
+    await apiFetch(`/api/board/${note.id}/restore`, {
+      method: "POST",
+      headers: versionHeaders(note.version),
+      body: JSON.stringify({ actor_id: actingAsId || undefined }),
+    });
     await loadWorkspace();
   }
 
@@ -578,14 +596,35 @@ export function App() {
               onFilters={setFilters}
               onViewMode={setViewMode}
               onOpen={setSelectedId}
-              onSelectedIds={setSelectedIds}
-              onBulk={async (action) => {
-                await apiFetch("/api/board/bulk", {
-                  method: "POST",
-                  body: JSON.stringify({ ids: selectedIds, ...action, actor_id: actingAsId || undefined }),
+              onSelectedIds={(ids) => {
+                setSelectedIds(ids);
+                setSelectedVersions((prev) => {
+                  const next: Record<string, number> = {};
+                  for (const id of ids) next[id] = prev[id] ?? notes.find((note) => note.id === id)?.version ?? 1;
+                  return next;
                 });
+              }}
+              onBulk={async (action) => {
+                const expected_versions = Object.fromEntries(
+                  selectedIds.map((id) => [id, selectedVersions[id] ?? notes.find((note) => note.id === id)?.version ?? 1]),
+                );
+                const result = await apiFetch<{
+                  notes: BoardNote[];
+                  results: { id: string; status: "updated" | "conflict"; current?: BoardNote }[];
+                }>("/api/board/bulk", {
+                  method: "POST",
+                  body: JSON.stringify({ ids: selectedIds, expected_versions, ...action, actor_id: actingAsId || undefined }),
+                });
+                const conflicts = (result.results ?? []).filter((item) => item.status === "conflict");
                 setSelectedIds([]);
                 await loadWorkspace();
+                if (conflicts.length > 0) {
+                  setError(
+                    conflicts
+                      .map((item) => `${item.current?.title || item.id} changed while you were editing.`)
+                      .join(" "),
+                  );
+                }
               }}
             />
           )}
@@ -630,6 +669,7 @@ export function App() {
           actorId={actingAsId}
           onClose={() => setSelectedId(null)}
           onPatch={patchNote}
+          onReload={() => loadWorkspace().then(() => undefined)}
           onTrash={trashNote}
           onRestore={restoreNote}
           onOpen={setSelectedId}

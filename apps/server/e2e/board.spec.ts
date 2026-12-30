@@ -214,4 +214,27 @@ test.describe("Board Directory workflow", () => {
       await new Promise<void>((resolve) => hookServer.close(() => resolve()));
     }
   });
+
+  test("edits and saves a record title and body", async ({ page, baseURL }) => {
+    const origin = baseURL!;
+    await signInUi(page, origin);
+    const created = await json(origin, "/api/board", {
+      method: "POST",
+      body: JSON.stringify({
+        title: "Editable record",
+        body: "Original body",
+        kind: "note",
+      }),
+    });
+    expect(created.res.ok).toBeTruthy();
+    await page.goto("/#board");
+    await page.getByText("Editable record").click();
+    await expect(page.getByRole("dialog")).toBeVisible();
+    await page.getByRole("button", { name: "Edit" }).click();
+    await page.getByRole("dialog").locator("input").first().fill("Edited title");
+    await page.getByRole("dialog").locator("textarea").first().fill("Edited body");
+    await page.getByRole("button", { name: "Save" }).click();
+    await expect(page.getByRole("heading", { name: "Edited title" })).toBeVisible();
+    await expect(page.getByRole("dialog").getByRole("paragraph").filter({ hasText: "Edited body" })).toBeVisible();
+  });
 });

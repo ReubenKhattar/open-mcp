@@ -1026,7 +1026,7 @@ export function createBackupToolModule(manager: BackupManager): McpToolModule {
 }
 
 function requireAdminToken(ctx: { identity: { kind: string } }): void {
-  if (ctx.identity.kind !== "admin_token") {
+  if (ctx.identity.kind !== "admin") {
     throw new Error("This action requires admin.");
   }
 }

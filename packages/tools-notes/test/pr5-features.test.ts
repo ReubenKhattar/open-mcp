@@ -183,8 +183,9 @@ describe("PR5 delivery log, activity, rosters, and ergonomic tools", () => {
         upsert: true,
       });
       const group = await store.createGroup({ name: "Platform Roster" });
-      await store.addGroupMember(group.id, owner.id);
-      await store.addGroupMember(group.id, bot.id);
+      await store.addGroupMember(group.id, owner.id, group.version);
+      const afterOwner = (await store.listGroups()).find((item) => item.id === group.id)!;
+      await store.addGroupMember(group.id, bot.id, afterOwner.version);
       const roster = await store.listGroupMembers(group.id);
       expect(roster.map((m) => m.handle).sort()).toEqual(["builder-roster", "casey-roster"]);
 
@@ -202,7 +203,8 @@ describe("PR5 delivery log, activity, rosters, and ergonomic tools", () => {
       expect(createdPaths).toEqual(["/builder"]);
       expect(received.some((item) => item.path === "/casey")).toBe(false);
 
-      await store.removeGroupMember(group.id, owner.id);
+      const beforeRemove = (await store.listGroups()).find((item) => item.id === group.id)!;
+      await store.removeGroupMember(group.id, owner.id, beforeRemove.version);
       expect((await store.listGroupMembers(group.id)).map((m) => m.handle)).toEqual(["builder-roster"]);
       expect(note.groupId).toBe(group.id);
     });
@@ -214,9 +216,9 @@ describe("PR5 delivery log, activity, rosters, and ergonomic tools", () => {
     const project = await store.createProject({ name: "Ops", description: "old" });
     const module = createNotesToolModule(store);
     const byName = Object.fromEntries(module.tools.map((tool) => [tool.name, tool]));
-    expect(module.tools.length).toBe(60);
+    expect(module.tools.length).toBe(67);
 
-    const renamed = await byName.update_project.handler({ id: project.id, name: "Ops Desk", description: "new" }, { identity: { kind: "api_key", id: "k", label: "tester" } });
+    const renamed = await byName.update_project.handler({ id: project.id, name: "Ops Desk", description: "new", expected_version: project.version }, { identity: { kind: "api_key", id: "k", label: "tester" } });
     expect(renamed.text).toContain("Ops Desk");
 
     const note = await store.createNote({
@@ -226,14 +228,14 @@ describe("PR5 delivery log, activity, rosters, and ergonomic tools", () => {
       callerId: owner.id,
       actorId: owner.id,
     });
-    await byName.add_watcher.handler({ id: note.id, member: bot.handle }, { identity: { kind: "api_key", id: "k", label: "key-bot", memberId: bot.id } });
+    await byName.add_watcher.handler({ id: note.id, member: bot.handle, expected_version: note.version }, { identity: { kind: "api_key", id: "k", label: "key-bot", memberId: bot.id } });
     const watched = await store.getNoteById(note.id);
     expect(watched?.watchList).toContain(bot.id);
-    await byName.remove_watcher.handler({ id: note.id, member: bot.handle }, { identity: { kind: "api_key", id: "k", label: "key-bot", memberId: bot.id } });
+    await byName.remove_watcher.handler({ id: note.id, member: bot.handle, expected_version: watched?.version }, { identity: { kind: "api_key", id: "k", label: "key-bot", memberId: bot.id } });
     expect((await store.getNoteById(note.id))?.watchList).not.toContain(bot.id);
 
     await byName.add_comment.handler(
-      { id: note.id, comment: "Bound actor comment" },
+      { id: note.id, comment: "Bound actor comment", expected_version: (await store.getNoteById(note.id))?.version },
       { identity: { kind: "api_key", id: "k", label: "unrelated-label", memberId: bot.id } },
     );
     const activity = await store.listActivity(note.id);

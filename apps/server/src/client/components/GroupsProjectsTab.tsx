@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { FolderKanban, Plus, Send, Trash2, Users } from "lucide-react";
-import { apiFetch, type AssignmentGroup, type BoardNote, type DirectoryMember, type ProjectRecord } from "../api";
+import { apiFetch, versionHeaders, type AssignmentGroup, type BoardNote, type DirectoryMember, type ProjectRecord } from "../api";
 
 export function GroupsProjectsTab({
   groups,
@@ -78,7 +78,8 @@ export function GroupsProjectsTab({
   async function handleDeleteGroup(id: string) {
     setError("");
     try {
-      await apiFetch(`/api/groups/${id}`, { method: "DELETE" });
+      const group = groups.find((item) => item.id === id);
+      await apiFetch(`/api/groups/${id}`, { method: "DELETE", headers: versionHeaders(group?.version) });
       await onReload();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to delete group");
@@ -90,8 +91,10 @@ export function GroupsProjectsTab({
     if (!memberId) return;
     setError("");
     try {
+      const group = groups.find((item) => item.id === groupId);
       await apiFetch(`/api/groups/${groupId}/members`, {
         method: "POST",
+        headers: versionHeaders(group?.version),
         body: JSON.stringify({ memberId }),
       });
       setAddMember((prev) => ({ ...prev, [groupId]: "" }));
@@ -104,7 +107,8 @@ export function GroupsProjectsTab({
   async function handleRemoveMember(groupId: string, memberId: string) {
     setError("");
     try {
-      await apiFetch(`/api/groups/${groupId}/members/${memberId}`, { method: "DELETE" });
+      const group = groups.find((item) => item.id === groupId);
+      await apiFetch(`/api/groups/${groupId}/members/${memberId}`, { method: "DELETE", headers: versionHeaders(group?.version) });
       await onReload();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to remove group member");
@@ -148,8 +152,10 @@ export function GroupsProjectsTab({
   async function handleSaveProject(id: string) {
     setError("");
     try {
+      const current = projects.find((project) => project.id === id);
       await apiFetch(`/api/projects/${id}`, {
         method: "PATCH",
+        headers: versionHeaders(current?.version),
         body: JSON.stringify({ name: editName, description: editDesc }),
       });
       setEditingProject(null);
@@ -163,7 +169,8 @@ export function GroupsProjectsTab({
   async function handleArchiveProject(id: string) {
     setError("");
     try {
-      await apiFetch(`/api/projects/${id}/archive`, { method: "POST" });
+      const current = projects.find((project) => project.id === id);
+      await apiFetch(`/api/projects/${id}/archive`, { method: "POST", headers: versionHeaders(current?.version) });
       await onReload();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to archive project");

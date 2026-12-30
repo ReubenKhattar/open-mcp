@@ -29,7 +29,7 @@ describe("member removal unassign", () => {
       assignedToId: second.id,
     });
     await db.query("update board_notes set assigned_to_id = null, claimed_by = $2 where id = $1", [kept.id, second.name]);
-    await store.deleteMember(first.id, { revokeKeys: false });
+    await store.deleteMember(first.id, { revokeKeys: false, expectedVersion: first.version });
     const note = await store.getNoteById(kept.id);
     expect(note?.claimedBy).toBe("Alex");
   });

@@ -2,7 +2,8 @@ import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:cr
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
-import type { DbClient } from "./db.js";
+import type { DbClient, DbMigration } from "./db.js";
+import { CORE_MIGRATIONS } from "./migrations.js";
 import {
   denylistHas,
   durableWriteJson,
@@ -375,6 +376,24 @@ function snapshotIsPreSpaces(snapshot: BackupSnapshot): boolean {
   return !note || !("space_id" in note);
 }
 
+function snapshotMigrationIds(snapshot: BackupSnapshot): Set<string> | null {
+  const rows = snapshot.tables.open_mcp_migrations;
+  if (!rows) return null;
+  return new Set(rows.map((row) => String(row.id ?? "")).filter(Boolean));
+}
+
+function snapshotMissingMigration(snapshot: BackupSnapshot, id: string): boolean {
+  const backupIds = snapshotMigrationIds(snapshot);
+  if (backupIds) return !backupIds.has(id);
+  if (id === "core_0006_key_scopes") {
+    const key = snapshot.tables.mcp_keys?.[0];
+    return !key || !("access" in key);
+  }
+  if (id === "notes_0011_labels") return !snapshot.tables.labels;
+  if (id === "core_0004_admin_auth") return !snapshot.tables.admin_password && !snapshot.tables.board_settings;
+  return false;
+}
+
 async function tableExists(tx: DbClient, table: string): Promise<boolean> {
   const res = await tx.query<{ table_name: string }>(
     `select table_name from information_schema.tables
@@ -411,6 +430,57 @@ export async function restorePreservedAdminMarkers(
       `insert into board_settings (key, value, updated_at) values ('open_admin_disabled', 'true', now())
        on conflict (key) do update set value = excluded.value, updated_at = now()`,
     );
+  }
+}
+
+async function dropKeyScopeSchemaForRollback(tx: DbClient, dropAuditLog: boolean): Promise<void> {
+  if (await tableExists(tx, "labels")) await tx.query("delete from labels");
+  if (dropAuditLog && await tableExists(tx, "admin_audit_log")) await tx.query("delete from admin_audit_log");
+  await tx.query("drop table if exists labels");
+  if (dropAuditLog) await tx.query("drop table if exists admin_audit_log");
+  await tx.query("alter table if exists mcp_keys drop column if exists access");
+  await tx.query("alter table if exists mcp_keys drop column if exists project_ids");
+  await tx.query("alter table if exists mcp_keys drop column if exists label_names");
+  await tx.query("alter table if exists mcp_keys drop column if exists restriction_mode");
+  await tx.query("delete from open_mcp_migrations where id in ('core_0006_key_scopes', 'notes_0011_labels')");
+}
+
+async function rollbackMigrationsMissingFromBackup(
+  tx: DbClient,
+  snapshot: BackupSnapshot,
+  migrations: DbMigration[],
+): Promise<void> {
+  const backupIds = snapshotMigrationIds(snapshot);
+  if (backupIds) {
+    const applied = await tx.query<{ id: string }>("select id from open_mcp_migrations");
+    const appliedIds = new Set(applied.rows.map((row) => row.id));
+    const reversing = [...migrations]
+      .reverse()
+      .filter((migration) => migration.down && appliedIds.has(migration.id) && !backupIds.has(migration.id));
+    for (const migration of reversing) {
+      await tx.exec(migration.down!);
+      await tx.query("delete from open_mcp_migrations where id = $1", [migration.id]);
+    }
+  }
+  if (snapshotMissingMigration(snapshot, "notes_0011_labels")) {
+    if (await tableExists(tx, "labels")) await tx.query("delete from labels");
+    await tx.query("drop table if exists labels");
+    await tx.query("delete from open_mcp_migrations where id = $1", ["notes_0011_labels"]);
+  }
+    if (snapshotMissingMigration(snapshot, "core_0006_key_scopes")) {
+    await dropKeyScopeSchemaForRollback(tx, snapshotMissingMigration(snapshot, "core_0004_admin_auth"));
+  }
+  if (snapshotMissingMigration(snapshot, "core_0004_admin_auth")) {
+    await tx.query("drop table if exists admin_sessions");
+    await tx.query("drop table if exists admin_setup_grants");
+    await tx.query("drop table if exists admin_setup_codes");
+    await tx.query("drop table if exists admin_password");
+    if (!snapshot.tables.board_settings) await tx.query("drop table if exists board_settings");
+    await tx.query("delete from open_mcp_migrations where id in ('core_0004_admin_auth', 'core_0005_admin_sessions')");
+  }
+  if (!snapshot.tables.backup_catalog) {
+    await tx.query("drop table if exists backup_catalog");
+    await tx.query("delete from open_mcp_migrations where id = $1", ["core_0007_backup_catalog"]);
   }
 }
 
@@ -455,6 +525,16 @@ async function dropSpaceSchemaForRollback(tx: DbClient): Promise<void> {
     await tx.query(`alter table if exists ${quoteIdent(table)} drop column if exists space_id`);
   }
   await tx.query("alter table if exists board_notes drop column if exists project_id");
+  await tx.query("alter table if exists board_notes drop column if exists version");
+  await tx.query("alter table if exists directory_members drop column if exists version");
+  await tx.query("alter table if exists assignment_groups drop column if exists version");
+  await tx.query("alter table if exists projects drop column if exists version");
+  await tx.query("alter table if exists note_hooks drop column if exists version");
+  await tx.query("alter table if exists labels drop column if exists version");
+  await tx.query("alter table if exists board_notes drop column if exists due_on");
+  await tx.query("alter table if exists board_notes drop column if exists due_date_only");
+  await tx.query("alter table if exists board_notes drop column if exists sla_on");
+  await tx.query("alter table if exists board_notes drop column if exists sla_date_only");
   await tx.query("drop table if exists spaces");
   await tx.query("drop index if exists projects_space_slug_uidx");
   await tx.query("drop index if exists assignment_groups_space_slug_uidx");
@@ -813,6 +893,7 @@ export async function restoreBackup(options: {
   revokeAllRestoredKeys?: boolean;
   rollbackPreV2?: boolean;
   live?: boolean;
+  migrations?: DbMigration[];
 }): Promise<RestorePreview> {
   const preview = await previewRestore(options);
   if (options.live && !preview.schemaCompatible) {
@@ -844,6 +925,7 @@ export async function restoreBackup(options: {
   const local = readDenylist(options.stateDir);
   const installId = local?.installId || snapshot.installId;
 
+  const migrations = options.migrations ?? CORE_MIGRATIONS;
   await options.db.withTransaction(async (tx) => {
     const settingsTable = await tx.query<{ table_name: string }>(
       `select table_name from information_schema.tables
@@ -857,6 +939,7 @@ export async function restoreBackup(options: {
     const currentInstallKind = preserved.rows.find((row) => row.key === "install_kind")?.value?.trim() ?? "";
     const currentOpenAdminDisabled = preserved.rows.find((row) => row.key === "open_admin_disabled")?.value?.trim() ?? "";
     const openAdminWasDisabled = ["1", "true", "yes"].includes(currentOpenAdminDisabled.toLowerCase());
+    await rollbackMigrationsMissingFromBackup(tx, snapshot, migrations);
     if (snapshotIsPreSpaces(snapshot)) {
       await dropSpaceSchemaForRollback(tx);
     }

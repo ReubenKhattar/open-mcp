@@ -14,6 +14,7 @@ If a user handed you this repository URL and asked you to set up and host `open-
 A standalone, self-hostable Model Context Protocol (MCP) platform:
 - Exposes Board MCP tools (currently **64**) over Streamable HTTP JSON-RPC at `/mcp` (protocol `2025-03-26` and `2024-11-05`, optional SSE, CORS).
 - Supports **labeled `omcp_` Bearer API keys** (recommended for agent-to-agent & automated setups) and **OAuth 2.1 + PKCE** discovery.
+- Rotating a key creates a replacement with the same label, Space, and scopes. The rotate response includes `oldKeyStillActive: true`, the old key id and prefix, and the message "old key still active, revoke it when clients are switched". The old secret is never returned. Revoking the old key denylists it immediately.
 - Runs with **zero external database** locally via embedded PGlite, or switches to PostgreSQL automatically when `DATABASE_URL` is set.
 - Stores Board data in Spaces. The default Space is `spc_default`. Admin REST calls may send `X-Open-MCP-Space`. A missing header uses the default Space until the v2 screens land. `MCP_TOKEN` is bound to `OPEN_MCP_MCP_TOKEN_SPACE`. Admin copy is `POST /api/board/:id/copy` with `target_space_id`; the source record stays in the selected Space.
 - Works cross-platform on **Linux, macOS, and Windows**, or anywhere via **Docker**.
@@ -120,7 +121,7 @@ curl -sf -X POST http://localhost:3000/mcp \
   -H "authorization: Bearer <YOUR_OMCP_KEY>" \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}'
 
-# 3. Authenticated tools/list (should return 64 tools)
+# 3. Authenticated tools/list (should return 71 tools)
 curl -sf -X POST http://localhost:3000/mcp \
   -H "content-type: application/json" \
   -H "authorization: Bearer <YOUR_OMCP_KEY>" \
@@ -137,7 +138,7 @@ Invoke-RestMethod -Method Post -Uri "http://localhost:3000/mcp" `
   -Headers @{ "Content-Type" = "application/json"; "Authorization" = "Bearer <YOUR_OMCP_KEY>" } `
   -Body '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}'
 
-# 3. Authenticated tools/list (should return 64 tools)
+# 3. Authenticated tools/list (should return 71 tools)
 $res = Invoke-RestMethod -Method Post -Uri "http://localhost:3000/mcp" `
   -Headers @{ "Content-Type" = "application/json"; "Authorization" = "Bearer <YOUR_OMCP_KEY>" } `
   -Body '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
@@ -152,4 +153,4 @@ Configure your MCP client with:
 - **URL:** `<OPEN_MCP_BASE_URL>/mcp`
 - **Auth:** `Authorization: Bearer <YOUR_OMCP_KEY>` (or OAuth 2.1 via `/.well-known/oauth-protected-resource`)
 
-Once connected, read **[docs/SKILL.md](./docs/SKILL.md)** to learn the default Board workflow (`list_directory` -> `leave_handoff` with `assigned_to` -> webhook delivery -> `claim` -> `complete`). Do not poll for work when the bot webhook is configured and reachable. If a local runtime may be offline, verify HMAC signatures, drop duplicate `X-Open-MCP-Delivery` ids, and use `list_changes` / `GET /api/changes` as the fallback. Pass `actor` / `actor_id` so a member never receives a webhook for their own action. Assignment Groups are optional. A global firehose with no label filters still receives every record; use includes such as `for:alfred` or excludes such as `-watchdog` to narrow it. LAN HTTP stays off by default; already-stored private HTTP targets remain grandfathered until `revoke_grandfathered_lan_http` or `OPEN_MCP_REVOKE_GRANDFATHERED_LAN_HTTP=true`. HTTPS to private or loopback addresses is allowed because TLS binds identity; `OPEN_MCP_ALLOW_LAN_HTTP` only governs plain HTTP. Remove a Directory user or bot with the UI Remove button, `DELETE /api/directory/:id`, or destructive MCP `delete_directory_member` after `preview_delete_directory_member`.
+Once connected, read **[docs/SKILL.md](./docs/SKILL.md)** to learn the default Board workflow (`list_directory` -> `leave_handoff` with `assigned_to` -> webhook delivery -> `claim` -> `complete`). MCP update tools require `expected_version` from the last read. `list_directory`, `list_groups`, `list_projects`, and `list_global_webhooks` include `version`. A missing value returns JSON-RPC `-32602` `Version required.` A stale value returns JSON-RPC `-32009`; reload the record and retry. Claim by title may omit `expected_version`. REST clients send `If-Match: "<version>"` or a bare integer `If-Match: <version>`. Weak tags, `*`, lists, surrounding whitespace, and other values return 400 `invalid_if_match`. Upserting an existing Directory member through `POST /api/directory` or `create_directory_member` also requires the current version. Member, group, and webhook deletes and group roster changes require the current version on REST and MCP. Existing bots that still omit `expected_version` receive the conflict error instead of overwriting a newer write. Do not poll for work when the bot webhook is configured and reachable. If a local runtime may be offline, verify HMAC signatures, drop duplicate `X-Open-MCP-Delivery` ids, and use `list_changes` / `GET /api/changes` as the fallback. Pass `actor` / `actor_id` so a member never receives a webhook for their own action. Assignment Groups are optional. A global firehose with no label filters still receives every record; use includes such as `for:alfred` or excludes such as `-watchdog` to narrow it. LAN HTTP stays off by default; already-stored private HTTP targets remain grandfathered until `revoke_grandfathered_lan_http` or `OPEN_MCP_REVOKE_GRANDFATHERED_LAN_HTTP=true`. HTTPS to private or loopback addresses is allowed because TLS binds identity; `OPEN_MCP_ALLOW_LAN_HTTP` only governs plain HTTP. Remove a Directory user or bot with the UI Remove button, `DELETE /api/directory/:id`, or destructive MCP `delete_directory_member` after `preview_delete_directory_member`.

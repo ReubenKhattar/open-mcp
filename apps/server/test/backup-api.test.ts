@@ -468,7 +468,18 @@ describe("backup upload, preview, and restore API", () => {
     );
     expect(markers.rows.find((row) => row.key === "install_kind")?.value).toBe("upgrade");
     expect(markers.rows.find((row) => row.key === "open_admin_disabled")?.value).toBe("true");
-    const after = await instance.app.request("http://127.0.0.1:3000/api/keys");
+    await instance.close();
+    opened.pop();
+    const restarted = await createOpenMcpApp({
+      pgliteDataDir: dataDir,
+      publicUrl: "http://127.0.0.1:3000",
+      hookSecret: HOOK,
+      adminPassword: "",
+      adminToken: "",
+      insecureOpenAdmin: true,
+    });
+    opened.push(restarted);
+    const after = await restarted.app.request("http://127.0.0.1:3000/api/keys");
     expect(after.status).toBe(403);
   });
 

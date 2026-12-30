@@ -87,6 +87,7 @@ if (!file) {
 if (flag("--rollback-pre-v2")) await rollbackPreflight();
 
 const core = await import(pathToFileURL(resolve(ROOT, "packages/mcp-core/dist/index.js")).href);
+const notes = await import(pathToFileURL(resolve(ROOT, "packages/tools-notes/dist/index.js")).href);
 const envFile = readEnvFile(resolve(process.cwd(), ".env"));
 const hookKey = process.env.OPEN_MCP_HOOK_KEY || envFile.OPEN_MCP_HOOK_KEY || "";
 const databaseUrl = process.env.DATABASE_URL || envFile.DATABASE_URL || "";
@@ -129,6 +130,7 @@ try {
     keepKeysInactive: flag("--keep-keys-inactive"),
     revokeAllRestoredKeys: flag("--revoke-all-restored-keys"),
     rollbackPreV2: flag("--rollback-pre-v2"),
+    migrations: [...core.CORE_MIGRATIONS, ...notes.NOTES_MIGRATIONS],
   });
   console.log("Restore complete.");
 } finally {
