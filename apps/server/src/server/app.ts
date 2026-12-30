@@ -50,14 +50,16 @@ import {
   assertMoveAllowed,
   assertNoteVisible,
   noteVisible,
+  redactConflictPayload,
   redactNoteGraph,
   redactVisibleNotes,
   visibleNoteIds,
+  isVersionConflictError,
 } from "@open-mcp/tools-notes";
 import { AdminAuthLimiter, adminClientIp, socketRemoteAddress } from "./admin-rate-limit.js";
 import { loadConfig, type ServerConfig } from "./config.js";
 import { ChangeBus } from "./events.js";
-import { expectedVersionFrom, setEtag, storeError, versionRequired } from "./versions.js";
+import { expectedVersionFrom, setEtag, storeError, versionConflict, versionRequired } from "./versions.js";
 import {
   allowedOriginForHost,
   buildAllowedOrigins,
@@ -969,6 +971,27 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
     return true;
   }
 
+  async function redactConflictForRequest(c: { get: (key: string) => unknown }, current: unknown) {
+    const key = (c as unknown as { get: (k: string) => unknown }).get("apiKey") as Parameters<typeof keyScopeOf>[0];
+    if (!key) return current;
+    const scope = keyScopeOf(key);
+    const projects = await notesStore.listProjects(true);
+    const all = await notesStore.listAllNotes(true);
+    return redactConflictPayload(current, scope, projects, all);
+  }
+
+  async function scopedStoreError(
+    c: Parameters<typeof storeError>[0],
+    err: unknown,
+    fallback: string,
+    status: 400 | 404 = 400,
+  ) {
+    if (isVersionConflictError(err)) {
+      return versionConflict(c, await redactConflictForRequest(c, err.current));
+    }
+    return storeError(c, err, fallback, status);
+  }
+
   async function scopedNote(c: { get: (key: string) => unknown }, note: Awaited<ReturnType<NotesStore["getNoteById"]>>) {
     if (!note) return note;
     const key = (c as unknown as { get: (k: string) => unknown }).get("apiKey") as Parameters<typeof keyScopeOf>[0];
@@ -1259,7 +1282,7 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       setEtag(c, note.version);
       return c.json({ note: await scopedNote(c, note) });
     } catch (err) {
-      return storeError(c, err, "Failed to update note");
+      return scopedStoreError(c, err, "Failed to update note");
     }
   });
 
@@ -1278,7 +1301,7 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       });
       return c.json({ note: await scopedNote(c, note) });
     } catch (err) {
-      return storeError(c, err, "Not found", 404);
+      return scopedStoreError(c, err, "Not found", 404);
     }
   });
 
@@ -1297,7 +1320,7 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       });
       return c.json({ note: await scopedNote(c, note) });
     } catch (err) {
-      return storeError(c, err, "Not found", 404);
+      return scopedStoreError(c, err, "Not found", 404);
     }
   });
 
@@ -1361,9 +1384,13 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       });
       const redacted = [];
       for (const note of result.updated) redacted.push(await scopedNote(c, note));
-      return c.json({ notes: redacted, results: result.results });
+      const results = [];
+      for (const item of result.results) {
+        results.push(item.current ? { ...item, current: await redactConflictForRequest(c, item.current) } : item);
+      }
+      return c.json({ notes: redacted, results });
     } catch (err) {
-      return storeError(c, err, "Bulk update failed");
+      return scopedStoreError(c, err, "Bulk update failed");
     }
   });
 
@@ -1459,7 +1486,7 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       setEtag(c, link.version);
       return c.json({ link, version: link.version }, 201);
     } catch (err) {
-      return storeError(c, err, "Failed to link records");
+      return scopedStoreError(c, err, "Failed to link records");
     }
   });
 
@@ -1483,7 +1510,7 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       setEtag(c, result.version);
       return c.json(result);
     } catch (err) {
-      return storeError(c, err, "Failed to unlink records");
+      return scopedStoreError(c, err, "Failed to unlink records");
     }
   });
 
@@ -1524,7 +1551,7 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       });
       return c.json({ note: await scopedNote(c, note) });
     } catch (err) {
-      return storeError(c, err, "Not found", 404);
+      return scopedStoreError(c, err, "Not found", 404);
     }
   });
 
@@ -1543,7 +1570,7 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       });
       return c.json({ note: await scopedNote(c, note) });
     } catch (err) {
-      return storeError(c, err, "Failed to add comment");
+      return scopedStoreError(c, err, "Failed to add comment");
     }
   });
 
@@ -1577,7 +1604,7 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       notesStore.lastGeneratedSigningSecret = "";
       return c.json({ member, ...(signingSecret ? { signingSecret } : {}) }, 201);
     } catch (err) {
-      return storeError(c, err, "Failed to save directory member");
+      return scopedStoreError(c, err, "Failed to save directory member");
     }
   });
 
@@ -1615,7 +1642,7 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       notesStore.lastGeneratedSigningSecret = "";
       return c.json({ member, ...(signingSecret ? { signingSecret } : {}) });
     } catch (err) {
-      return storeError(c, err, "Failed to update directory member");
+      return scopedStoreError(c, err, "Failed to update directory member");
     }
   });
 
@@ -1655,7 +1682,7 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
         preview: deleted.preview,
       });
     } catch (err) {
-      return storeError(c, err, "Failed to delete directory member", 404);
+      return scopedStoreError(c, err, "Failed to delete directory member", 404);
     }
   });
 
@@ -1747,7 +1774,7 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       notesStore.lastGeneratedSigningSecret = "";
       return c.json({ group, ...(signingSecret ? { signingSecret } : {}) });
     } catch (err) {
-      return storeError(c, err, "Failed to update group");
+      return scopedStoreError(c, err, "Failed to update group");
     }
   });
 
@@ -1762,7 +1789,7 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       if (!deleted) return notFound(c);
       return c.json({ deleted });
     } catch (err) {
-      return storeError(c, err, "Failed to delete group", 404);
+      return scopedStoreError(c, err, "Failed to delete group", 404);
     }
   });
 
@@ -1795,7 +1822,7 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       setEtag(c, after.version);
       return c.json({ members, version: after.version }, after.version === before?.version ? 200 : 201);
     } catch (err) {
-      return storeError(c, err, "Failed to add group member");
+      return scopedStoreError(c, err, "Failed to add group member");
     }
   });
 
@@ -1811,7 +1838,7 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       setEtag(c, group.version);
       return c.json({ members, version: group.version });
     } catch (err) {
-      return storeError(c, err, "Failed to remove group member");
+      return scopedStoreError(c, err, "Failed to remove group member");
     }
   });
 
@@ -1862,7 +1889,7 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       if (!project) return c.json({ error: "not_found", code: "not_found" }, 404);
       return c.json({ project });
     } catch (err) {
-      return storeError(c, err, "Failed to archive project", 404);
+      return scopedStoreError(c, err, "Failed to archive project", 404);
     }
   });
 
@@ -1879,7 +1906,7 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       });
       return c.json({ project });
     } catch (err) {
-      return storeError(c, err, "Failed to update project");
+      return scopedStoreError(c, err, "Failed to update project");
     }
   });
 
@@ -2069,7 +2096,7 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       notesStore.lastGeneratedSigningSecret = "";
       return c.json({ hook, ...(signingSecret ? { signingSecret } : {}) }, 201);
     } catch (err) {
-      return storeError(c, err, "Failed to save webhook");
+      return scopedStoreError(c, err, "Failed to save webhook");
     }
   });
 
@@ -2084,7 +2111,7 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       if (!ok) return notFound(c);
       return c.json({ ok: true });
     } catch (err) {
-      return storeError(c, err, "Failed to delete webhook", 404);
+      return scopedStoreError(c, err, "Failed to delete webhook", 404);
     }
   });
 
@@ -2152,25 +2179,31 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
   app.patch("/api/labels/:name", async (c) => {
     try {
       const body = (await c.req.json()) as Record<string, unknown>;
+      const labels = await notesStore.listLabels();
+      const name = decodeURIComponent(c.req.param("name")).trim().toLowerCase();
+      if (!labels.some((item) => item.name === name)) return notFound(c);
       const expectedVersion = expectedVersionFrom(c, body);
       if (expectedVersion == null) return versionRequired(c);
-      const label = await notesStore.renameLabel(c.req.param("name"), String(body.name ?? ""), expectedVersion);
+      const label = await notesStore.renameLabel(name, String(body.name ?? ""), expectedVersion);
       setEtag(c, label.version);
       return c.json({ label });
     } catch (err) {
-      return storeError(c, err, "Failed to rename label");
+      return scopedStoreError(c, err, "Failed to rename label");
     }
   });
 
   app.delete("/api/labels/:name", async (c) => {
     try {
       const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+      const labels = await notesStore.listLabels();
+      const name = decodeURIComponent(c.req.param("name")).trim().toLowerCase();
+      if (!labels.some((item) => item.name === name)) return notFound(c);
       const expectedVersion = expectedVersionFrom(c, body);
       if (expectedVersion == null) return versionRequired(c);
-      await notesStore.deleteLabel(c.req.param("name"), expectedVersion);
+      await notesStore.deleteLabel(name, expectedVersion);
       return c.json({ ok: true });
     } catch (err) {
-      return storeError(c, err, "Failed to delete label");
+      return scopedStoreError(c, err, "Failed to delete label");
     }
   });
 

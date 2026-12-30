@@ -95,14 +95,62 @@ export function visibleNoteIds(
 
 export function redactNoteGraph(note: BoardNote, visibleIds: Set<string>, allNotes: BoardNote[] = []): BoardNote {
   const childCount = allNotes.filter((item) => item.parentId === note.id && visibleIds.has(item.id) && !item.trashedAt).length;
+  const blockedBy = note.blockedBy.filter((item) => visibleIds.has(item.id));
   return {
     ...note,
     parentId: note.parentId && visibleIds.has(note.parentId) ? note.parentId : "",
     relatedTo: note.relatedTo.filter((item) => visibleIds.has(item.id)),
-    blockedBy: note.blockedBy.filter((item) => visibleIds.has(item.id)),
+    blockedBy,
     blocking: note.blocking.filter((item) => visibleIds.has(item.id)),
     subtaskCount: allNotes.length ? childCount : note.subtaskCount,
+    openBlockerCount: blockedBy.filter((item) => item.status !== "done").length,
   };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function looksLikeNote(value: Record<string, unknown>): boolean {
+  return typeof value.id === "string" && typeof value.title === "string" && Array.isArray(value.blockedBy) && Array.isArray(value.relatedTo);
+}
+
+function looksLikeLinkedRef(value: Record<string, unknown>): boolean {
+  return typeof value.id === "string" && typeof value.title === "string" && "status" in value && "kind" in value && !Array.isArray(value.blockedBy);
+}
+
+export function redactConflictPayload(
+  value: unknown,
+  scope: KeyScope | null | undefined,
+  projects: ProjectRecord[],
+  allNotes: BoardNote[],
+): unknown {
+  if (!scope || !keyIsRestricted(scope)) return value;
+  const visibleIds = visibleNoteIds(allNotes, scope, projects);
+  const walk = (item: unknown): unknown => {
+    if (Array.isArray(item)) {
+      return item.flatMap((entry) => {
+        if (isRecord(entry) && looksLikeLinkedRef(entry) && !visibleIds.has(String(entry.id))) return [];
+        if (isRecord(entry) && typeof entry.fromId === "string" && typeof entry.toId === "string") {
+          if (!visibleIds.has(entry.fromId) || !visibleIds.has(entry.toId)) return [];
+        }
+        return [walk(entry)];
+      });
+    }
+    if (!isRecord(item)) return item;
+    if (looksLikeNote(item)) {
+      const note = item as unknown as BoardNote;
+      if (!visibleIds.has(note.id) && !noteVisible(note, scope, projects)) {
+        return { id: note.id, version: note.version };
+      }
+      return redactNoteGraph(note, visibleIds, allNotes);
+    }
+    const out: Record<string, unknown> = {};
+    for (const [key, nested] of Object.entries(item)) out[key] = walk(nested);
+    if (typeof out.parentId === "string" && out.parentId && !visibleIds.has(out.parentId)) out.parentId = "";
+    return out;
+  };
+  return walk(value);
 }
 
 export function redactVisibleNotes(

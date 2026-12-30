@@ -21,6 +21,7 @@ import {
   assertMoveAllowed,
   assertNoteVisible,
   noteVisible,
+  redactConflictPayload,
   redactNoteGraph,
   redactVisibleNotes,
   scopeFromIdentity,
@@ -2180,6 +2181,10 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     tool.handler = async (args, ctx) => {
       const scope = scopeFromIdentity(ctx.identity);
       const projects = await store.listProjects(true);
+      ctx.redactConflictCurrent = async (current) => {
+        const all = await store.listAllNotes(true);
+        return redactConflictPayload(current, scope, projects, all);
+      };
       if (tool.name === "create_note" || tool.name === "capture" || tool.name === "leave_handoff" || tool.name === "open_daily_note" || tool.name === "add_to_named_note") {
         const defaults = applyCreateDefaults(
           scope,

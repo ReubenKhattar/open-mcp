@@ -22,6 +22,7 @@ export interface McpAuthIdentity {
 export interface McpCallContext {
   identity: McpAuthIdentity;
   request?: Request;
+  redactConflictCurrent?: (current: unknown) => Promise<unknown> | unknown;
 }
 
 export interface McpRpcError {
@@ -139,7 +140,8 @@ export class McpToolRegistry {
         };
       }
       if (code === "version_conflict") {
-        const current = (err as { current?: unknown }).current ?? null;
+        const rawCurrent = (err as { current?: unknown }).current ?? null;
+        const current = ctx.redactConflictCurrent ? await ctx.redactConflictCurrent(rawCurrent) : rawCurrent;
         const currentVersion = Number(
           (err as { currentVersion?: unknown }).currentVersion ??
             (current && typeof current === "object" ? (current as { version?: unknown }).version : 0) ??
