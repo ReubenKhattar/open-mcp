@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Bot, Pencil, Plus, Send, Trash2, UserRound, Webhook } from "lucide-react";
 import {
   apiFetch,
+  versionHeaders,
   deriveHandle,
   ROUTING_EVENTS,
   type BoardSettings,
@@ -157,7 +158,8 @@ export function DirectoryTab({
         upsert: true,
       };
       if (editingId) {
-        const saved = await apiFetch<{ member: DirectoryMember; signingSecret?: string }>(`/api/directory/${editingId}`, { method: "PATCH", body: JSON.stringify(payload) });
+        const current = members.find((member) => member.id === editingId);
+        const saved = await apiFetch<{ member: DirectoryMember; signingSecret?: string }>(`/api/directory/${editingId}`, { method: "PATCH", headers: versionHeaders(current?.version), body: JSON.stringify(payload) });
         if (saved.signingSecret) setShownSecret(saved.signingSecret);
         setNotice(`Updated ${form.name}. They are selectable as Caller, Assigned To, and Watch List immediately.`);
       } else {

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ACTING_AS_KEY, apiFetch, type AppConfig, type BoardNote, type BoardPayload, type DirectoryMember } from "./api";
+import { ACTING_AS_KEY, apiFetch, versionHeaders, type AppConfig, type BoardNote, type BoardPayload, type DirectoryMember } from "./api";
 import { BoardWorkspace, EMPTY_FILTERS, type BoardFilters } from "./components/BoardWorkspace";
 import { DirectoryTab } from "./components/DirectoryTab";
 import { GroupsProjectsTab } from "./components/GroupsProjectsTab";
@@ -260,18 +260,35 @@ export function App() {
   }
 
   async function patchNote(id: string, patch: Record<string, unknown>) {
-    await apiFetch(`/api/board/${id}`, { method: "PATCH", body: JSON.stringify({ ...patch, actor_id: actingAsId || undefined }) });
-    await loadWorkspace();
+    const current = notes.find((note) => note.id === id);
+    try {
+      await apiFetch(`/api/board/${id}`, {
+        method: "PATCH",
+        headers: versionHeaders(current?.version),
+        body: JSON.stringify({ ...patch, actor_id: actingAsId || undefined }),
+      });
+      await loadWorkspace();
+    } catch (err) {
+      throw err;
+    }
   }
 
   async function trashNote(note: BoardNote) {
-    await apiFetch(`/api/board/${note.id}/trash`, { method: "POST", body: JSON.stringify({ actor_id: actingAsId || undefined }) });
+    await apiFetch(`/api/board/${note.id}/trash`, {
+      method: "POST",
+      headers: versionHeaders(note.version),
+      body: JSON.stringify({ actor_id: actingAsId || undefined }),
+    });
     setSelectedId(null);
     await loadWorkspace();
   }
 
   async function restoreNote(note: BoardNote) {
-    await apiFetch(`/api/board/${note.id}/restore`, { method: "POST", body: JSON.stringify({ actor_id: actingAsId || undefined }) });
+    await apiFetch(`/api/board/${note.id}/restore`, {
+      method: "POST",
+      headers: versionHeaders(note.version),
+      body: JSON.stringify({ actor_id: actingAsId || undefined }),
+    });
     await loadWorkspace();
   }
 
@@ -419,9 +436,12 @@ export function App() {
               onOpen={setSelectedId}
               onSelectedIds={setSelectedIds}
               onBulk={async (action) => {
+                const expected_versions = Object.fromEntries(
+                  selectedIds.map((id) => [id, notes.find((note) => note.id === id)?.version ?? 1]),
+                );
                 await apiFetch("/api/board/bulk", {
                   method: "POST",
-                  body: JSON.stringify({ ids: selectedIds, ...action, actor_id: actingAsId || undefined }),
+                  body: JSON.stringify({ ids: selectedIds, expected_versions, ...action, actor_id: actingAsId || undefined }),
                 });
                 setSelectedIds([]);
                 await loadWorkspace();

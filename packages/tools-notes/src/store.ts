@@ -77,6 +77,7 @@ import {
   isGrandfatheredLanHttpUrl,
   type WebhookUrlPolicy,
 } from "./webhook-url.js";
+import { VersionConflictError } from "./versions.js";
 
 type NoteRow = {
   id: string;
@@ -108,6 +109,7 @@ type NoteRow = {
   sla_at?: string | Date | null;
   due_escalated_at?: string | Date | null;
   sla_escalated_at?: string | Date | null;
+  version?: number | string | null;
 };
 
 type LinkRow = {
@@ -126,6 +128,7 @@ type ProjectRow = {
   archived_at: string | Date | null;
   created_at: string | Date;
   updated_at: string | Date;
+  version?: number | string | null;
 };
 
 type GroupRow = {
@@ -139,6 +142,7 @@ type GroupRow = {
   webhook_labels?: string;
   created_at: string | Date;
   updated_at: string | Date;
+  version?: number | string | null;
 };
 
 type HookRow = {
@@ -150,6 +154,7 @@ type HookRow = {
   signing_secret_enc?: string;
   webhook_labels?: string;
   updated_at: string | Date;
+  version?: number | string | null;
 };
 
 type MemberRow = {
@@ -165,6 +170,7 @@ type MemberRow = {
   webhook_events: string;
   created_at: string | Date;
   updated_at: string | Date;
+  version?: number | string | null;
 };
 
 type DeliveryRow = {
@@ -267,6 +273,7 @@ function toMember(row: MemberRow): DirectoryMember {
     webhookLabels: parseLabelFilters(row.webhook_labels ?? "[]").entries,
     webhookEvents: parseWebhookEvents(row.webhook_events),
     lanHttpGrandfathered: false,
+    version: rowVersion(row.version),
     createdAt: iso(row.created_at),
     updatedAt: iso(row.updated_at),
   };
@@ -324,6 +331,7 @@ function toNote(row: NoteRow, members: Map<string, DirectoryMember> = new Map())
     slaAt: row.sla_at ? iso(row.sla_at) : "",
     dueEscalatedAt: row.due_escalated_at ? iso(row.due_escalated_at) : "",
     slaEscalatedAt: row.sla_escalated_at ? iso(row.sla_escalated_at) : "",
+    version: rowVersion(row.version),
     blockedBy: [],
     blocking: [],
     relatedTo: [],
@@ -354,6 +362,7 @@ function toProject(row: ProjectRow): ProjectRecord {
     slug: row.slug,
     description: row.description ?? "",
     archivedAt: row.archived_at ? iso(row.archived_at) : null,
+    version: rowVersion(row.version),
     createdAt: iso(row.created_at),
     updatedAt: iso(row.updated_at),
   };
@@ -371,6 +380,7 @@ function toGroup(row: GroupRow, members: MemberSummary[] = []): AssignmentGroup 
     webhookLabels: parseLabelFilters(row.webhook_labels ?? "[]").entries,
     lanHttpGrandfathered: false,
     members,
+    version: rowVersion(row.version),
     createdAt: iso(row.created_at),
     updatedAt: iso(row.updated_at),
   };
@@ -472,6 +482,7 @@ function toHook(row: HookRow): NoteHookRecord {
     hasSigningSecret: Boolean(row.signing_secret_enc),
     webhookLabels: parseLabelFilters(row.webhook_labels ?? "[]").entries,
     lanHttpGrandfathered: false,
+    version: rowVersion(row.version),
     updatedAt: iso(row.updated_at),
   };
 }
@@ -561,6 +572,12 @@ export interface NotePatchInput extends MutationActorInput {
   slaAt?: string | null;
   blockedBy?: string[];
   relatedTo?: string[];
+  expectedVersion?: number;
+}
+
+export function rowVersion(value: unknown): number {
+  const parsed = Number(value ?? 1);
+  return Number.isInteger(parsed) && parsed >= 1 ? parsed : 1;
 }
 
 export class NotesStore {
@@ -882,6 +899,7 @@ export class NotesStore {
       generateSigningSecret?: boolean;
       webhookLabels?: string[] | string;
       webhookEvents?: string[] | string;
+      expectedVersion?: number;
     },
   ): Promise<DirectoryMember> {
     const existingRow = await this.db.query<MemberRow>(
@@ -947,11 +965,18 @@ export class NotesStore {
       `update directory_members
        set name = $2, handle = $3, kind = $4, role = $5, webhook_url = $6,
            webhook_secret_encrypted = $7, webhook_signing_secret_encrypted = $8,
-           webhook_labels = $9, webhook_events = $10, updated_at = now()
+           webhook_labels = $9, webhook_events = $10, updated_at = now(),
+           version = version + 1
        where id = $1
+         and ($11::int is null or version = $11)
        returning *`,
-      [existing.id, nextName, nextHandle, nextKind, nextRole, nextUrl, nextSecret, nextSigning, nextLabels, nextEvents],
+      [existing.id, nextName, nextHandle, nextKind, nextRole, nextUrl, nextSecret, nextSigning, nextLabels, nextEvents, input.expectedVersion ?? null],
     );
+    if (!res.rows[0]) {
+      const current = await this.findMember(existing.id);
+      if (!current) throw new Error(`Directory member not found: ${idOrHandle}`);
+      throw new VersionConflictError(current, current.version);
+    }
     if (generated) this.lastGeneratedSigningSecret = generated;
     const member = await this.flagMember(toMember(res.rows[0]));
     this.emitChange("directory", member.id);
@@ -1006,7 +1031,8 @@ export class NotesStore {
         `update board_notes
             set assigned_to_id = '',
                 claimed_by = '',
-                updated_at = now()
+                updated_at = now(),
+                version = version + 1
           where assigned_to_id = $1
              or claimed_by = $2
              or ($3::boolean and claimed_by = $4)`,
@@ -1014,7 +1040,7 @@ export class NotesStore {
       );
       for (const note of watched.rows) {
         const next = parseWatchList(note.watch_list).filter((id) => id !== existing.id);
-        await tx.query("update board_notes set watch_list = $2, updated_at = now() where id = $1", [
+        await tx.query("update board_notes set watch_list = $2, updated_at = now(), version = version + 1 where id = $1", [
           note.id,
           serializeWatchList(next),
         ]);
@@ -1320,7 +1346,7 @@ export class NotesStore {
 
   async updateProject(
     idOrName: string,
-    input: { name?: string; description?: string },
+    input: { name?: string; description?: string; expectedVersion?: number },
   ): Promise<ProjectRecord> {
     const trimmed = idOrName.trim();
     if (!trimmed) throw new Error("Project id is required");
@@ -1345,16 +1371,23 @@ export class NotesStore {
 
     const res = await this.db.query<ProjectRow>(
       `update projects
-       set name = $2, slug = $3, description = $4, updated_at = now()
+       set name = $2, slug = $3, description = $4, updated_at = now(), version = version + 1
        where id = $1
+         and ($5::int is null or version = $5)
        returning *`,
-      [existing.id, nextName, nextSlug, nextDesc],
+      [existing.id, nextName, nextSlug, nextDesc, input.expectedVersion ?? null],
     );
+    if (!res.rows[0]) {
+      const current = await this.db.query<ProjectRow>("select * from projects where id = $1 limit 1", [existing.id]);
+      if (!current.rows[0]) throw new Error(`Project not found: ${idOrName}`);
+      const project = toProject(current.rows[0]);
+      throw new VersionConflictError(project, project.version);
+    }
     if (existing.name !== nextName) {
-      await this.db.query("update board_notes set project = $2, updated_at = now() where lower(project) = lower($1)", [
-        existing.name,
-        nextName,
-      ]);
+      await this.db.query(
+        "update board_notes set project = $2, updated_at = now(), version = version + 1 where lower(project) = lower($1)",
+        [existing.name, nextName],
+      );
     }
     const project = toProject(res.rows[0]);
     this.emitChange("projects", project.id);
@@ -1368,7 +1401,7 @@ export class NotesStore {
     const slug = slugify(trimmed);
     const res = await this.db.query<ProjectRow>(
       `update projects
-       set archived_at = now(), updated_at = now()
+       set archived_at = now(), updated_at = now(), version = version + 1
        where (id = $1 or slug = $2 or lower(name) = lower($1)) and archived_at is null
        returning *`,
       [trimmed, slug],
@@ -1565,6 +1598,7 @@ export class NotesStore {
       webhookSigningSecret?: string | null;
       generateSigningSecret?: boolean;
       webhookLabels?: string[] | string;
+      expectedVersion?: number;
     },
   ): Promise<AssignmentGroup> {
     const existing = await this.findGroup(idOrName);
@@ -1611,11 +1645,18 @@ export class NotesStore {
     const res = await this.db.query<GroupRow>(
       `update assignment_groups
        set name = $2, slug = $3, description = $4, webhook_url = $5, webhook_bearer_enc = $6,
-           webhook_signing_secret_enc = $7, webhook_labels = $8, updated_at = now()
+           webhook_signing_secret_enc = $7, webhook_labels = $8, updated_at = now(),
+           version = version + 1
        where id = $1
+         and ($9::int is null or version = $9)
        returning *`,
-      [existing.id, nextName, nextSlug, nextDesc, nextUrl, nextBearerEnc, nextSigning, nextLabels],
+      [existing.id, nextName, nextSlug, nextDesc, nextUrl, nextBearerEnc, nextSigning, nextLabels, input.expectedVersion ?? null],
     );
+    if (!res.rows[0]) {
+      const current = await this.findGroup(existing.id);
+      if (!current) throw new Error(`Assignment group not found: ${idOrName}`);
+      throw new VersionConflictError(await this.flagGroup(toGroup(current)), rowVersion(current.version));
+    }
     const group = await this.flagGroup(toGroup(res.rows[0]));
     this.emitChange("groups", group.id);
     return group;
@@ -1626,7 +1667,7 @@ export class NotesStore {
     if (!existing) return null;
     await this.db.query("delete from assignment_groups where id = $1", [existing.id]);
     await this.db.query("delete from group_members where group_id = $1", [existing.id]);
-    await this.db.query("update board_notes set group_id = '' where group_id = $1", [existing.id]);
+    await this.db.query("update board_notes set group_id = '', updated_at = now(), version = version + 1 where group_id = $1", [existing.id]);
     this.emitChange("groups", existing.id);
     this.emitChange("board");
     return toGroup(existing);
@@ -1672,6 +1713,7 @@ export class NotesStore {
     generateSigningSecret?: boolean;
     webhookLabels?: string[] | string;
     environment?: "preview" | "production" | "all";
+    expectedVersion?: number;
   }): Promise<NoteHookRecord> {
     const name = input.name.trim().slice(0, 80);
     if (!name) throw new Error("Webhook name is required");
@@ -1698,10 +1740,19 @@ export class NotesStore {
       const labels = input.webhookLabels !== undefined ? serializeLabelFilters(input.webhookLabels, { strict: true }) : row.webhook_labels ?? "[]";
       const res = await this.db.query<HookRow>(
         `update note_hooks set name = $2, url = $3, bearer_enc = $4, environment = $5,
-                signing_secret_enc = $6, webhook_labels = $7, updated_at = now()
-         where id = $1 returning *`,
-        [input.id, name, url, bearerEnc, environment, signingEnc, labels],
+                signing_secret_enc = $6, webhook_labels = $7, updated_at = now(),
+                version = version + 1
+         where id = $1
+           and ($8::int is null or version = $8)
+         returning *`,
+        [input.id, name, url, bearerEnc, environment, signingEnc, labels, input.expectedVersion ?? null],
       );
+      if (!res.rows[0]) {
+        const current = await this.db.query<HookRow>("select * from note_hooks where id = $1", [input.id]);
+        if (!current.rows[0]) throw new Error("Webhook not found");
+        const hook = await this.flagHook(toHook(current.rows[0]));
+        throw new VersionConflictError(hook, hook.version);
+      }
       if (signingPlain) this.lastGeneratedSigningSecret = signingPlain;
       return this.flagHook(toHook(res.rows[0]));
     }
@@ -2128,12 +2179,12 @@ export class NotesStore {
     });
     if (input.blockedBy?.length) {
       for (const blocker of input.blockedBy) {
-        await this.linkRecords(note.id, blocker, "blocked_by", input);
+        await this.linkRecords(note.id, blocker, "blocked_by", { ...input, bumpVersion: false });
       }
     }
     if (input.relatedTo?.length) {
       for (const related of input.relatedTo) {
-        await this.linkRecords(note.id, related, "related_to", input);
+        await this.linkRecords(note.id, related, "related_to", { ...input, bumpVersion: false });
       }
     }
     note = (await this.getNoteById(note.id)) ?? note;
@@ -2212,8 +2263,10 @@ export class NotesStore {
            parent_id = $20, due_at = $21, sla_at = $22,
            due_escalated_at = case when $23 then null else due_escalated_at end,
            sla_escalated_at = case when $24 then null else sla_escalated_at end,
-           updated_at = now()
+           updated_at = now(),
+           version = version + 1
        where id = $1
+         and ($25::int is null or version = $25)
        returning *`,
       [
         id,
@@ -2240,8 +2293,14 @@ export class NotesStore {
         slaAt,
         dueChanged,
         slaChanged,
+        patch.expectedVersion ?? null,
       ],
     );
+    if (!res.rows[0]) {
+      const current = await this.getNoteById(id);
+      if (!current) throw new Error(`Note not found: ${id}`);
+      throw new VersionConflictError(current, current.version);
+    }
     let note = await this.hydrate(res.rows[0]);
 
     const assignedChanged = note.assignedToId !== existing.assignedToId;
@@ -2342,7 +2401,7 @@ export class NotesStore {
     return note;
   }
 
-  async appendToNote(id: string, text: string, actor?: MutationActorInput): Promise<BoardNote> {
+  async appendToNote(id: string, text: string, actor?: MutationActorInput & { expectedVersion?: number }): Promise<BoardNote> {
     const existing = await this.getNoteById(id);
     if (!existing) throw new Error(`Note not found: ${id}`);
     const addition = text.trim();
@@ -2372,12 +2431,20 @@ export class NotesStore {
     return { note, created: true };
   }
 
-  async trashNote(id: string, actorInput?: MutationActorInput): Promise<BoardNote> {
+  async trashNote(id: string, actorInput?: MutationActorInput & { expectedVersion?: number }): Promise<BoardNote> {
     const res = await this.db.query<NoteRow>(
-      "update board_notes set trashed_at = now(), updated_at = now() where id = $1 returning *",
-      [id],
+      `update board_notes
+          set trashed_at = now(), updated_at = now(), version = version + 1
+        where id = $1
+          and ($2::int is null or version = $2)
+        returning *`,
+      [id, actorInput?.expectedVersion ?? null],
     );
-    if (!res.rows[0]) throw new Error(`Note not found: ${id}`);
+    if (!res.rows[0]) {
+      const current = await this.getNoteById(id);
+      if (!current) throw new Error(`Note not found: ${id}`);
+      throw new VersionConflictError(current, current.version);
+    }
     const note = await this.hydrate(res.rows[0]);
     const actor = actorInput ? await this.resolveActor(actorInput) : null;
     await this.recordActivity({
@@ -2392,12 +2459,20 @@ export class NotesStore {
     return note;
   }
 
-  async restoreNote(id: string, actorInput?: MutationActorInput): Promise<BoardNote> {
+  async restoreNote(id: string, actorInput?: MutationActorInput & { expectedVersion?: number }): Promise<BoardNote> {
     const res = await this.db.query<NoteRow>(
-      "update board_notes set trashed_at = null, updated_at = now() where id = $1 returning *",
-      [id],
+      `update board_notes
+          set trashed_at = null, updated_at = now(), version = version + 1
+        where id = $1
+          and ($2::int is null or version = $2)
+        returning *`,
+      [id, actorInput?.expectedVersion ?? null],
     );
-    if (!res.rows[0]) throw new Error(`Note not found: ${id}`);
+    if (!res.rows[0]) {
+      const current = await this.getNoteById(id);
+      if (!current) throw new Error(`Note not found: ${id}`);
+      throw new VersionConflictError(current, current.version);
+    }
     const note = await this.hydrate(res.rows[0]);
     const actor = actorInput ? await this.resolveActor(actorInput) : null;
     await this.recordActivity({
@@ -2412,7 +2487,72 @@ export class NotesStore {
     return note;
   }
 
-  async addWatcher(id: string, memberIdOrHandle: string, actor?: MutationActorInput): Promise<BoardNote> {
+  async claimNote(
+    id: string,
+    input: MutationActorInput & { expectedVersion?: number; assignedTo?: string; assignedToId?: string; claimedBy?: string } = {},
+  ): Promise<BoardNote> {
+    const existing = await this.getNoteById(id);
+    if (!existing) throw new Error(`Note not found: ${id}`);
+    if (input.expectedVersion != null && input.expectedVersion !== existing.version) {
+      throw new VersionConflictError(existing, existing.version);
+    }
+    const actor = await this.resolveActor(input);
+    const claimer = (input.claimedBy || input.actor || actor?.name || actor?.handle || "agent").trim().slice(0, 80);
+    const actorId = actor?.id ?? "";
+    const assignedToId =
+      input.assignedToId !== undefined
+        ? String(input.assignedToId ?? "")
+        : input.assignedTo
+          ? await this.resolveMemberId(input.assignedTo)
+          : actorId;
+    const sameActor =
+      existing.status !== "done" &&
+      ((existing.claimedBy && (existing.claimedBy === claimer || existing.claimedBy === actor?.handle)) ||
+        (actorId && existing.assignedToId === actorId && (existing.status === "claimed" || Boolean(existing.claimedBy))));
+    if (sameActor) return existing;
+
+    const res = await this.db.query<NoteRow>(
+      `update board_notes
+          set status = 'claimed',
+              claimed_by = $2,
+              assigned_to_id = case when $3 <> '' then $3 else assigned_to_id end,
+              updated_at = now(),
+              version = version + 1
+        where id = $1
+          and trashed_at is null
+          and status <> 'done'
+          and (coalesce(claimed_by, '') = '' or claimed_by = $2 or ($4 <> '' and assigned_to_id = $4))
+          and ($5::int is null or version = $5)
+        returning *`,
+      [id, claimer, assignedToId, actorId, input.expectedVersion ?? null],
+    );
+    if (!res.rows[0]) {
+      const current = await this.getNoteById(id);
+      if (!current) throw new Error(`Note not found: ${id}`);
+      throw new VersionConflictError(current, current.version);
+    }
+    let note = await this.hydrate(res.rows[0]);
+    await this.recordActivity({
+      recordId: note.id,
+      kind: "status_changed",
+      actor,
+      summary: `Claimed by ${claimer}`,
+      metadata: { status: note.status, claimed_by: note.claimedBy, assigned_to_id: note.assignedToId },
+    });
+    this.fireRouting({
+      event: existing.assignedToId && existing.assignedToId !== note.assignedToId ? "reassigned" : "assigned",
+      note,
+      actor,
+      noticeEvent: "updated",
+    });
+    await this.recordChange(note, "updated");
+    this.emitChange("board", note.id);
+    this.emitChange("record_updated", note.id);
+    note = (await this.getNoteById(note.id)) ?? note;
+    return note;
+  }
+
+  async addWatcher(id: string, memberIdOrHandle: string, actor?: MutationActorInput & { expectedVersion?: number }): Promise<BoardNote> {
     const existing = await this.getNoteById(id);
     if (!existing) throw new Error(`Note not found: ${id}`);
     const member = await this.findMember(memberIdOrHandle);
@@ -2421,7 +2561,7 @@ export class NotesStore {
     return this.updateNote(id, { watchList: [...existing.watchList, member.id], ...actor });
   }
 
-  async removeWatcher(id: string, memberIdOrHandle: string, actor?: MutationActorInput): Promise<BoardNote> {
+  async removeWatcher(id: string, memberIdOrHandle: string, actor?: MutationActorInput & { expectedVersion?: number }): Promise<BoardNote> {
     const existing = await this.getNoteById(id);
     if (!existing) throw new Error(`Note not found: ${id}`);
     const member = await this.findMember(memberIdOrHandle);
@@ -3161,14 +3301,21 @@ export class NotesStore {
         trashedAt: n.trashedAt || undefined,
         createdAt: n.createdAt,
         updatedAt: n.updatedAt,
+        version: n.version,
       })),
     };
   }
 
-  async importBoard(notesInput: Record<string, unknown>[]): Promise<{ imported: number; updated: number; skipped: number }> {
+  async importBoard(notesInput: Record<string, unknown>[]): Promise<{
+    imported: number;
+    updated: number;
+    skipped: number;
+    conflicts: { id: string; current: BoardNote; incoming: Record<string, unknown> }[];
+  }> {
     let imported = 0;
     let updated = 0;
     let skipped = 0;
+    const conflicts: { id: string; current: BoardNote; incoming: Record<string, unknown> }[] = [];
 
     for (const raw of notesInput) {
       if (!raw || typeof raw !== "object") {
@@ -3206,9 +3353,35 @@ export class NotesStore {
       const updatedRaw = String(raw.updatedAt ?? raw.updated_at ?? "").trim();
       const updatedAt = updatedRaw && !Number.isNaN(Date.parse(updatedRaw)) ? new Date(updatedRaw).toISOString() : createdAt;
 
+      const incomingVersion = Number(raw.version ?? 1);
+      const version = Number.isInteger(incomingVersion) && incomingVersion >= 1 ? incomingVersion : 1;
       const existing = await this.getNoteById(id);
       if (existing) {
-        if (Date.parse(existing.updatedAt) >= Date.parse(updatedAt)) {
+        const sameContent =
+          existing.title === title &&
+          existing.body === body &&
+          existing.project === project &&
+          existing.folder === folder &&
+          existing.source === source &&
+          existing.tags.join(",") === tags.join(",") &&
+          existing.kind === kind &&
+          existing.audience === audience &&
+          existing.status === status &&
+          existing.priority === priority &&
+          existing.claimedBy === claimedBy &&
+          existing.callerId === callerId &&
+          existing.assignedToId === assignedToId &&
+          serializeWatchList(existing.watchList) === watchList &&
+          existing.groupId === group.id &&
+          existing.pinned === pinned &&
+          (existing.dailyOn || "") === (dailyOn || "") &&
+          (existing.trashedAt || "") === (trashedAt || "");
+        if (version < existing.version || (version === existing.version && sameContent)) {
+          skipped++;
+          continue;
+        }
+        if (version === existing.version && !sameContent) {
+          conflicts.push({ id, current: existing, incoming: raw });
           skipped++;
           continue;
         }
@@ -3217,24 +3390,24 @@ export class NotesStore {
            set title = $2, body = $3, project = $4, folder = $5, source = $6, tags = $7,
                kind = $8, audience = $9, status = $10, priority = $11, claimed_by = $12, pinned = $13,
                daily_on = $14, trashed_at = $15, updated_at = $16, caller_id = $17, assigned_to_id = $18,
-               watch_list = $19, group_id = $20
+               watch_list = $19, group_id = $20, version = $21
            where id = $1`,
-          [id, title, body, project, folder, source, tags.join(","), kind, audience, status, priority, claimedBy, pinned, dailyOn, trashedAt, updatedAt, callerId, assignedToId, watchList, group.id],
+          [id, title, body, project, folder, source, tags.join(","), kind, audience, status, priority, claimedBy, pinned, dailyOn, trashedAt, updatedAt, callerId, assignedToId, watchList, group.id, version],
         );
         updated++;
       } else {
         await this.db.query(
           `insert into board_notes
-             (id, title, body, project, folder, source, tags, kind, audience, status, priority, claimed_by, pinned, daily_on, trashed_at, created_at, updated_at, caller_id, assigned_to_id, watch_list, group_id)
-           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)`,
-          [id, title, body, project, folder, source, tags.join(","), kind, audience, status, priority, claimedBy, pinned, dailyOn, trashedAt, createdAt, updatedAt, callerId, assignedToId, watchList, group.id],
+             (id, title, body, project, folder, source, tags, kind, audience, status, priority, claimed_by, pinned, daily_on, trashed_at, created_at, updated_at, caller_id, assigned_to_id, watch_list, group_id, version)
+           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)`,
+          [id, title, body, project, folder, source, tags.join(","), kind, audience, status, priority, claimedBy, pinned, dailyOn, trashedAt, createdAt, updatedAt, callerId, assignedToId, watchList, group.id, version],
         );
         imported++;
       }
     }
 
     if (imported || updated) this.emitChange("board");
-    return { imported, updated, skipped };
+    return { imported, updated, skipped, conflicts };
   }
 
   async listSubtasks(parentId: string): Promise<BoardNote[]> {
@@ -3283,10 +3456,13 @@ export class NotesStore {
     fromIdOrName: string,
     toIdOrName: string,
     kind: RecordLinkKind | string,
-    actor?: MutationActorInput,
+    actor?: MutationActorInput & { expectedVersion?: number; bumpVersion?: boolean },
   ): Promise<RecordLink> {
     const from = await this.resolveRecord(fromIdOrName);
     const to = await this.resolveRecord(toIdOrName);
+    if (actor?.expectedVersion != null && actor.expectedVersion !== from.version) {
+      throw new VersionConflictError(from, from.version);
+    }
     const linkKind: RecordLinkKind = kind === "related_to" ? "related_to" : "blocked_by";
     if (from.id === to.id) throw new Error("A record cannot link to itself");
     if (linkKind === "blocked_by") {
@@ -3331,6 +3507,10 @@ export class NotesStore {
         metadata: { to_id: from.id, kind: linkKind },
       });
     }
+    if (actor?.bumpVersion !== false) {
+      await this.bumpNoteVersion(from.id, actor?.expectedVersion);
+      if (linkKind === "related_to") await this.bumpNoteVersion(to.id);
+    }
     this.emitChange("board", from.id);
     this.emitChange("record_updated", from.id);
     this.emitChange("record_updated", to.id);
@@ -3341,10 +3521,13 @@ export class NotesStore {
     fromIdOrName: string,
     toIdOrName: string,
     kind: RecordLinkKind | string,
-    actor?: MutationActorInput,
+    actor?: MutationActorInput & { expectedVersion?: number; bumpVersion?: boolean },
   ): Promise<{ removed: boolean }> {
     const from = await this.resolveRecord(fromIdOrName);
     const to = await this.resolveRecord(toIdOrName);
+    if (actor?.expectedVersion != null && actor.expectedVersion !== from.version) {
+      throw new VersionConflictError(from, from.version);
+    }
     const linkKind: RecordLinkKind = kind === "related_to" ? "related_to" : "blocked_by";
     const res = await this.db.query(
       `delete from record_links
@@ -3364,10 +3547,28 @@ export class NotesStore {
             : `Removed related record "${to.title || "Untitled"}"`,
         metadata: { to_id: to.id, kind: linkKind },
       });
+      if (actor?.bumpVersion !== false) await this.bumpNoteVersion(from.id, actor?.expectedVersion);
       this.emitChange("board", from.id);
       this.emitChange("record_updated", from.id);
     }
     return { removed };
+  }
+
+  private async bumpNoteVersion(id: string, expectedVersion?: number): Promise<BoardNote> {
+    const res = await this.db.query<NoteRow>(
+      `update board_notes
+          set version = version + 1, updated_at = now()
+        where id = $1
+          and ($2::int is null or version = $2)
+        returning *`,
+      [id, expectedVersion ?? null],
+    );
+    if (!res.rows[0]) {
+      const current = await this.getNoteById(id);
+      if (!current) throw new Error(`Note not found: ${id}`);
+      throw new VersionConflictError(current, current.version);
+    }
+    return this.hydrate(res.rows[0]);
   }
 
   async bulkUpdate(
@@ -3376,24 +3577,54 @@ export class NotesStore {
       assignedToId?: string;
       status?: string;
       archive?: boolean;
+      expectedVersions?: Record<string, number>;
     } & MutationActorInput,
   ): Promise<BoardNote[]> {
+    const result = await this.bulkUpdateDetailed(ids, patch);
+    return result.updated;
+  }
+
+  async bulkUpdateDetailed(
+    ids: string[],
+    patch: {
+      assignedToId?: string;
+      status?: string;
+      archive?: boolean;
+      expectedVersions?: Record<string, number>;
+    } & MutationActorInput,
+  ): Promise<{ updated: BoardNote[]; results: { id: string; status: "updated" | "conflict"; current?: BoardNote }[] }> {
     const unique = [...new Set(ids.map((id) => id.trim()).filter(Boolean))];
     if (unique.length === 0) throw new Error("At least one record id is required");
-    const out: BoardNote[] = [];
-    for (const id of unique) {
-      if (patch.archive) {
-        out.push(await this.trashNote(id, patch));
-        continue;
+    const updated: BoardNote[] = [];
+    const results: { id: string; status: "updated" | "conflict"; current?: BoardNote }[] = [];
+    await this.db.withTransaction(async () => {
+      for (const id of unique) {
+        const expectedVersion = patch.expectedVersions?.[id];
+        try {
+          if (patch.archive) {
+            const note = await this.trashNote(id, { ...patch, expectedVersion });
+            updated.push(note);
+            results.push({ id, status: "updated" });
+            continue;
+          }
+          const next: NotePatchInput = { ...patch, expectedVersion };
+          if (patch.status === "claimed" || patch.status === "in_progress") {
+            next.status = "claimed";
+            if (!next.claimedBy) next.claimedBy = "web-ui";
+          }
+          const note = await this.updateNote(id, next);
+          updated.push(note);
+          results.push({ id, status: "updated" });
+        } catch (err) {
+          if (err instanceof VersionConflictError) {
+            results.push({ id, status: "conflict", current: err.current as BoardNote });
+            continue;
+          }
+          throw err;
+        }
       }
-      const next: NotePatchInput = { ...patch };
-      if (patch.status === "claimed" || patch.status === "in_progress") {
-        next.status = "claimed";
-        if (!next.claimedBy) next.claimedBy = "web-ui";
-      }
-      out.push(await this.updateNote(id, next));
-    }
-    return out;
+    });
+    return { updated, results };
   }
 
   async sweepOverdue(now = new Date()): Promise<{ due: number; sla: number; recordIds: string[] }> {
@@ -3406,14 +3637,14 @@ export class NotesStore {
       const slaHit = isSlaBreached(note, now.getTime()) && !note.slaEscalatedAt;
       if (!dueHit && !slaHit) continue;
       if (dueHit) {
-        await this.db.query("update board_notes set due_escalated_at = $2, updated_at = now() where id = $1", [
+        await this.db.query("update board_notes set due_escalated_at = $2, updated_at = now(), version = version + 1 where id = $1", [
           note.id,
           now.toISOString(),
         ]);
         due += 1;
       }
       if (slaHit) {
-        await this.db.query("update board_notes set sla_escalated_at = $2, updated_at = now() where id = $1", [
+        await this.db.query("update board_notes set sla_escalated_at = $2, updated_at = now(), version = version + 1 where id = $1", [
           note.id,
           now.toISOString(),
         ]);
@@ -3508,10 +3739,10 @@ export class NotesStore {
     }
     for (const row of current.rows) {
       const other = row.from_id === recordId ? row.to_id : row.from_id;
-      if (!wanted.has(other)) await this.unlinkRecords(recordId, other, kind, actor);
+      if (!wanted.has(other)) await this.unlinkRecords(recordId, other, kind, { ...actor, bumpVersion: false });
     }
     for (const target of wanted) {
-      await this.linkRecords(recordId, target, kind, actor);
+      await this.linkRecords(recordId, target, kind, { ...actor, bumpVersion: false });
     }
   }
 

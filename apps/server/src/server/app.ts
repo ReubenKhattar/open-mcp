@@ -32,6 +32,7 @@ import {
 import { AdminAuthLimiter, adminClientIp } from "./admin-rate-limit.js";
 import { loadConfig, type ServerConfig } from "./config.js";
 import { ChangeBus } from "./events.js";
+import { expectedVersionFrom, setEtag, storeError, versionRequired } from "./versions.js";
 
 export interface OpenMcpAppInstance {
   app: Hono;
@@ -560,7 +561,22 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
     try {
       const id = c.req.param("id");
       const body = (await c.req.json()) as Record<string, unknown>;
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
+      if (body.status === "in_progress" || body.status === "claimed") {
+        const claimed = await notesStore.claimNote(id, {
+          expectedVersion,
+          claimedBy: body.claimedBy ? String(body.claimedBy) : undefined,
+          assignedToId: body.assignedToId ? String(body.assignedToId) : body.assigned_to_id ? String(body.assigned_to_id) : undefined,
+          actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
+          actor: body.actor ? String(body.actor) : undefined,
+        });
+        const extraKeys = Object.keys(body).filter((key) => !["status", "claimedBy", "assignedToId", "assigned_to_id", "actorId", "actor_id", "actor", "actorHandle", "actor_handle", "version", "expected_version", "expectedVersion"].includes(key));
+        if (extraKeys.length === 0) return c.json({ note: claimed });
+        body.version = claimed.version;
+      }
       const note = await notesStore.updateNote(id, {
+        expectedVersion: body.status === "in_progress" || body.status === "claimed" ? Number(body.version) : expectedVersion,
         ...(body.title !== undefined ? { title: String(body.title) } : {}),
         ...(body.body !== undefined ? { body: String(body.body) } : {}),
         ...(body.project !== undefined ? { project: String(body.project) } : {}),
@@ -623,33 +639,39 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       });
       return c.json({ note });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Failed to update note" }, 400);
+      return storeError(c, err, "Failed to update note");
     }
   });
 
   app.post("/api/board/:id/trash", async (c) => {
     try {
       const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
       const note = await notesStore.trashNote(c.req.param("id"), {
+        expectedVersion,
         actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
         actor: body.actor ? String(body.actor) : undefined,
       });
       return c.json({ note });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Not found" }, 404);
+      return storeError(c, err, "Not found", 404);
     }
   });
 
   app.post("/api/board/:id/restore", async (c) => {
     try {
       const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
       const note = await notesStore.restoreNote(c.req.param("id"), {
+        expectedVersion,
         actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
         actor: body.actor ? String(body.actor) : undefined,
       });
       return c.json({ note });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Not found" }, 404);
+      return storeError(c, err, "Not found", 404);
     }
   });
 
@@ -672,16 +694,30 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
     try {
       const body = (await c.req.json()) as Record<string, unknown>;
       const ids = Array.isArray(body.ids) ? body.ids.map(String) : [];
-      const notes = await notesStore.bulkUpdate(ids, {
+      const rawVersions =
+        body.expected_versions && typeof body.expected_versions === "object" && !Array.isArray(body.expected_versions)
+          ? (body.expected_versions as Record<string, unknown>)
+          : body.expectedVersions && typeof body.expectedVersions === "object" && !Array.isArray(body.expectedVersions)
+            ? (body.expectedVersions as Record<string, unknown>)
+            : null;
+      if (!rawVersions) return versionRequired(c);
+      const expectedVersions: Record<string, number> = {};
+      for (const id of ids) {
+        const version = Number(rawVersions[id]);
+        if (!Number.isInteger(version) || version < 1) return versionRequired(c);
+        expectedVersions[id] = version;
+      }
+      const result = await notesStore.bulkUpdateDetailed(ids, {
         assignedToId: body.assignedToId !== undefined ? String(body.assignedToId ?? "") : body.assigned_to_id !== undefined ? String(body.assigned_to_id ?? "") : undefined,
         status: body.status ? String(body.status) : undefined,
         archive: Boolean(body.archive),
+        expectedVersions,
         actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
         actor: body.actor ? String(body.actor) : undefined,
       });
-      return c.json({ notes });
+      return c.json({ notes: result.updated, results: result.results });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Bulk update failed" }, 400);
+      return storeError(c, err, "Bulk update failed");
     }
   });
 
@@ -722,49 +758,59 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
   app.post("/api/board/:id/links", async (c) => {
     try {
       const body = (await c.req.json()) as Record<string, unknown>;
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
       const link = await notesStore.linkRecords(
         c.req.param("id"),
         String(body.toId ?? body.to_id ?? body.target ?? ""),
         String(body.kind ?? "blocked_by"),
         {
+          expectedVersion,
           actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
           actor: body.actor ? String(body.actor) : undefined,
         },
       );
       return c.json({ link }, 201);
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Failed to link records" }, 400);
+      return storeError(c, err, "Failed to link records");
     }
   });
 
   app.post("/api/board/:id/unlink", async (c) => {
     try {
       const body = (await c.req.json()) as Record<string, unknown>;
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
       const result = await notesStore.unlinkRecords(
         c.req.param("id"),
         String(body.toId ?? body.to_id ?? body.target ?? ""),
         String(body.kind ?? "blocked_by"),
         {
+          expectedVersion,
           actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
           actor: body.actor ? String(body.actor) : undefined,
         },
       );
       return c.json(result);
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Failed to unlink records" }, 400);
+      return storeError(c, err, "Failed to unlink records");
     }
   });
 
   app.get("/api/board/:id", async (c) => {
     const note = await notesStore.getNoteById(c.req.param("id"));
-    if (!note) return c.json({ error: "Note not found" }, 404);
+    if (!note) return c.json({ error: "not_found", code: "not_found" }, 404);
+    setEtag(c, note.version);
     return c.json({ note });
   });
 
   app.post("/api/board/:id/reopen", async (c) => {
     try {
       const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
       const note = await notesStore.updateNote(c.req.param("id"), {
+        expectedVersion,
         status: "open",
         claimedBy: "",
         actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
@@ -772,20 +818,23 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       });
       return c.json({ note });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Not found" }, 404);
+      return storeError(c, err, "Not found", 404);
     }
   });
 
   app.post("/api/board/:id/comment", async (c) => {
     try {
       const body = (await c.req.json()) as Record<string, unknown>;
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
       const note = await notesStore.appendToNote(c.req.param("id"), String(body.comment ?? body.text ?? ""), {
+        expectedVersion,
         actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
         actor: body.actor ? String(body.actor) : undefined,
       });
       return c.json({ note });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Failed to add comment" }, 400);
+      return storeError(c, err, "Failed to add comment");
     }
   });
 
@@ -824,8 +873,11 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
   app.patch("/api/directory/:id", async (c) => {
     try {
       const body = (await c.req.json()) as Record<string, unknown>;
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
       notesStore.lastGeneratedSigningSecret = "";
       const member = await notesStore.updateMember(c.req.param("id"), {
+        expectedVersion,
         ...(body.name !== undefined ? { name: String(body.name) } : {}),
         ...(body.handle !== undefined ? { handle: String(body.handle) } : {}),
         ...(body.kind !== undefined ? { kind: String(body.kind) } : {}),
@@ -851,7 +903,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       notesStore.lastGeneratedSigningSecret = "";
       return c.json({ member, ...(signingSecret ? { signingSecret } : {}) });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Failed to update directory member" }, 400);
+      return storeError(c, err, "Failed to update directory member");
     }
   });
 
@@ -961,14 +1013,16 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
         webhookSigningSecret?: string | null;
         generateSigningSecret?: boolean;
         webhookLabels?: string[];
-      };
+      } & Record<string, unknown>;
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
       notesStore.lastGeneratedSigningSecret = "";
-      const group = await notesStore.updateGroup(c.req.param("id"), body);
+      const group = await notesStore.updateGroup(c.req.param("id"), { ...body, expectedVersion });
       const signingSecret = notesStore.lastGeneratedSigningSecret || undefined;
       notesStore.lastGeneratedSigningSecret = "";
       return c.json({ group, ...(signingSecret ? { signingSecret } : {}) });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Failed to update group" }, 400);
+      return storeError(c, err, "Failed to update group");
     }
   });
 
@@ -1039,6 +1093,16 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
   });
 
   app.post("/api/projects/:id/archive", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const expectedVersion = expectedVersionFrom(c, body);
+    if (expectedVersion == null) return versionRequired(c);
+    const projects = await notesStore.listProjects(true);
+    const needle = c.req.param("id").trim().toLowerCase();
+    const current = projects.find((project) => project.id === c.req.param("id") || project.slug === needle || project.name.toLowerCase() === needle);
+    if (!current) return c.json({ error: "not_found", code: "not_found" }, 404);
+    if (current.version !== expectedVersion) {
+      return c.json({ error: "Version conflict.", code: "version_conflict", current }, 409);
+    }
     const project = await notesStore.archiveProject(c.req.param("id"));
     if (!project) return c.json({ error: "Project not found" }, 404);
     return c.json({ project });
@@ -1046,14 +1110,17 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
 
   app.patch("/api/projects/:id", async (c) => {
     try {
-      const body = (await c.req.json()) as { name?: string; description?: string };
+      const body = (await c.req.json()) as { name?: string; description?: string } & Record<string, unknown>;
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
       const project = await notesStore.updateProject(c.req.param("id"), {
+        expectedVersion,
         ...(body.name !== undefined ? { name: String(body.name) } : {}),
         ...(body.description !== undefined ? { description: String(body.description) } : {}),
       });
       return c.json({ project });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Failed to update project" }, 400);
+      return storeError(c, err, "Failed to update project");
     }
   });
 
@@ -1136,7 +1203,9 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
         webhookLabels?: string[];
         webhook_labels?: string[];
         environment?: "preview" | "production" | "all";
-      };
+      } & Record<string, unknown>;
+      const expectedVersion = body.id ? expectedVersionFrom(c, body) : null;
+      if (body.id && expectedVersion == null) return versionRequired(c);
       notesStore.lastGeneratedSigningSecret = "";
       const hook = await notesStore.saveHook({
         id: body.id,
@@ -1151,12 +1220,13 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
             ? body.webhook_labels.map(String)
             : undefined,
         environment: body.environment ?? "all",
+        expectedVersion: expectedVersion ?? undefined,
       });
       const signingSecret = notesStore.lastGeneratedSigningSecret || undefined;
       notesStore.lastGeneratedSigningSecret = "";
       return c.json({ hook, ...(signingSecret ? { signingSecret } : {}) }, 201);
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Failed to save webhook" }, 400);
+      return storeError(c, err, "Failed to save webhook");
     }
   });
 

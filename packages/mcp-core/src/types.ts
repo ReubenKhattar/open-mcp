@@ -18,10 +18,17 @@ export interface McpCallContext {
   request?: Request;
 }
 
+export interface McpRpcError {
+  code: number;
+  message: string;
+  data?: unknown;
+}
+
 export interface McpToolResult {
   text: string;
   isError?: boolean;
   target?: string;
+  rpcError?: McpRpcError;
 }
 
 export interface McpToolDefinition {
@@ -101,6 +108,24 @@ export class McpToolRegistry {
       return await tool.handler(args, ctx);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      const code = err && typeof err === "object" ? String((err as { code?: unknown }).code ?? "") : "";
+      if (code === "version_conflict") {
+        const currentVersion = Number((err as { currentVersion?: unknown }).currentVersion ?? 0);
+        const conflictMessage =
+          message || `Version conflict: current version is ${currentVersion}. Reload and retry.`;
+        return {
+          text: conflictMessage,
+          isError: true,
+          rpcError: {
+            code: -32009,
+            message: conflictMessage,
+            data: {
+              code: "version_conflict",
+              current: (err as { current?: unknown }).current ?? null,
+            },
+          },
+        };
+      }
       return { text: message || "Tool execution failed", isError: true };
     }
   }

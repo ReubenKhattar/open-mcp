@@ -22,11 +22,8 @@ describe("directory member delete REST and MCP", () => {
   });
 
   async function json(path: string, init?: RequestInit) {
-    const res = await instance.app.request(`http://127.0.0.1:3000${path}`, {
-      ...init,
-      headers: { ...adminHeaders(), ...(init?.headers ?? {}) },
-    });
-    return { res, body: await res.json() as Record<string, unknown> };
+    const { adminRequest } = await import("./if-match.js");
+    return adminRequest(instance, path, init);
   }
 
   it("requires admin credentials for preview and delete", async () => {

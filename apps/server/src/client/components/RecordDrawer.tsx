@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Archive, RotateCcw, Save, Trash2, X } from "lucide-react";
-import { apiFetch, type AssignmentGroup, type BoardNote, type DirectoryMember, type NoteKind, type NotePriority, type ProjectRecord, type RecordActivity } from "../api";
+import { apiFetch, versionHeaders, type AssignmentGroup, type BoardNote, type DirectoryMember, type NoteKind, type NotePriority, type ProjectRecord, type RecordActivity } from "../api";
 import { displayStatus, formatStamp, fromDatetimeLocal, isOverdue, memberName, shortId, toDatetimeLocal, toggleChecklistLine } from "../lib/display";
 import { MarkdownView } from "../lib/markdown";
 import { MemberSelect, WatchListPicker } from "./MemberSelect";
@@ -53,7 +53,7 @@ export function RecordDrawer({
     setEditing(false);
     setConfirmTrash(false);
     setComment("");
-    setError("");
+    setError((current) => (current === "This record changed while you were editing." ? current : ""));
   }, [note.id, note.updatedAt, note.title, note.body, note.tags]);
 
   useEffect(() => {
@@ -78,7 +78,11 @@ export function RecordDrawer({
   }, [note.id, note.updatedAt]);
 
   async function patch(fields: Record<string, unknown>) {
-    await onPatch(note.id, { ...fields, actor_id: actorId || undefined });
+    try {
+      await onPatch(note.id, { ...fields, actor_id: actorId || undefined });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Save failed");
+    }
   }
 
   async function saveEdits() {
@@ -269,7 +273,7 @@ export function RecordDrawer({
                   <button
                     type="button"
                     className="secondary sm"
-                    onClick={() => void apiFetch(`/api/board/${note.id}/unlink`, { method: "POST", body: JSON.stringify({ toId: item.id, kind: "blocked_by", actor_id: actorId || undefined }) }).then(() => patch({}))}
+                    onClick={() => void apiFetch(`/api/board/${note.id}/unlink`, { method: "POST", headers: versionHeaders(note.version), body: JSON.stringify({ toId: item.id, kind: "blocked_by", actor_id: actorId || undefined }) }).then(() => patch({})).catch((err) => setError(err instanceof Error ? err.message : "Failed to unlink"))}
                   >
                     Remove
                   </button>
@@ -284,7 +288,7 @@ export function RecordDrawer({
                   <button
                     type="button"
                     className="secondary sm"
-                    onClick={() => void apiFetch(`/api/board/${note.id}/unlink`, { method: "POST", body: JSON.stringify({ toId: item.id, kind: "related_to", actor_id: actorId || undefined }) }).then(() => patch({}))}
+                    onClick={() => void apiFetch(`/api/board/${note.id}/unlink`, { method: "POST", headers: versionHeaders(note.version), body: JSON.stringify({ toId: item.id, kind: "related_to", actor_id: actorId || undefined }) }).then(() => patch({})).catch((err) => setError(err instanceof Error ? err.message : "Failed to unlink"))}
                   >
                     Remove
                   </button>
@@ -309,6 +313,7 @@ export function RecordDrawer({
                 onClick={() => {
                   void apiFetch(`/api/board/${note.id}/links`, {
                     method: "POST",
+                    headers: versionHeaders(note.version),
                     body: JSON.stringify({ toId: linkTarget, kind: linkKind, actor_id: actorId || undefined }),
                   }).then(() => {
                     setLinkTarget("");

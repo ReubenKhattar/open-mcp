@@ -133,10 +133,10 @@ describe("PR6 dependencies, due dates, bulk, and escalation", () => {
     const parent = await store.createNote({ title: "MCP parent", kind: "task", status: "open" });
     const child = await store.createNote({ title: "MCP child", kind: "task", status: "open" });
     const ctx = { identity: { kind: "api_key" as const, id: "k", label: "tester" } };
-    await byName.link_records.handler({ from_id: child.id, to_id: parent.id, kind: "blocked_by" }, ctx);
+    await byName.link_records.handler({ from_id: child.id, to_id: parent.id, kind: "blocked_by", expected_version: (await store.getNoteById(child.id))?.version }, ctx);
     const listed = await byName.list_record_links.handler({ id: child.id }, ctx);
     expect(listed.text).toContain(parent.id);
-    await byName.update_note.handler({ id: child.id, parent_id: parent.id }, ctx);
+    await byName.update_note.handler({ id: child.id, parent_id: parent.id, expected_version: (await store.getNoteById(child.id))?.version }, ctx);
     const subtasks = await byName.list_subtasks.handler({ id: parent.id }, ctx);
     expect(subtasks.text).toContain("MCP child");
   });

@@ -20,9 +20,49 @@ export async function signInUi(page: import("@playwright/test").Page, baseURL: s
 
 export async function adminJson(baseURL: string, path: string, init?: RequestInit) {
   const cookie = await loginAdmin(baseURL);
+  const headers: Record<string, string> = { "content-type": "application/json", cookie, ...((init?.headers as Record<string, string> | undefined) ?? {}) };
+  const method = (init?.method ?? "GET").toUpperCase();
+  if (method !== "GET" && !headers["If-Match"] && !headers["if-match"]) {
+    const board = path.match(/^\/api\/board\/([^/]+)/);
+    if (board && !["bulk", "export", "import", "sweep-overdue"].includes(board[1])) {
+      const current = await fetch(`${baseURL}/api/board/${board[1]}`, { headers: { cookie } });
+      if (current.ok) {
+        const body = (await current.json()) as { note?: { version?: number } };
+        if (body.note?.version) headers["If-Match"] = `"${body.note.version}"`;
+      }
+    }
+    if (path === "/api/board/bulk" && init?.body) {
+      const payload = JSON.parse(String(init.body)) as { ids?: string[]; expected_versions?: Record<string, number> };
+      if (!payload.expected_versions && Array.isArray(payload.ids)) {
+        const expected_versions: Record<string, number> = {};
+        for (const id of payload.ids) {
+          const current = await fetch(`${baseURL}/api/board/${id}`, { headers: { cookie } });
+          if (current.ok) {
+            const body = (await current.json()) as { note?: { version?: number } };
+            if (body.note?.version) expected_versions[id] = body.note.version;
+          }
+        }
+        init = { ...init, body: JSON.stringify({ ...payload, expected_versions }) };
+      }
+    }
+    const member = path.match(/^\/api\/directory\/([^/]+)$/);
+    if (member) {
+      const listed = await fetch(`${baseURL}/api/directory`, { headers: { cookie } });
+      const body = (await listed.json()) as { members?: { id: string; version?: number }[] };
+      const version = body.members?.find((item) => item.id === member[1])?.version;
+      if (version) headers["If-Match"] = `"${version}"`;
+    }
+    const project = path.match(/^\/api\/projects\/([^/]+)/);
+    if (project) {
+      const listed = await fetch(`${baseURL}/api/projects`, { headers: { cookie } });
+      const body = (await listed.json()) as { projects?: { id: string; version?: number }[] };
+      const version = body.projects?.find((item) => item.id === project[1])?.version;
+      if (version) headers["If-Match"] = `"${version}"`;
+    }
+  }
   const res = await fetch(`${baseURL}${path}`, {
     ...init,
-    headers: { "content-type": "application/json", cookie, ...(init?.headers ?? {}) },
+    headers,
   });
   return { res, body: await res.json() };
 }

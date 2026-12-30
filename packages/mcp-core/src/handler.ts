@@ -32,8 +32,8 @@ function rpcResult(id: JsonRpcId, result: unknown) {
   return { jsonrpc: "2.0", id, result };
 }
 
-function rpcError(id: JsonRpcId, code: number, message: string) {
-  return { jsonrpc: "2.0", id, error: { code, message } };
+function rpcError(id: JsonRpcId, code: number, message: string, data?: unknown) {
+  return { jsonrpc: "2.0", id, error: data === undefined ? { code, message } : { code, message, data } };
 }
 
 export function mcpCorsHeaders(): Record<string, string> {
@@ -182,6 +182,10 @@ export function createMcpHttpHandler(options: McpHandlerOptions) {
             target: result.target ?? "",
             actor: identity.label,
           }).catch(() => undefined);
+        }
+
+        if (result.rpcError) {
+          return rpcError(id, result.rpcError.code, result.rpcError.message, result.rpcError.data);
         }
 
         return rpcResult(id, {

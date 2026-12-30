@@ -11,6 +11,7 @@ import { parseLabelFilters } from "./labels.js";
 import { alreadyShipped, namesPerson, normalizeTags, slugify, titleScore } from "./match.js";
 import type { NotesStore } from "./store.js";
 import type { BoardNote, MutationActorInput } from "./types.js";
+import { parseVersionValue, VersionConflictError } from "./versions.js";
 
 type Args = Record<string, unknown>;
 
@@ -67,7 +68,7 @@ function lineFor(note: BoardNote): string {
   const watch = note.watchers.length ? `\n  watch_list: ${note.watchers.map((m) => m.handle).join(", ")}` : "";
   const claimed = note.claimedBy ? `\n  claimed_by: ${note.claimedBy}` : "";
   const status = note.kind === "note" && !note.status ? "" : `\n  status: ${note.status || "open"}`;
-  return `- ${titleOf(note)}\n  id: ${note.id}\n  project: ${note.project || "Unsorted"}\n  folder: ${note.folder || "Notes"}\n  source: ${note.source || "Unknown"}${caller ? `\n  caller: ${caller}` : ""}${assigned ? `\n  assigned_to: ${assigned}` : ""}${who}${status}${claimed}${watch}${tags}\n  updated: ${note.updatedAt}\n  preview: ${snippet(note.body) || "Empty"}`;
+  return `- ${titleOf(note)}\n  id: ${note.id}\n  version: ${note.version}\n  project: ${note.project || "Unsorted"}\n  folder: ${note.folder || "Notes"}\n  source: ${note.source || "Unknown"}${caller ? `\n  caller: ${caller}` : ""}${assigned ? `\n  assigned_to: ${assigned}` : ""}${who}${status}${claimed}${watch}${tags}\n  updated: ${note.updatedAt}\n  preview: ${snippet(note.body) || "Empty"}`;
 }
 
 function formatFullNote(note: BoardNote): string {
@@ -96,6 +97,7 @@ function formatFullNote(note: BoardNote): string {
   if (note.relatedTo.length) lines.push(`related_to: ${note.relatedTo.map((item) => item.id).join(", ")}`);
   if (note.subtaskCount) lines.push(`subtasks: ${note.subtaskCount}`);
   if (note.trashedAt) lines.push(`trashed_at: ${note.trashedAt}`);
+  lines.push(`version: ${note.version}`);
   lines.push(`created: ${note.createdAt}`);
   lines.push(`updated: ${note.updatedAt}`);
   lines.push("", note.body || "(empty)");
@@ -145,6 +147,32 @@ function openChecklistLines(notes: BoardNote[]): string[] {
 
 function callerLabel(ctx: McpCallContext): string {
   return ctx.identity.label || ctx.identity.id || "agent";
+}
+
+async function requireNoteVersion(
+  store: NotesStore,
+  note: BoardNote,
+  args: Args,
+  optional = false,
+): Promise<number | undefined> {
+  const expected = parseVersionValue(args.expected_version ?? args.expectedVersion);
+  if (expected == null) {
+    if (optional) return undefined;
+    throw new VersionConflictError(note, note.version);
+  }
+  if (expected !== note.version) throw new VersionConflictError(note, note.version);
+  return expected;
+}
+
+async function requireEntityVersion<T extends { version: number }>(
+  entity: T | null,
+  args: Args,
+  missing: string,
+): Promise<number> {
+  if (!entity) throw new Error(missing);
+  const expected = parseVersionValue(args.expected_version ?? args.expectedVersion);
+  if (expected == null || expected !== entity.version) throw new VersionConflictError(entity, entity.version);
+  return expected;
 }
 
 function actorFrom(args: Args, ctx: McpCallContext): MutationActorInput {
@@ -293,28 +321,31 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     // 3. claim
     {
       name: "claim",
-      description: "Claim an open handoff or task by title or id so another agent does not take it.",
+      description: "Claim an open handoff or task by title or id so another agent does not take it. Claim by id requires expected_version. Claim by title may omit expected_version; the atomic claim still decides the winner. A stale or missing expected_version on claim by id returns JSON-RPC -32009.",
       inputSchema: schema({
         name: str,
         project: str,
         actor: str,
         actor_id: str,
         assigned_to: str,
+        expected_version: { type: "integer", description: "Required when claiming by record id. Optional when claiming by title." },
       }, ["name"]),
       async handler(args, ctx): Promise<McpToolResult> {
         const name = need(args, "name", 200);
         const project = optional(args, "project", 80);
-        const found = await resolveNoteByNameOrId(store, name, project);
+        const byId = await store.getNoteById(name);
+        const found = byId && !byId.trashedAt ? byId : await resolveNoteByNameOrId(store, name, project);
+        const expectedVersion = await requireNoteVersion(store, found, args, !(byId && !byId.trashedAt));
         const actor = actorFrom(args, ctx);
         const claimer = actor.actor || callerLabel(ctx);
-        const updated = await store.updateNote(found.id, {
-          status: "claimed",
+        const updated = await store.claimNote(found.id, {
+          expectedVersion,
           claimedBy: claimer,
           assignedTo: optional(args, "assigned_to", 80) || claimer,
           ...actor,
         });
         return {
-          text: `Claimed "${updated.title}" (id: ${updated.id}) as ${claimer}.`,
+          text: `Claimed "${updated.title}" (id: ${updated.id}, version: ${updated.version}) as ${claimer}.`,
           target: updated.id,
         };
       },
@@ -323,13 +354,14 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     // 4. complete
     {
       name: "complete",
-      description: "Mark a handoff or task as done, optionally appending a short completion note.",
-      inputSchema: schema({ name: str, note: str, project: str, actor: str, actor_id: str }, ["name"]),
+      description: "Mark a handoff or task as done, optionally appending a short completion note. Requires expected_version. A stale or omitted expected_version returns JSON-RPC -32009.",
+      inputSchema: schema({ name: str, note: str, project: str, actor: str, actor_id: str, expected_version: { type: "integer" } }, ["name"]),
       async handler(args, ctx): Promise<McpToolResult> {
         const name = need(args, "name", 200);
         const project = optional(args, "project", 80);
         const completionNote = optional(args, "note", 10_000);
         const found = await resolveNoteByNameOrId(store, name, project);
+        const expectedVersion = await requireNoteVersion(store, found, args);
         const actor = actorFrom(args, ctx);
         const actorName = actor.actor || callerLabel(ctx);
 
@@ -338,6 +370,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           : found.body;
 
         const updated = await store.updateNote(found.id, {
+          expectedVersion,
           status: "done",
           body,
           comment: completionNote || undefined,
@@ -437,8 +470,8 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     // 7. add_to_named_note
     {
       name: "add_to_named_note",
-      description: "Append text to an existing note matched by title, or create it if no match exists.",
-      inputSchema: schema({ name: str, text: str, project: str, folder: str }, ["name", "text"]),
+      description: "Append text to an existing note matched by title, or create it if no match exists. Appending requires expected_version.",
+      inputSchema: schema({ name: str, text: str, project: str, folder: str, expected_version: { type: "integer" } }, ["name", "text"]),
       async handler(args, ctx): Promise<McpToolResult> {
         const name = need(args, "name", 200);
         const text = need(args, "text", 50_000);
@@ -448,7 +481,8 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
         const notes = await store.listAllNotes(false);
         const matches = matchesByName(notes, name);
         if (matches.length > 0) {
-          const updated = await store.appendToNote(matches[0].id, text, actorFrom(args, ctx));
+          const expectedVersion = await requireNoteVersion(store, matches[0], args);
+          const updated = await store.appendToNote(matches[0].id, text, { ...actorFrom(args, ctx), expectedVersion });
           return {
             text: `Appended to "${updated.title}" (id: ${updated.id}).`,
             target: updated.id,
@@ -725,7 +759,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     // 16. update_note
     {
       name: "update_note",
-      description: "Update a note, including caller, assigned_to, watch_list, optional assignment group, and status. Pass actor/actor_id so self-actions do not webhook the actor. Status/comment changes notify Caller and Watch List.",
+      description: "Update a note, including caller, assigned_to, watch_list, optional assignment group, and status. Requires expected_version. Pass actor/actor_id so self-actions do not webhook the actor. Status/comment changes notify Caller and Watch List. A stale or omitted expected_version returns JSON-RPC -32009.",
       inputSchema: schema(
         {
           id: str,
@@ -750,13 +784,18 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           sla_at: { ...str, description: "ISO-8601 SLA timestamp, or empty string to clear." },
           blocked_by: { type: "array", items: str, description: "Replace blocked_by links with these record ids." },
           related_to: { type: "array", items: str, description: "Replace related_to links with these record ids." },
+          expected_version: { type: "integer", description: "Current record version from get_note or read_note." },
         },
         ["id"],
       ),
       async handler(args, ctx): Promise<McpToolResult> {
         const id = need(args, "id", 120);
+        const existing = await store.getNoteById(id);
+        if (!existing) throw new Error(`Note not found: ${id}`);
+        const expectedVersion = await requireNoteVersion(store, existing, args);
         const ownership = ownershipFrom(args);
         const updated = await store.updateNote(id, {
+          expectedVersion,
           ...(args.title !== undefined ? { title: cut(args.title, 200) } : {}),
           ...(args.body !== undefined ? { body: String(args.body ?? "") } : {}),
           ...(args.project !== undefined ? { project: cut(args.project, 80) } : {}),
@@ -788,12 +827,15 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     // 17. append_to_note
     {
       name: "append_to_note",
-      description: "Append text to a note body by id.",
-      inputSchema: schema({ id: str, text: str }, ["id", "text"]),
+      description: "Append text to a note body by id. Requires expected_version.",
+      inputSchema: schema({ id: str, text: str, expected_version: { type: "integer" } }, ["id", "text"]),
       async handler(args, ctx): Promise<McpToolResult> {
         const id = need(args, "id", 120);
         const text = need(args, "text", 50_000);
-        const updated = await store.appendToNote(id, text, actorFrom(args, ctx));
+        const existing = await store.getNoteById(id);
+        if (!existing) throw new Error(`Note not found: ${id}`);
+        const expectedVersion = await requireNoteVersion(store, existing, args);
+        const updated = await store.appendToNote(id, text, { ...actorFrom(args, ctx), expectedVersion });
         return {
           text: `Appended to "${updated.title}" (id: ${updated.id}).`,
           target: updated.id,
@@ -804,12 +846,15 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     // 18. set_project
     {
       name: "set_project",
-      description: "Move a note into a project.",
-      inputSchema: schema({ id: str, project: str }, ["id", "project"]),
+      description: "Move a note into a project. Requires expected_version.",
+      inputSchema: schema({ id: str, project: str, expected_version: { type: "integer" } }, ["id", "project"]),
       async handler(args): Promise<McpToolResult> {
         const id = need(args, "id", 120);
         const project = need(args, "project", 80);
-        const updated = await store.updateNote(id, { project });
+        const existing = await store.getNoteById(id);
+        if (!existing) throw new Error(`Note not found: ${id}`);
+        const expectedVersion = await requireNoteVersion(store, existing, args);
+        const updated = await store.updateNote(id, { project, expectedVersion });
         return {
           text: `Moved "${updated.title}" to project ${updated.project}.`,
           target: updated.id,
@@ -820,12 +865,15 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     // 19. set_tags
     {
       name: "set_tags",
-      description: "Replace a note's tags.",
-      inputSchema: schema({ id: str, tags: { type: "array", items: str } }, ["id", "tags"]),
+      description: "Replace a note's tags. Requires expected_version.",
+      inputSchema: schema({ id: str, tags: { type: "array", items: str }, expected_version: { type: "integer" } }, ["id", "tags"]),
       async handler(args): Promise<McpToolResult> {
         const id = need(args, "id", 120);
         const tags = normalizeTags(args.tags ?? []);
-        const updated = await store.updateNote(id, { tags });
+        const existing = await store.getNoteById(id);
+        if (!existing) throw new Error(`Note not found: ${id}`);
+        const expectedVersion = await requireNoteVersion(store, existing, args);
+        const updated = await store.updateNote(id, { tags, expectedVersion });
         return {
           text: `Updated tags on "${updated.title}": ${updated.tags.join(", ") || "(none)"}.`,
           target: updated.id,
@@ -851,11 +899,14 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     // 21. delete_note
     {
       name: "delete_note",
-      description: "Move a note to trash (soft delete).",
-      inputSchema: schema({ id: str, actor: str, actor_id: str }, ["id"]),
+      description: "Move a note to trash (soft delete). Requires expected_version.",
+      inputSchema: schema({ id: str, actor: str, actor_id: str, expected_version: { type: "integer" } }, ["id"]),
       async handler(args, ctx): Promise<McpToolResult> {
         const id = need(args, "id", 120);
-        const trashed = await store.trashNote(id, actorFrom(args, ctx));
+        const existing = await store.getNoteById(id);
+        if (!existing) throw new Error(`Note not found: ${id}`);
+        const expectedVersion = await requireNoteVersion(store, existing, args);
+        const trashed = await store.trashNote(id, { ...actorFrom(args, ctx), expectedVersion });
         return {
           text: `Moved "${trashed.title}" (id: ${trashed.id}) to trash.`,
           target: trashed.id,
@@ -866,11 +917,14 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     // 22. restore_note
     {
       name: "restore_note",
-      description: "Restore a trashed note.",
-      inputSchema: schema({ id: str, actor: str, actor_id: str }, ["id"]),
+      description: "Restore a trashed note. Requires expected_version.",
+      inputSchema: schema({ id: str, actor: str, actor_id: str, expected_version: { type: "integer" } }, ["id"]),
       async handler(args, ctx): Promise<McpToolResult> {
         const id = need(args, "id", 120);
-        const restored = await store.restoreNote(id, actorFrom(args, ctx));
+        const existing = await store.getNoteById(id);
+        if (!existing) throw new Error(`Note not found: ${id}`);
+        const expectedVersion = await requireNoteVersion(store, existing, args);
+        const restored = await store.restoreNote(id, { ...actorFrom(args, ctx), expectedVersion });
         return {
           text: `Restored "${restored.title}" (id: ${restored.id}).`,
           target: restored.id,
@@ -893,13 +947,13 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     {
       name: "import_board",
       description:
-        "Import notes from a board export array. Matches by id; does not delete existing notes; skips notes whose existing updatedAt is newer or equal.",
+        "Import notes from a board export array. Matches by id. Same id and higher incoming version updates the row. Same id and lower incoming version keeps the existing row. Same id, same version, and different content is a conflict and keeps the existing row.",
       inputSchema: schema({ notes: { type: "array", items: { type: "object" } } }, ["notes"]),
       async handler(args): Promise<McpToolResult> {
         const list = Array.isArray(args.notes) ? (args.notes as Record<string, unknown>[]) : [];
         const result = await store.importBoard(list);
         return {
-          text: `Import complete: ${result.imported} imported, ${result.updated} updated, ${result.skipped} skipped.`,
+          text: `Import complete: ${result.imported} imported, ${result.updated} updated, ${result.skipped} skipped, ${result.conflicts.length} conflicts.`,
         };
       },
     },
@@ -909,13 +963,17 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     // 25. reopen_note
     {
       name: "reopen_note",
-      description: "Reopen a completed or claimed handoff/task back to open status and clear claimed_by.",
-      inputSchema: schema({ id: str, for: str, assigned_to: str, actor: str, actor_id: str }, ["id"]),
+      description: "Reopen a completed or claimed handoff/task back to open status and clear claimed_by. Requires expected_version.",
+      inputSchema: schema({ id: str, for: str, assigned_to: str, actor: str, actor_id: str, expected_version: { type: "integer" } }, ["id"]),
       async handler(args, ctx): Promise<McpToolResult> {
         const id = need(args, "id", 120);
+        const existing = await store.getNoteById(id);
+        if (!existing) throw new Error(`Note not found: ${id}`);
+        const expectedVersion = await requireNoteVersion(store, existing, args);
         const nextFor = optional(args, "for", 80);
         const assignedTo = optional(args, "assigned_to", 80);
         const updated = await store.updateNote(id, {
+          expectedVersion,
           status: "open",
           claimedBy: "",
           ...(nextFor ? { audience: nextFor } : {}),
@@ -991,7 +1049,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     // 28. update_group
     {
       name: "update_group",
-      description: "Update an existing assignment group's name, description, or webhook settings.",
+      description: "Update an existing assignment group's name, description, or webhook settings. Requires expected_version.",
       inputSchema: schema(
         {
           id: { ...str, description: "Group id, name, or slug." },
@@ -1002,13 +1060,16 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           webhook_signing_secret: str,
           generate_signing_secret: { type: "boolean" },
           webhook_labels: { type: "array", items: str },
+          expected_version: { type: "integer" },
         },
         ["id"],
       ),
       async handler(args): Promise<McpToolResult> {
         const id = need(args, "id", 120);
+        const expectedVersion = await requireEntityVersion(await store.findGroup(id).then(async (row) => row ? { version: Number(row.version ?? 1), row } : null), args, `Assignment group not found: ${id}`);
         store.lastGeneratedSigningSecret = "";
         const updated = await store.updateGroup(id, {
+          expectedVersion,
           ...(args.name !== undefined ? { name: cut(args.name, 80) } : {}),
           ...(args.description !== undefined ? { description: cut(args.description, 400) } : {}),
           ...(args.webhook_url !== undefined ? { webhookUrl: cut(args.webhook_url, 500) } : {}),
@@ -1060,10 +1121,14 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     // 31. archive_project
     {
       name: "archive_project",
-      description: "Archive a project by id, name, or slug (notes remain intact).",
-      inputSchema: schema({ id: { ...str, description: "Project id, name, or slug." } }, ["id"]),
+      description: "Archive a project by id, name, or slug (notes remain intact). Requires expected_version.",
+      inputSchema: schema({ id: { ...str, description: "Project id, name, or slug." }, expected_version: { type: "integer" } }, ["id"]),
       async handler(args): Promise<McpToolResult> {
         const id = need(args, "id", 120);
+        const projects = await store.listProjects(true);
+        const needle = id.toLowerCase();
+        const current = projects.find((project) => project.id === id || project.slug === needle || project.name.toLowerCase() === needle) ?? null;
+        await requireEntityVersion(current, args, `Active project not found: ${id}`);
         const archived = await store.archiveProject(id);
         if (!archived) throw new Error(`Active project not found: ${id}`);
         return {
@@ -1152,7 +1217,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     // 34. update_directory_member
     {
       name: "update_directory_member",
-      description: "Update a Directory member's name, handle, kind, role, webhook URL, Bearer secret, signing secret, label subscriptions, or event preferences. Secrets are never returned except a generated signing secret shown once.",
+      description: "Update a Directory member's name, handle, kind, role, webhook URL, Bearer secret, signing secret, label subscriptions, or event preferences. Requires expected_version. Secrets are never returned except a generated signing secret shown once.",
       inputSchema: schema(
         {
           id: { ...str, description: "Member id, handle, or name." },
@@ -1166,12 +1231,16 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           generate_signing_secret: { type: "boolean" },
           webhook_labels: { type: "array", items: str },
           webhook_events: { type: "array", items: str },
+          expected_version: { type: "integer" },
         },
         ["id"],
       ),
       async handler(args): Promise<McpToolResult> {
+        const id = need(args, "id", 120);
+        const expectedVersion = await requireEntityVersion(await store.findMember(id), args, `Directory member not found: ${id}`);
         store.lastGeneratedSigningSecret = "";
-        const updated = await store.updateMember(need(args, "id", 120), {
+        const updated = await store.updateMember(id, {
+          expectedVersion,
           ...(args.name !== undefined ? { name: cut(args.name, 80) } : {}),
           ...(args.handle !== undefined ? { handle: cut(args.handle, 64) } : {}),
           ...(args.kind !== undefined ? { kind: cut(args.kind, 12) } : {}),
@@ -1394,7 +1463,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
 
     {
       name: "add_comment",
-      description: "Add a comment or work note to a record. Caller and Watch List are notified unless the actor is the recipient.",
+      description: "Add a comment or work note to a record. Requires expected_version. Caller and Watch List are notified unless the actor is the recipient.",
       inputSchema: schema(
         {
           id: { ...str, description: "Record id or title." },
@@ -1402,14 +1471,16 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           body: str,
           actor: str,
           actor_id: str,
+          expected_version: { type: "integer" },
         },
         ["id"],
       ),
       async handler(args, ctx): Promise<McpToolResult> {
         const found = await resolveNoteByNameOrId(store, need(args, "id", 200));
+        const expectedVersion = await requireNoteVersion(store, found, args);
         const text = optional(args, "comment", 10_000) || optional(args, "body", 10_000);
         if (!text) throw new Error("comment is required");
-        const updated = await store.appendToNote(found.id, text, actorFrom(args, ctx));
+        const updated = await store.appendToNote(found.id, text, { ...actorFrom(args, ctx), expectedVersion });
         return { text: `Comment added to "${updated.title}" (id: ${updated.id}).`, target: updated.id };
       },
     },
@@ -1479,17 +1550,24 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
 
     {
       name: "update_project",
-      description: "Rename a project and/or edit its description by id, name, or slug.",
+      description: "Rename a project and/or edit its description by id, name, or slug. Requires expected_version. A rename bumps the version of every record in that project.",
       inputSchema: schema(
         {
           id: { ...str, description: "Project id, name, or slug." },
           name: str,
           description: str,
+          expected_version: { type: "integer" },
         },
         ["id"],
       ),
       async handler(args): Promise<McpToolResult> {
-        const updated = await store.updateProject(need(args, "id", 120), {
+        const id = need(args, "id", 120);
+        const projects = await store.listProjects(true);
+        const needle = id.toLowerCase();
+        const current = projects.find((project) => project.id === id || project.slug === needle || project.name.toLowerCase() === needle) ?? null;
+        const expectedVersion = await requireEntityVersion(current, args, `Project not found: ${id}`);
+        const updated = await store.updateProject(id, {
+          expectedVersion,
           ...(args.name !== undefined ? { name: cut(args.name, 80) } : {}),
           ...(args.description !== undefined ? { description: cut(args.description, 400) } : {}),
         });
@@ -1502,19 +1580,21 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
 
     {
       name: "add_watcher",
-      description: "Add a Directory member to a record Watch List without replacing the existing watchers.",
+      description: "Add a Directory member to a record Watch List without replacing the existing watchers. Requires expected_version.",
       inputSchema: schema(
         {
           id: { ...str, description: "Record id or title." },
           member: { ...str, description: "Directory member id, handle, or name." },
           actor: str,
           actor_id: str,
+          expected_version: { type: "integer" },
         },
         ["id", "member"],
       ),
       async handler(args, ctx): Promise<McpToolResult> {
         const found = await resolveNoteByNameOrId(store, need(args, "id", 200));
-        const updated = await store.addWatcher(found.id, need(args, "member", 120), actorFrom(args, ctx));
+        const expectedVersion = await requireNoteVersion(store, found, args);
+        const updated = await store.addWatcher(found.id, need(args, "member", 120), { ...actorFrom(args, ctx), expectedVersion });
         return {
           text: `Watch List for "${updated.title}": ${updated.watchers.map((m) => `@${m.handle}`).join(", ") || "(empty)"}`,
           target: updated.id,
@@ -1524,19 +1604,21 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
 
     {
       name: "remove_watcher",
-      description: "Remove a Directory member from a record Watch List without replacing the remaining watchers.",
+      description: "Remove a Directory member from a record Watch List without replacing the remaining watchers. Requires expected_version.",
       inputSchema: schema(
         {
           id: { ...str, description: "Record id or title." },
           member: { ...str, description: "Directory member id, handle, or name." },
           actor: str,
           actor_id: str,
+          expected_version: { type: "integer" },
         },
         ["id", "member"],
       ),
       async handler(args, ctx): Promise<McpToolResult> {
         const found = await resolveNoteByNameOrId(store, need(args, "id", 200));
-        const updated = await store.removeWatcher(found.id, need(args, "member", 120), actorFrom(args, ctx));
+        const expectedVersion = await requireNoteVersion(store, found, args);
+        const updated = await store.removeWatcher(found.id, need(args, "member", 120), { ...actorFrom(args, ctx), expectedVersion });
         return {
           text: `Watch List for "${updated.title}": ${updated.watchers.map((m) => `@${m.handle}`).join(", ") || "(empty)"}`,
           target: updated.id,
@@ -1580,7 +1662,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
 
     {
       name: "create_global_webhook",
-      description: "Create or update a global firehose webhook. webhook_labels accepts include labels such as for:alfred and exclude labels such as -watchdog. Empty filters fire for every record. Excludes win over includes. Secrets are encrypted at rest and never returned.",
+      description: "Create or update a global firehose webhook. Updating an existing hook requires expected_version. webhook_labels accepts include labels such as for:alfred and exclude labels such as -watchdog. Empty filters fire for every record. Excludes win over includes. Secrets are encrypted at rest and never returned.",
       inputSchema: schema(
         {
           name: str,
@@ -1591,15 +1673,23 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           webhook_labels: { type: "array", items: str, description: "Include labels, or excludes prefixed with -, e.g. for:alfred or -watchdog." },
           environment: { ...str, description: "all, preview, or production." },
           id: str,
+          expected_version: { type: "integer" },
         },
         ["name", "url"],
       ),
       async handler(args): Promise<McpToolResult> {
         const envRaw = optional(args, "environment", 20);
         const environment = envRaw === "preview" || envRaw === "production" ? envRaw : "all";
+        const hookId = optional(args, "id", 120) || undefined;
+        let expectedVersion: number | undefined;
+        if (hookId) {
+          const hooks = await store.listHooks();
+          expectedVersion = await requireEntityVersion(hooks.find((hook) => hook.id === hookId) ?? null, args, "Webhook not found");
+        }
         store.lastGeneratedSigningSecret = "";
         const hook = await store.saveHook({
-          id: optional(args, "id", 120) || undefined,
+          id: hookId,
+          expectedVersion,
           name: need(args, "name", 80),
           url: need(args, "url", 500),
           bearer: optional(args, "bearer", 500) || undefined,
@@ -1644,7 +1734,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     {
       name: "link_records",
       description:
-        "Link two Board records. kind is blocked_by (from is blocked by to) or related_to. Self-links and blocked_by cycles are rejected.",
+        "Link two Board records. kind is blocked_by (from is blocked by to) or related_to. Self-links and blocked_by cycles are rejected. Requires expected_version for the from record.",
       inputSchema: schema(
         {
           from_id: str,
@@ -1652,6 +1742,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           kind: { ...str, description: "blocked_by or related_to" },
           actor: str,
           actor_id: str,
+          expected_version: { type: "integer" },
         },
         ["from_id", "to_id", "kind"],
       ),
@@ -1659,14 +1750,16 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
         const fromId = need(args, "from_id", 120);
         const toId = need(args, "to_id", 120);
         const kind = need(args, "kind", 20);
-        const link = await store.linkRecords(fromId, toId, kind, actorFrom(args, ctx));
+        const from = await store.getNoteById(fromId) ?? await resolveNoteByNameOrId(store, fromId);
+        const expectedVersion = await requireNoteVersion(store, from, args);
+        const link = await store.linkRecords(from.id, toId, kind, { ...actorFrom(args, ctx), expectedVersion });
         return { text: `Linked ${link.fromId} ${link.kind} ${link.toId}`, target: link.fromId };
       },
     },
 
     {
       name: "unlink_records",
-      description: "Remove a blocked_by or related_to link between two Board records.",
+      description: "Remove a blocked_by or related_to link between two Board records. Requires expected_version for the from record.",
       inputSchema: schema(
         {
           from_id: str,
@@ -1674,6 +1767,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           kind: { ...str, description: "blocked_by or related_to" },
           actor: str,
           actor_id: str,
+          expected_version: { type: "integer" },
         },
         ["from_id", "to_id", "kind"],
       ),
@@ -1681,7 +1775,9 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
         const fromId = need(args, "from_id", 120);
         const toId = need(args, "to_id", 120);
         const kind = need(args, "kind", 20);
-        const result = await store.unlinkRecords(fromId, toId, kind, actorFrom(args, ctx));
+        const from = await store.getNoteById(fromId) ?? await resolveNoteByNameOrId(store, fromId);
+        const expectedVersion = await requireNoteVersion(store, from, args);
+        const result = await store.unlinkRecords(from.id, toId, kind, { ...actorFrom(args, ctx), expectedVersion });
         return { text: result.removed ? `Unlinked ${fromId} ${kind} ${toId}` : "No matching link found.", target: fromId };
       },
     },
