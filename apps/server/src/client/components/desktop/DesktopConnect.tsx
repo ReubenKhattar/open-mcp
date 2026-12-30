@@ -68,6 +68,9 @@ export function DesktopConnect({
   const [testResult, setTestResult] = useState("");
   const [testing, setTesting] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [rotatedOldKey, setRotatedOldKey] = useState<{ id: string; label: string; prefix: string; stillActive: boolean } | null>(null);
+  const [rotateNotice, setRotateNotice] = useState("");
+  const [rotateError, setRotateError] = useState("");
 
   const endpoint = endpointFor(choice, custom, publicUrl);
   const otherUnavailable = choice === "other" && !publicUrl;
@@ -214,6 +217,37 @@ export function DesktopConnect({
             <button type="button" className="secondary sm" onClick={() => setSecret("")}>{strings.dismiss}</button>
           </div>
         )}
+        {rotatedOldKey && (
+          <div className="success-banner" id="rotate-old-key">
+            {rotateError && <div className="error-banner">{rotateError}</div>}
+            {rotateNotice && <p>{rotateNotice}</p>}
+            {rotatedOldKey.stillActive ? (
+              <>
+                <p>The old key {rotatedOldKey.label} ({rotatedOldKey.prefix}…) is still active until revoked.</p>
+                <button
+                  type="button"
+                  className="danger sm"
+                  onClick={() => {
+                    const copiedAway = secret ? "" : " The new secret is no longer on this page. Revoking the old key now can lock the client out.";
+                    if (!window.confirm(`Revoke old key ${rotatedOldKey.label} (${rotatedOldKey.prefix}…)? The new key stays active.${copiedAway}`)) return;
+                    setRotateError("");
+                    void apiFetch(`/api/keys/${rotatedOldKey.id}/revoke`, { method: "POST" })
+                      .then(() => {
+                        setRotateNotice(`Old key ${rotatedOldKey.label} revoked.`);
+                        setRotatedOldKey({ ...rotatedOldKey, stillActive: false });
+                        return load();
+                      })
+                      .catch((err) => setRotateError(errorMessage(err, "Revoke failed")));
+                  }}
+                >
+                  Revoke old key
+                </button>
+              </>
+            ) : (
+              <p>The old key {rotatedOldKey.label} ({rotatedOldKey.prefix}…) is revoked. The new key stays active.</p>
+            )}
+          </div>
+        )}
       </section>
 
       <section className="card">
@@ -279,12 +313,29 @@ export function DesktopConnect({
                                 type="button"
                                 className="secondary sm"
                                 onClick={() => {
-                                  void apiFetch<{ token?: string }>(`/api/keys/${key.id}/rotate`, { method: "POST" })
+                                  setRotateError("");
+                                  setRotateNotice("");
+                                  void apiFetch<{
+                                    token?: string;
+                                    key?: ApiKeyRecord;
+                                    oldKeyStillActive?: boolean;
+                                    old_key_still_active?: boolean;
+                                    oldKeyId?: string;
+                                    old_key_id?: string;
+                                    oldKeyPrefix?: string;
+                                    old_key_prefix?: string;
+                                    oldKey?: { id?: string; tokenPrefix?: string; token_prefix?: string };
+                                  }>(`/api/keys/${key.id}/rotate`, { method: "POST" })
                                     .then((data) => {
                                       if (data.token) setSecret(data.token);
+                                      if (data.key?.id) setCreatedKeyId(data.key.id);
+                                      const oldId = data.oldKeyId || data.old_key_id || data.oldKey?.id || key.id;
+                                      const oldPrefix = data.oldKeyPrefix || data.old_key_prefix || data.oldKey?.tokenPrefix || data.oldKey?.token_prefix || key.tokenPrefix;
+                                      const stillActive = data.oldKeyStillActive ?? data.old_key_still_active ?? true;
+                                      setRotatedOldKey({ id: oldId, label: key.label, prefix: oldPrefix, stillActive });
                                       return load();
                                     })
-                                    .catch((err) => setError(errorMessage(err, "Rotate is unavailable until key rotation lands.")));
+                                    .catch((err) => setError(errorMessage(err, "Rotate failed")));
                                 }}
                               >
                                 {strings.rotate}

@@ -20,6 +20,12 @@ export interface CreatedApiKey {
   token: string;
 }
 
+export interface RotatedApiKey extends CreatedApiKey {
+  oldKeyStillActive: boolean;
+  oldKeyId: string;
+  oldKeyPrefix: string;
+}
+
 export interface KeyAuditEvent {
   id: string;
   keyId: string;
@@ -139,6 +145,35 @@ export class ApiKeyStore {
        order by case when status = 'active' then 0 else 1 end, created_at desc`,
     );
     return res.rows.map(toKeyRecord);
+  }
+
+  async rotateKey(id: string, actor = "admin"): Promise<RotatedApiKey | null> {
+    const existing = await this.db.query<KeyRow>(
+      `select ${KEY_COLUMNS} from mcp_keys where id = $1 limit 1`,
+      [id],
+    );
+    const row = existing.rows[0];
+    if (!row || row.status !== "active") return null;
+    const current = toKeyRecord(row);
+    const created = await this.createKey({
+      label: current.label,
+      note: current.note,
+      createdBy: actor,
+      memberId: current.memberId,
+    });
+    await this.logEvent({
+      keyId: current.id,
+      keyLabel: current.label,
+      kind: "rotated",
+      actor,
+      ok: true,
+    });
+    return {
+      ...created,
+      oldKeyStillActive: true,
+      oldKeyId: current.id,
+      oldKeyPrefix: current.tokenPrefix,
+    };
   }
 
   async revokeKey(id: string, actor = "admin"): Promise<ApiKeyRecord | null> {
