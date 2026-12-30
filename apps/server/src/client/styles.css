@@ -1456,24 +1456,49 @@ pre.code-block code,
 
 .view-chips {
   display: flex;
+  flex-wrap: nowrap;
   gap: 8px;
   overflow-x: auto;
+  overflow-y: hidden;
   padding: 0.4rem 0;
+  -webkit-overflow-scrolling: touch;
 }
 
 .view-chip {
+  flex: 0 0 auto;
   min-height: 44px;
   min-width: 44px;
-  padding: 0 0.75rem;
+  padding: 0 0.85rem;
   border-radius: 999px;
   border: 1px solid var(--border);
   background: var(--surface);
+  color: var(--text);
   white-space: nowrap;
+}
+
+.view-chip .chip-count {
+  color: var(--text-soft);
 }
 
 .view-chip.active {
   background: var(--accent-soft);
   border-color: var(--chip-border);
+  color: var(--chip-text);
+}
+
+.view-chip.active .chip-count {
+  color: var(--chip-text);
+}
+
+.view-chip:hover,
+.view-chip.active:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.view-chip.active:hover {
+  background: var(--accent-soft);
+  color: var(--chip-text);
 }
 
 .phone-search input,
