@@ -63,4 +63,46 @@ describe("first-run state", () => {
     expect(body.installKind).toBe("fresh");
     expect(body.status).toBe("in_progress");
   });
+
+  it("restarts a finished first run at the password step", async () => {
+    const instance = await start({ insecure: true });
+    await instance.app.request("http://127.0.0.1/api/first-run", {
+      method: "PATCH",
+      headers: { "content-type": "application/json", origin: "http://127.0.0.1" },
+      body: JSON.stringify({ status: "done", step: "done", memberId: "mem_1", keyId: "key_1" }),
+    });
+    const restarted = await instance.app.request("http://127.0.0.1/api/first-run", {
+      method: "PATCH",
+      headers: { "content-type": "application/json", origin: "http://127.0.0.1" },
+      body: JSON.stringify({ status: "in_progress", step: "restart" }),
+    });
+    expect(restarted.status).toBe(200);
+    const body = await restarted.json() as { status: string; step: string; memberId: string | null; keyId: string | null };
+    expect(body.status).toBe("in_progress");
+    expect(body.step).toBe("password");
+    expect(body.memberId).toBeNull();
+    expect(body.keyId).toBeNull();
+  });
+
+  it("resumes a skipped first run at the stored step", async () => {
+    const instance = await start({ insecure: true });
+    await instance.app.request("http://127.0.0.1/api/first-run", {
+      method: "PATCH",
+      headers: { "content-type": "application/json", origin: "http://127.0.0.1" },
+      body: JSON.stringify({ status: "in_progress", step: "path" }),
+    });
+    await instance.app.request("http://127.0.0.1/api/first-run", {
+      method: "PATCH",
+      headers: { "content-type": "application/json", origin: "http://127.0.0.1" },
+      body: JSON.stringify({ status: "skipped" }),
+    });
+    const resumed = await instance.app.request("http://127.0.0.1/api/first-run", {
+      method: "PATCH",
+      headers: { "content-type": "application/json", origin: "http://127.0.0.1" },
+      body: JSON.stringify({ status: "in_progress", step: "resume" }),
+    });
+    const body = await resumed.json() as { status: string; step: string };
+    expect(body.status).toBe("in_progress");
+    expect(body.step).toBe("path");
+  });
 });
