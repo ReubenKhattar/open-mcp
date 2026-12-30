@@ -104,4 +104,88 @@ describe("pre-v2 restore drops key-scope schema", () => {
       await db.close();
     }
   });
+
+  it("upgrades a PR 1 database, rolls it back, and upgrades again", async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "omcp-scope-upgrade-rollback-"));
+    tempDirs.push(stateDir);
+    const backupDir = join(stateDir, "backups");
+    const preV2 = [
+      ...CORE_MIGRATIONS.filter((migration) => migration.id < "core_0006"),
+      ...NOTES_MIGRATIONS.filter((migration) => migration.id < "notes_0009"),
+    ];
+    const current = [...CORE_MIGRATIONS, ...NOTES_MIGRATIONS];
+
+    const db = await createDbClient({ pgliteDataDir: join(stateDir, "db") });
+    try {
+      await prepareDatabase({
+        db,
+        migrations: preV2,
+        stateDir,
+        backupDir,
+        hookKey: HOOK,
+      });
+      await db.query(
+        `insert into mcp_keys (id, label, note, token_hash, token_prefix, status, created_by)
+         values ('legacy-upgrade-key', 'legacy-upgrade', '', $1, 'omcp_legacy', 'active', 'test')`,
+        [sha256Hex("omcp_legacy_upgrade_token")],
+      );
+
+      const upgraded = await prepareDatabase({
+        db,
+        migrations: current,
+        stateDir,
+        backupDir,
+        hookKey: HOOK,
+      });
+      expect(upgraded.backupPath).toBeTruthy();
+
+      await restoreBackup({
+        db,
+        stateDir,
+        backupPath: upgraded.backupPath!,
+        backupDir,
+        hookKey: HOOK,
+        rollbackPreV2: true,
+        migrations: current,
+      });
+
+      const rolledBack = await db.query<{ id: string }>(
+        "select id from open_mcp_migrations where id in ('core_0006_key_scopes', 'notes_0011_labels')",
+      );
+      expect(rolledBack.rows).toEqual([]);
+
+      const again = await prepareDatabase({
+        db,
+        migrations: current,
+        stateDir,
+        backupDir,
+        hookKey: HOOK,
+      });
+      expect(again.backupPath).toBeTruthy();
+
+      const tables = await db.query<{ table_name: string }>(
+        `select table_name from information_schema.tables
+          where table_schema = 'public' and table_name in ('labels', 'admin_audit_log')
+          order by table_name`,
+      );
+      expect(tables.rows.map((row) => row.table_name)).toEqual(["admin_audit_log", "labels"]);
+
+      const key = await db.query<{
+        label: string;
+        access: string;
+        project_ids: string;
+        label_names: string;
+        restriction_mode: string;
+      }>("select label, access, project_ids, label_names, restriction_mode from mcp_keys where id = 'legacy-upgrade-key'");
+      expect(key.rows[0]).toMatchObject({
+        label: "legacy-upgrade",
+        access: "write",
+        project_ids: "[]",
+        label_names: "[]",
+        restriction_mode: "open",
+      });
+    } finally {
+      await db.close();
+    }
+  });
 });

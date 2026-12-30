@@ -115,5 +115,12 @@ export const CORE_MIGRATIONS: DbMigration[] = [
       create index if not exists admin_audit_log_at_idx on admin_audit_log (at desc);
       create index if not exists admin_audit_log_space_idx on admin_audit_log (space_id, at desc);
     `,
+    down: `
+      drop table if exists admin_audit_log;
+      alter table if exists mcp_keys drop column if exists access;
+      alter table if exists mcp_keys drop column if exists project_ids;
+      alter table if exists mcp_keys drop column if exists label_names;
+      alter table if exists mcp_keys drop column if exists restriction_mode;
+    `,
   },
 ];

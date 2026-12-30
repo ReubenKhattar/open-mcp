@@ -88,7 +88,7 @@ describe("scripts/restore.mjs", () => {
     const core = await import(pathToFileURL(resolve(ROOT, "packages/mcp-core/dist/index.js")).href);
     const notes = await import(pathToFileURL(resolve(ROOT, "packages/tools-notes/dist/index.js")).href);
     const preV2 = [
-      ...core.CORE_MIGRATIONS,
+      ...core.CORE_MIGRATIONS.filter((migration) => migration.id < "core_0006"),
       ...notes.NOTES_MIGRATIONS.filter((migration) => migration.id < "notes_0009"),
     ];
 

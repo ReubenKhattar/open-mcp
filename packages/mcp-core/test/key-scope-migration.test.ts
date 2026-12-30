@@ -33,4 +33,13 @@ describe("existing key migration defaults", () => {
     });
     await db.close();
   });
+
+  it("defines a down step that drops the key-scope columns and audit log", () => {
+    const scopeMigration = CORE_MIGRATIONS.find((migration) => migration.id === "core_0006_key_scopes");
+    expect(scopeMigration?.down).toMatch(/admin_audit_log/);
+    expect(scopeMigration?.down).toMatch(/access/);
+    expect(scopeMigration?.down).toMatch(/project_ids/);
+    expect(scopeMigration?.down).toMatch(/label_names/);
+    expect(scopeMigration?.down).toMatch(/restriction_mode/);
+  });
 });
