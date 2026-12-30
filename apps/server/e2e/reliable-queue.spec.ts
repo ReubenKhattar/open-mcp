@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { mkdirSync } from "node:fs";
 import { expect, test } from "@playwright/test";
+import { screenshotPath } from "./helpers";
 
 type Captured = {
   headers: IncomingMessage["headers"];
@@ -74,17 +74,16 @@ test.describe("Board reliable queue UX", () => {
         return (deliveries.body.deliveries as { status: string }[]).some((item) => item.status === "retrying" || item.status === "dead" || item.status === "pending");
       }).toBeTruthy();
 
-      mkdirSync("/opt/cursor/artifacts", { recursive: true });
       await signInUi(page, origin);
       await page.getByRole("button", { name: "Settings" }).click();
       await page.getByRole("heading", { name: "Delivery", exact: true }).waitFor();
-      await page.locator(".delivery-table").screenshot({ path: "/opt/cursor/artifacts/delivery-log-retry-dead-light.png" });
+      await page.locator(".delivery-table").screenshot({ path: screenshotPath("delivery-log-retry-dead-light.png") });
       await page.evaluate(() => {
         localStorage.setItem("open-mcp-theme", "dark");
         document.documentElement.dataset.theme = "dark";
         document.documentElement.classList.add("dark");
       });
-      await page.locator(".delivery-table").screenshot({ path: "/opt/cursor/artifacts/delivery-log-retry-dead-dark.png" });
+      await page.locator(".delivery-table").screenshot({ path: screenshotPath("delivery-log-retry-dead-dark.png") });
 
       online = true;
       const listed = await json(origin, `/api/webhooks/deliveries?target_id=${memberId}`);
@@ -112,12 +111,12 @@ test.describe("Board reliable queue UX", () => {
       await localCard.click();
       await page.getByRole("heading", { name: "Webhook" }).scrollIntoViewIfNeeded();
       await page.locator(".card").filter({ has: page.getByRole("heading", { name: "Webhook" }) }).screenshot({
-        path: "/opt/cursor/artifacts/target-settings-signing-labels-lan-light.png",
+        path: screenshotPath("target-settings-signing-labels-lan-light.png"),
       });
       await page.getByRole("button", { name: "Settings" }).click();
       await page.getByRole("heading", { name: "Network" }).scrollIntoViewIfNeeded();
       await page.locator(".card").filter({ has: page.getByRole("heading", { name: "Network" }) }).screenshot({
-        path: "/opt/cursor/artifacts/lan-http-setting-light.png",
+        path: screenshotPath("lan-http-setting-light.png"),
       });
 
       await applyTheme("dark");
@@ -125,12 +124,12 @@ test.describe("Board reliable queue UX", () => {
       await page.locator(".member-card").filter({ hasText: "Local Runtime" }).click();
       await page.getByRole("heading", { name: "Webhook" }).scrollIntoViewIfNeeded();
       await page.locator(".card").filter({ has: page.getByRole("heading", { name: "Webhook" }) }).screenshot({
-        path: "/opt/cursor/artifacts/target-settings-signing-labels-lan-dark.png",
+        path: screenshotPath("target-settings-signing-labels-lan-dark.png"),
       });
       await page.getByRole("button", { name: "Settings" }).click();
       await page.getByRole("heading", { name: "Network" }).scrollIntoViewIfNeeded();
       await page.locator(".card").filter({ has: page.getByRole("heading", { name: "Network" }) }).screenshot({
-        path: "/opt/cursor/artifacts/lan-http-setting-dark.png",
+        path: screenshotPath("lan-http-setting-dark.png"),
       });
 
       await json(origin, "/api/settings", { method: "PATCH", body: JSON.stringify({ allowLanHttp: true, revokeGrandfatheredLanHttp: false }) });
@@ -155,15 +154,15 @@ test.describe("Board reliable queue UX", () => {
       const grandfathered = page.locator(".member-card").filter({ hasText: "Grandfathered Runtime" });
       await expect(grandfathered).toBeVisible();
       await grandfathered.screenshot({
-        path: "/opt/cursor/artifacts/grandfathered-badge-directory-light.png",
+        path: screenshotPath("grandfathered-badge-directory-light.png"),
       });
       await page.getByRole("button", { name: "Settings" }).click();
       await page.getByRole("heading", { name: "Delivery", exact: true }).scrollIntoViewIfNeeded();
-      await page.locator(".delivery-table").screenshot({ path: "/opt/cursor/artifacts/grandfathered-badge-delivery-log-light.png" });
+      await page.locator(".delivery-table").screenshot({ path: screenshotPath("grandfathered-badge-delivery-log-light.png") });
       await page.getByRole("heading", { name: "Network" }).scrollIntoViewIfNeeded();
       await expect(page.getByLabel("Allow LAN HTTP webhook targets")).not.toBeChecked();
       await page.locator(".card").filter({ has: page.getByRole("heading", { name: "Network" }) }).screenshot({
-        path: "/opt/cursor/artifacts/revoke-grandfathered-setting-light.png",
+        path: screenshotPath("revoke-grandfathered-setting-light.png"),
       });
 
       await applyTheme("dark");
@@ -171,14 +170,14 @@ test.describe("Board reliable queue UX", () => {
       const grandfatheredDark = page.locator(".member-card").filter({ hasText: "Grandfathered Runtime" });
       await expect(grandfatheredDark).toBeVisible();
       await grandfatheredDark.screenshot({
-        path: "/opt/cursor/artifacts/grandfathered-badge-directory-dark.png",
+        path: screenshotPath("grandfathered-badge-directory-dark.png"),
       });
       await page.getByRole("button", { name: "Settings" }).click();
       await page.getByRole("heading", { name: "Delivery", exact: true }).scrollIntoViewIfNeeded();
-      await page.locator(".delivery-table").screenshot({ path: "/opt/cursor/artifacts/grandfathered-badge-delivery-log-dark.png" });
+      await page.locator(".delivery-table").screenshot({ path: screenshotPath("grandfathered-badge-delivery-log-dark.png") });
       await page.getByRole("heading", { name: "Network" }).scrollIntoViewIfNeeded();
       await page.locator(".card").filter({ has: page.getByRole("heading", { name: "Network" }) }).screenshot({
-        path: "/opt/cursor/artifacts/revoke-grandfathered-setting-dark.png",
+        path: screenshotPath("revoke-grandfathered-setting-dark.png"),
       });
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));

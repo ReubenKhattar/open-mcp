@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdirSync } from "node:fs";
 import { expect, test } from "@playwright/test";
 import { E2E_ADMIN_PASSWORD } from "./admin";
+import { screenshotPath } from "./helpers";
 
 async function waitForHealth(url: string) {
   const started = Date.now();
@@ -46,23 +46,22 @@ async function applyTheme(page: import("@playwright/test").Page, theme: "light" 
 }
 
 test("locked page, login, and insecure admin banner", async ({ page, baseURL }) => {
-  mkdirSync("/opt/cursor/artifacts", { recursive: true });
   const locked = await startServer(3461, { OPEN_MCP_INSECURE_OPEN_ADMIN: "" });
   const insecure = await startServer(3462, { OPEN_MCP_INSECURE_OPEN_ADMIN: "1" });
   try {
     await page.goto("http://127.0.0.1:3461/");
     await expect(page.getByRole("heading", { name: /Admin locked/ })).toBeVisible();
     await applyTheme(page, "light");
-    await page.locator(".locked-card").screenshot({ path: "/opt/cursor/artifacts/admin-locked-light.png" });
+    await page.locator(".locked-card").screenshot({ path: screenshotPath("admin-locked-light.png") });
     await applyTheme(page, "dark");
-    await page.locator(".locked-card").screenshot({ path: "/opt/cursor/artifacts/admin-locked-dark.png" });
+    await page.locator(".locked-card").screenshot({ path: screenshotPath("admin-locked-dark.png") });
 
     await page.goto(baseURL!);
     await expect(page.getByRole("heading", { name: /Sign In/ })).toBeVisible();
     await applyTheme(page, "light");
-    await page.locator(".login-card").screenshot({ path: "/opt/cursor/artifacts/admin-login-light.png" });
+    await page.locator(".login-card").screenshot({ path: screenshotPath("admin-login-light.png") });
     await applyTheme(page, "dark");
-    await page.locator(".login-card").screenshot({ path: "/opt/cursor/artifacts/admin-login-dark.png" });
+    await page.locator(".login-card").screenshot({ path: screenshotPath("admin-login-dark.png") });
     await page.getByLabel("Admin Password").fill(E2E_ADMIN_PASSWORD);
     await page.getByRole("button", { name: "Sign In" }).click();
     await expect(page.locator(".app-frame")).toBeVisible();
@@ -79,10 +78,10 @@ test("locked page, login, and insecure admin banner", async ({ page, baseURL }) 
     await expect(page.getByRole("heading", { name: /First run|Work|Sign In/ }).first()).toBeVisible();
     await applyTheme(page, "light");
     await expect(page.locator(".insecure-admin-banner")).toBeVisible();
-    await page.screenshot({ path: "/opt/cursor/artifacts/admin-insecure-banner-light.png" });
+    await page.screenshot({ path: screenshotPath("admin-insecure-banner-light.png") });
     await applyTheme(page, "dark");
     await expect(page.locator(".insecure-admin-banner")).toBeVisible();
-    await page.screenshot({ path: "/opt/cursor/artifacts/admin-insecure-banner-dark.png" });
+    await page.screenshot({ path: screenshotPath("admin-insecure-banner-dark.png") });
   } finally {
     locked.kill("SIGTERM");
     insecure.kill("SIGTERM");

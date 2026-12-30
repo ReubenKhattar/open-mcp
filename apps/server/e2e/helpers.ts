@@ -1,5 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { mkdirSync, rmSync } from "node:fs";
+import { createServer } from "node:net";
+import { join } from "node:path";
 import { expect, type Locator, type Page, type TestInfo } from "@playwright/test";
 import { signInUi } from "./admin";
 
@@ -172,6 +174,92 @@ export const FIELD_ATTRS = {
 
 export function isPhoneProject(testInfo: TestInfo): boolean {
   return PHONE_PROJECTS.has(testInfo.project.name);
+}
+
+export function screenshotDir(): string {
+  return process.env.E2E_SCREENSHOT_DIR?.trim() || join(process.cwd(), "test-results", "screenshots");
+}
+
+export function screenshotPath(name: string): string {
+  const dir = screenshotDir();
+  mkdirSync(dir, { recursive: true });
+  return join(dir, name);
+}
+
+export async function allocatePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = createServer();
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      const port = typeof address === "object" && address ? address.port : 0;
+      server.close((err) => (err ? reject(err) : resolve(port)));
+    });
+    server.on("error", reject);
+  });
+}
+
+export async function signInWithPassword(page: Page, origin: string, password: string) {
+  await page.goto(origin);
+  await page.getByLabel("Admin Password").fill(password);
+  await page.getByRole("button", { name: "Sign In" }).click();
+  await page.locator(".app-frame").waitFor();
+  if (await page.getByRole("heading", { name: "First run" }).isVisible().catch(() => false)) {
+    const skip = page.getByRole("button", { name: "Skip" });
+    if (await skip.isVisible().catch(() => false)) await skip.click();
+    await expect(page.getByRole("heading", { name: "Work" }).first()).toBeVisible();
+  }
+}
+
+export async function contrastRatio(locator: Locator): Promise<number> {
+  return locator.evaluate((el) => {
+    const parse = (color: string): [number, number, number] => {
+      const canvas = document.createElement("canvas");
+      canvas.width = 1;
+      canvas.height = 1;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return [0, 0, 0];
+      ctx.fillStyle = color;
+      ctx.fillRect(0, 0, 1, 1);
+      const data = ctx.getImageData(0, 0, 1, 1).data;
+      return [data[0] ?? 0, data[1] ?? 0, data[2] ?? 0];
+    };
+    const channel = (value: number) => {
+      const scaled = value / 255;
+      return scaled <= 0.03928 ? scaled / 12.92 : ((scaled + 0.055) / 1.055) ** 2.4;
+    };
+    const luminance = ([r, g, b]: [number, number, number]) => 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b);
+    const style = getComputedStyle(el);
+    const fg = luminance(parse(style.color));
+    let node: Element | null = el;
+    let bg: [number, number, number] = [255, 255, 255];
+    while (node) {
+      const color = getComputedStyle(node).backgroundColor;
+      if (color && color !== "transparent" && color !== "rgba(0, 0, 0, 0)") {
+        bg = parse(color);
+        break;
+      }
+      node = node.parentElement;
+    }
+    const light = Math.max(fg, luminance(bg));
+    const dark = Math.min(fg, luminance(bg));
+    return (light + 0.05) / (dark + 0.05);
+  });
+}
+
+export function boxesOverlap(
+  a: { x: number; y: number; width: number; height: number },
+  b: { x: number; y: number; width: number; height: number },
+): boolean {
+  return !(a.x + a.width <= b.x || b.x + b.width <= a.x || a.y + a.height <= b.y || b.y + b.height <= a.y);
+}
+
+export async function hitTargetLabel(page: Page, locator: Locator): Promise<string> {
+  const box = await locator.boundingBox();
+  expect(box, "hit target box").toBeTruthy();
+  return page.evaluate(({ x, y }) => {
+    const el = document.elementFromPoint(x, y);
+    return el?.closest("button, a, [role='button']")?.textContent?.trim() ?? el?.textContent?.trim() ?? "";
+  }, { x: box!.x + box!.width / 2, y: box!.y + box!.height / 2 });
 }
 
 export async function waitForHealth(url: string) {

@@ -1,6 +1,6 @@
-import { mkdirSync } from "node:fs";
 import { expect, test, type Page } from "@playwright/test";
 import { adminJson as json, signInUi } from "./admin";
+import { screenshotPath } from "./helpers";
 
 async function openDirectory(page: Page) {
   const tab = page.getByRole("button", { name: "Members" });
@@ -21,7 +21,6 @@ async function applyTheme(page: Page, theme: "light" | "dark") {
 }
 
 test("create a Directory member then Remove it through the confirm dialog", async ({ page, baseURL }, testInfo) => {
-  mkdirSync("/opt/cursor/artifacts", { recursive: true });
   const origin = baseURL!;
   await signInUi(page, origin);
   const handle = `remove-${testInfo.project.name}-${Date.now()}`;
@@ -56,15 +55,15 @@ test("create a Directory member then Remove it through the confirm dialog", asyn
 
   if (testInfo.project.name === "desktop") {
     await applyTheme(page, "light");
-    await page.screenshot({ path: "/opt/cursor/artifacts/directory-remove-desktop-light.png" });
+    await page.screenshot({ path: screenshotPath("directory-remove-desktop-light.png") });
     await applyTheme(page, "dark");
-    await page.screenshot({ path: "/opt/cursor/artifacts/directory-remove-desktop-dark.png" });
+    await page.screenshot({ path: screenshotPath("directory-remove-desktop-dark.png") });
     await applyTheme(page, "light");
   } else {
     await applyTheme(page, "light");
-    await page.screenshot({ path: "/opt/cursor/artifacts/directory-remove-phone-light.png" });
+    await page.screenshot({ path: screenshotPath("directory-remove-phone-light.png") });
     await applyTheme(page, "dark");
-    await page.screenshot({ path: "/opt/cursor/artifacts/directory-remove-phone-dark.png" });
+    await page.screenshot({ path: screenshotPath("directory-remove-phone-dark.png") });
   }
 
   const confirm = testInfo.project.name === "desktop"

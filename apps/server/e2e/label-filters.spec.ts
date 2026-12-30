@@ -1,6 +1,7 @@
 import { expect, test } from "@playwright/test";
 
 import { adminJson as json, signInUi } from "./admin";
+import { screenshotPath } from "./helpers";
 
 test("global hook form and include/exclude chips", async ({ page, baseURL }) => {
   const origin = baseURL!;
@@ -31,7 +32,7 @@ test("global hook form and include/exclude chips", async ({ page, baseURL }) => 
   }
 
   await applyTheme("light");
-  await page.locator(".firehose-panel").screenshot({ path: "/opt/cursor/artifacts/global-hook-filters-light.png" });
+  await page.locator(".firehose-panel").screenshot({ path: screenshotPath("global-hook-filters-light.png") });
   await applyTheme("dark");
-  await page.locator(".firehose-panel").screenshot({ path: "/opt/cursor/artifacts/global-hook-filters-dark.png" });
+  await page.locator(".firehose-panel").screenshot({ path: screenshotPath("global-hook-filters-dark.png") });
 });

@@ -1,8 +1,8 @@
 import { expect, test } from "@playwright/test";
-import { isPhoneProject, startServer } from "./helpers";
+import { allocatePort, startServer } from "./helpers";
 
-test("Space reset stays disabled until the Space name is typed", async ({ page }, testInfo) => {
-  const port = isPhoneProject(testInfo) ? (testInfo.project.name === "iphone-se" ? 3491 : 3492) : 3493;
+test("Space reset stays disabled until the Space name is typed", async ({ page }) => {
+  const port = await allocatePort();
   const password = "reset-admin-password";
   const server = await startServer(port, { ADMIN_PASSWORD: password, OPEN_MCP_INSECURE_OPEN_ADMIN: "" });
   const origin = `http://127.0.0.1:${port}`;
