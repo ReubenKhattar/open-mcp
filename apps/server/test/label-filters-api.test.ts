@@ -87,7 +87,7 @@ describe("global hook label filter REST and MCP", () => {
           jsonrpc: "2.0",
           id: 1,
           method: "tools/call",
-          params: { name, arguments: args },
+          params: { name, arguments: { ...args, space: "spc_default" } },
         }),
       });
       return await res.json() as { result?: { content?: { text?: string }[] }; error?: unknown };

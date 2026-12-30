@@ -59,4 +59,39 @@ describe("deny-unlisted route and tool scopes", () => {
     expect(denied.status).toBe(403);
     expect(await denied.json()).toMatchObject({ code: "admin_required" });
   });
+
+  it("denies an unlisted MCP tool for an authenticated key", async () => {
+    const created = await instance.app.request("http://127.0.0.1:3000/api/keys", {
+      method: "POST",
+      headers: adminHeaders(),
+      body: JSON.stringify({ label: "scope-mcp-bot" }),
+    });
+    const body = await created.json() as { token: string };
+    const denied = await instance.app.request("http://127.0.0.1:3000/mcp", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${body.token}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "not_a_real_tool", arguments: {} },
+      }),
+    });
+    const payload = await denied.json() as { error?: { code?: number; data?: { code?: string } }; result?: { isError?: boolean } };
+    expect(payload.error?.code).toBe(-32003);
+    expect(payload.error?.data?.code).toBe("admin_required");
+  });
+
+  it("keeps every conventions matrix route and tool assigned a scope", () => {
+    const source = readFileSync(resolve(process.cwd(), "apps/server/src/server/app.ts"), "utf8");
+    const missingRoutes = collectRestRoutes(source).filter((route) => !restScopeFor(route.method, route.path));
+    expect(missingRoutes).toEqual([]);
+    const missingTools = instance.registry.listDescriptors()
+      .map((tool) => tool.name)
+      .filter((name) => !mcpScopeFor(name));
+    expect(missingTools).toEqual([]);
+  });
 });
