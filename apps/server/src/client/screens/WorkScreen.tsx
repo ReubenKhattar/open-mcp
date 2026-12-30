@@ -83,6 +83,13 @@ export function WorkScreen({
   const [cursor, setCursor] = useState<string | null>(null);
   const [paging, setPaging] = useState(false);
   const loadedCount = useRef(50);
+  const pageQueue = useRef(Promise.resolve());
+
+  function enqueuePage(task: () => Promise<void>) {
+    const run = pageQueue.current.then(task, task);
+    pageQueue.current = run.then(() => undefined, () => undefined);
+    return run;
+  }
   const manageOpen = manage ?? localManage;
   const slice =
     workView === "assigned" || workView === "opened" || workView === "unassigned"
@@ -98,45 +105,49 @@ export function WorkScreen({
   };
 
   const loadPage = useCallback(async (next?: string | null) => {
-    setPaging(true);
-    try {
-      const params = new URLSearchParams({ includeTrashed: "true", limit: "50" });
-      if (next) params.set("cursor", next);
-      const data = await apiFetch<BoardPayload>(`/api/board?${params.toString()}`);
-      setPagedNotes((current) => {
-        const base = next && current ? current : [];
-        const merged = [...base, ...data.notes.filter((note) => !base.some((item) => item.id === note.id))];
-        loadedCount.current = merged.length;
-        return merged;
-      });
-      setCursor(data.nextCursor ?? null);
-    } catch {
-      if (!next) setPagedNotes(null);
-    } finally {
-      setPaging(false);
-    }
-  }, []);
-
-  const reloadLoaded = useCallback(async () => {
-    setPaging(true);
-    try {
-      let next: string | null = null;
-      let merged: BoardNote[] = [];
-      do {
+    await enqueuePage(async () => {
+      setPaging(true);
+      try {
         const params = new URLSearchParams({ includeTrashed: "true", limit: "50" });
         if (next) params.set("cursor", next);
         const data = await apiFetch<BoardPayload>(`/api/board?${params.toString()}`);
-        merged = [...merged, ...data.notes.filter((note) => !merged.some((item) => item.id === note.id))];
-        next = data.nextCursor ?? null;
-      } while (next && merged.length < loadedCount.current);
-      loadedCount.current = merged.length;
-      setPagedNotes(merged);
-      setCursor(next);
-    } catch {
-      setPagedNotes(null);
-    } finally {
-      setPaging(false);
-    }
+        setPagedNotes((current) => {
+          const base = next && current ? current : [];
+          const merged = [...base, ...data.notes.filter((note) => !base.some((item) => item.id === note.id))];
+          loadedCount.current = merged.length;
+          return merged;
+        });
+        setCursor(data.nextCursor ?? null);
+      } catch {
+        if (!next) setPagedNotes(null);
+      } finally {
+        setPaging(false);
+      }
+    });
+  }, []);
+
+  const reloadLoaded = useCallback(async () => {
+    await enqueuePage(async () => {
+      setPaging(true);
+      try {
+        let next: string | null = null;
+        let merged: BoardNote[] = [];
+        do {
+          const params = new URLSearchParams({ includeTrashed: "true", limit: "50" });
+          if (next) params.set("cursor", next);
+          const data = await apiFetch<BoardPayload>(`/api/board?${params.toString()}`);
+          merged = [...merged, ...data.notes.filter((note) => !merged.some((item) => item.id === note.id))];
+          next = data.nextCursor ?? null;
+        } while (next && merged.length < loadedCount.current);
+        loadedCount.current = merged.length;
+        setPagedNotes(merged);
+        setCursor(next);
+      } catch {
+        setPagedNotes(null);
+      } finally {
+        setPaging(false);
+      }
+    });
   }, []);
 
   useEffect(() => {
