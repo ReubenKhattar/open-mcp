@@ -15,6 +15,7 @@ export const PROXY_HEADERS = [
 export interface AllowedOrigin {
   host: string;
   https: boolean;
+  port?: string;
 }
 
 export function stripHostPort(hostHeader: string | undefined): string {
@@ -33,7 +34,31 @@ function defaultHttpsForHost(host: string): boolean {
   return !isLoopbackHost(host) && host !== "host.docker.internal";
 }
 
-export function hostnameFromUrl(value: string | undefined): { host: string; https: boolean } | null {
+function defaultPort(https: boolean): string {
+  return https ? "443" : "80";
+}
+
+function normalizePort(port: string | undefined, https: boolean): string {
+  const value = (port ?? "").trim();
+  if (!value || value === defaultPort(https)) return defaultPort(https);
+  return value;
+}
+
+function portFromHostHeader(hostHeader: string | undefined): string {
+  const raw = (hostHeader ?? "").trim().toLowerCase();
+  if (!raw) return "";
+  if (raw.startsWith("[")) {
+    const end = raw.indexOf("]");
+    if (end === -1) return "";
+    const rest = raw.slice(end + 1);
+    return rest.startsWith(":") ? rest.slice(1) : "";
+  }
+  const colon = raw.lastIndexOf(":");
+  if (colon > -1 && raw.indexOf(":") === colon) return raw.slice(colon + 1);
+  return "";
+}
+
+export function hostnameFromUrl(value: string | undefined): AllowedOrigin | null {
   const trimmed = value?.trim();
   if (!trimmed) return null;
   const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed);
@@ -41,11 +66,16 @@ export function hostnameFromUrl(value: string | undefined): { host: string; http
     const url = new URL(hasScheme ? trimmed : `https://${trimmed}`);
     if (!url.hostname) return null;
     const host = stripHostPort(url.hostname);
-    if (hasScheme) return { host, https: url.protocol === "https:" };
-    return { host, https: defaultHttpsForHost(host) };
+    const https = hasScheme ? url.protocol === "https:" : defaultHttpsForHost(host);
+    const port = url.port ? normalizePort(url.port, https) : undefined;
+    return port && port !== defaultPort(https) ? { host, https, port } : { host, https };
   } catch {
     const host = stripHostPort(trimmed);
-    return { host, https: defaultHttpsForHost(host) };
+    const https = defaultHttpsForHost(host);
+    const port = portFromHostHeader(trimmed);
+    return port && normalizePort(port, https) !== defaultPort(https)
+      ? { host, https, port: normalizePort(port, https) }
+      : { host, https };
   }
 }
 
@@ -92,9 +122,10 @@ export function buildAllowedOrigins(input: {
     const existing = out.find((row) => row.host === item.host);
     if (existing) {
       existing.https = existing.https || item.https;
+      if (item.port) existing.port = item.port;
       return;
     }
-    out.push({ host: item.host, https: item.https });
+    out.push(item.port ? { host: item.host, https: item.https, port: item.port } : { host: item.host, https: item.https });
   };
   add(hostnameFromUrl(input.publicUrl));
   for (const item of parseAllowedHostList(input.allowedHostsEnv)) add(item);
@@ -108,7 +139,17 @@ export function allowedOriginForHost(hostHeader: string | undefined, allowed: Al
   return allowed.find((item) => item.host === host) ?? null;
 }
 
-export function originAllowed(originHeader: string | undefined, requestHost: string | undefined, allowed: AllowedOrigin[]): boolean {
+export function secFetchSiteAllowed(header: string | undefined): boolean {
+  const value = header?.trim().toLowerCase();
+  if (!value) return true;
+  return value === "same-origin" || value === "same-site" || value === "none";
+}
+
+export function originMatchesRequestHost(
+  originHeader: string | undefined,
+  requestHost: string | undefined,
+  options: { pendingUpgrade?: boolean } = {},
+): boolean {
   const origin = originHeader?.trim();
   if (!origin) return false;
   let parsed: URL;
@@ -117,10 +158,34 @@ export function originAllowed(originHeader: string | undefined, requestHost: str
   } catch {
     return false;
   }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  const originHttps = parsed.protocol === "https:";
   const originHost = stripHostPort(parsed.hostname);
   const host = stripHostPort(requestHost);
   if (!originHost || originHost !== host) return false;
-  return Boolean(allowedOriginForHost(originHost, allowed));
+  if (options.pendingUpgrade && !isLoopbackHost(host) && !originHttps) return false;
+  const originPort = normalizePort(parsed.port, originHttps);
+  const requestPort = portFromHostHeader(requestHost);
+  const expectedPort = requestPort ? normalizePort(requestPort, originHttps) : defaultPort(originHttps);
+  return originPort === expectedPort;
+}
+
+export function originAllowed(originHeader: string | undefined, requestHost: string | undefined, allowed: AllowedOrigin[]): boolean {
+  if (!originMatchesRequestHost(originHeader, requestHost)) return false;
+  const parsed = new URL(originHeader!.trim());
+  const originHttps = parsed.protocol === "https:";
+  const originHost = stripHostPort(parsed.hostname);
+  const registered = allowedOriginForHost(originHost, allowed);
+  if (!registered) return false;
+  if (originHttps !== registered.https) return false;
+  const originPort = normalizePort(parsed.port, originHttps);
+  const requestPort = portFromHostHeader(requestHost);
+  const registeredPort = registered.port
+    ? normalizePort(registered.port, registered.https)
+    : requestPort
+      ? normalizePort(requestPort, registered.https)
+      : defaultPort(registered.https);
+  return originPort === registeredPort;
 }
 
 export function cookieShouldBeSecure(
@@ -151,8 +216,9 @@ export function hasRegisteredPublicHost(input: {
 export function requestHostHeader(
   header: (name: string) => string | undefined,
   trustProxy: boolean,
+  socketAddress = "",
 ): string {
-  if (trustProxy) {
+  if (trustProxy && isLoopbackAddress(socketAddress)) {
     const forwarded = header("x-forwarded-host")?.split(",")[0]?.trim();
     if (forwarded) return forwarded;
   }

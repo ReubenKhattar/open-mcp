@@ -5,6 +5,8 @@ import {
   cookieShouldBeSecure,
   isLocalRequest,
   originAllowed,
+  originMatchesRequestHost,
+  secFetchSiteAllowed,
   requestHostHeader,
   stripHostPort,
 } from "../src/server/request-security.js";
@@ -86,6 +88,20 @@ describe("request security helpers", () => {
     expect(originAllowed("https://board.tailnet.example", "board.tailnet.example", allowed)).toBe(true);
   });
 
+  it("compares Origin scheme, host, and port against the registered origin", () => {
+    const allowed = buildAllowedOrigins({ publicUrl: "https://board.tailnet.example" });
+    expect(originAllowed("https://board.tailnet.example", "board.tailnet.example", allowed)).toBe(true);
+    expect(originAllowed("https://board.tailnet.example:443", "board.tailnet.example", allowed)).toBe(true);
+    expect(originAllowed("https://board.tailnet.example:443", "board.tailnet.example:443", allowed)).toBe(true);
+    expect(originAllowed("https://board.tailnet.example:9999", "board.tailnet.example", allowed)).toBe(false);
+    expect(originAllowed("http://board.tailnet.example", "board.tailnet.example", allowed)).toBe(false);
+    expect(originAllowed("http://board.tailnet.example:8445", "board.tailnet.example", allowed)).toBe(false);
+    expect(originAllowed("http://127.0.0.1:3000", "127.0.0.1:3000", allowed)).toBe(true);
+    expect(originAllowed("http://127.0.0.1:80", "127.0.0.1", allowed)).toBe(true);
+    expect(originAllowed("http://127.0.0.1:9999", "127.0.0.1:3000", allowed)).toBe(false);
+    expect(originAllowed("https://127.0.0.1:3000", "127.0.0.1:3000", allowed)).toBe(false);
+  });
+
   it("builds the allowlist from loopback, docker, Public URL, and OPEN_MCP_ALLOWED_HOSTS", () => {
     const allowed = buildAllowedOrigins({
       publicUrl: "https://board.tailnet.example",
@@ -115,14 +131,43 @@ describe("request security helpers", () => {
     expect(cookieShouldBeSecure("board.tailnet.example", explicitHttp)).toBe(false);
   });
 
+  it("allows same-origin, same-site, none, and a missing Sec-Fetch-Site header", () => {
+    expect(secFetchSiteAllowed(undefined)).toBe(true);
+    expect(secFetchSiteAllowed("")).toBe(true);
+    expect(secFetchSiteAllowed("same-origin")).toBe(true);
+    expect(secFetchSiteAllowed("same-site")).toBe(true);
+    expect(secFetchSiteAllowed("none")).toBe(true);
+    expect(secFetchSiteAllowed("cross-site")).toBe(false);
+    expect(secFetchSiteAllowed(" Cross-Site ")).toBe(false);
+  });
+
+  it("during a pending upgrade, requires https Origin on a non-loopback Host", () => {
+    expect(originMatchesRequestHost("http://board.tailnet.example", "board.tailnet.example", { pendingUpgrade: true })).toBe(false);
+    expect(originMatchesRequestHost("https://board.tailnet.example", "board.tailnet.example", { pendingUpgrade: true })).toBe(true);
+    expect(originMatchesRequestHost("http://127.0.0.1:3000", "127.0.0.1:3000", { pendingUpgrade: true })).toBe(true);
+    expect(originMatchesRequestHost("http://localhost:3000", "localhost:3000", { pendingUpgrade: true })).toBe(true);
+    expect(originMatchesRequestHost("http://[::1]:3000", "[::1]:3000", { pendingUpgrade: true })).toBe(true);
+  });
+
   it("ignores X-Forwarded-Host while trust proxy is off", () => {
     expect(requestHostHeader(headers({
       host: "127.0.0.1:3000",
       "x-forwarded-host": "evil.example",
-    }), false)).toBe("127.0.0.1:3000");
+    }), false, "127.0.0.1")).toBe("127.0.0.1:3000");
     expect(requestHostHeader(headers({
       host: "127.0.0.1:3000",
       "x-forwarded-host": "board.tailnet.example",
-    }), true)).toBe("board.tailnet.example");
+    }), true, "127.0.0.1")).toBe("board.tailnet.example");
+  });
+
+  it("ignores X-Forwarded-Host from a non-loopback peer even when trust proxy is on", () => {
+    expect(requestHostHeader(headers({
+      host: "127.0.0.1:3000",
+      "x-forwarded-host": "board.tailnet.example",
+    }), true, "203.0.113.9")).toBe("127.0.0.1:3000");
+    expect(requestHostHeader(headers({
+      host: "board.tailnet.example",
+      "x-forwarded-host": "evil.example",
+    }), false, "127.0.0.1")).toBe("board.tailnet.example");
   });
 });

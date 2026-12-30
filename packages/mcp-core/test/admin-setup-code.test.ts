@@ -61,6 +61,29 @@ describe("setup-code single-use consumption", () => {
     expect(await store.consumeSetupCode(created.code)).toBeNull();
   });
 
+  it("leaves the setup code unused after a failed password save and consumes it only after success", async () => {
+    await db.query("delete from admin_password");
+    await db.query("delete from admin_sessions");
+    await db.query("delete from admin_setup_grants");
+    await db.query("delete from admin_setup_codes");
+    const created = await store.createSetupCode();
+    const grant = await store.consumeSetupCode(created.code);
+    expect(grant?.grantToken).toBeTruthy();
+    await expect(store.saveFirstPassword({
+      password: "twelve-chars!",
+      grantToken: "not-the-grant",
+    })).rejects.toThrow(/missing, used, or expired/);
+    const unused = await db.query<{ consumed_at: unknown }>("select consumed_at from admin_setup_codes");
+    expect(unused.rows.every((row) => row.consumed_at == null)).toBe(true);
+    expect(await store.findValidGrant(grant!.grantToken)).toBeTruthy();
+    await store.saveFirstPassword({
+      password: "twelve-chars!",
+      grantToken: grant!.grantToken,
+    });
+    const used = await db.query<{ consumed_at: unknown }>("select consumed_at from admin_setup_codes");
+    expect(used.rows.some((row) => row.consumed_at != null)).toBe(true);
+  });
+
   it("stores the setup code hashed rather than in plaintext", async () => {
     const created = await store.createSetupCode();
     const rows = await db.query<{ code_hash: string }>("select code_hash from admin_setup_codes");

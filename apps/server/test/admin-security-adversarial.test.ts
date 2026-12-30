@@ -69,7 +69,7 @@ async function jsonRequest(
 ) {
   const res = await instance.app.request(`http://127.0.0.1:3000${path}`, {
     method: init.method ?? "GET",
-    headers: { "X-Open-MCP-Space": "spc_default", ...(init.headers ?? {}) },
+    headers: init.headers,
     body: init.body === undefined ? undefined : JSON.stringify(init.body),
   });
   const text = await res.text();
@@ -138,6 +138,65 @@ describe("adversarial admin CSRF, hosts, sessions, setup code, and recovery", ()
         }
       }
     }
+  });
+
+  it("rejects Sec-Fetch-Site cross-site on mutations even when Origin matches", async () => {
+    const crossSite = await secured.app.request("http://127.0.0.1:3000/api/auth/login", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "http://127.0.0.1:3000",
+        "sec-fetch-site": "cross-site",
+      },
+      body: JSON.stringify({ password: TEST_ADMIN_PASSWORD }),
+    });
+    expect(crossSite.status).toBe(403);
+    expect(await crossSite.json()).toMatchObject({ code: "cross_site_forbidden" });
+
+    const sameOrigin = await secured.app.request("http://127.0.0.1:3000/api/auth/login", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "http://127.0.0.1:3000",
+        "sec-fetch-site": "same-origin",
+      },
+      body: JSON.stringify({ password: TEST_ADMIN_PASSWORD }),
+    });
+    expect(sameOrigin.status).toBe(200);
+
+    const missing = await secured.app.request("http://127.0.0.1:3000/api/auth/login", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "http://127.0.0.1:3000",
+      },
+      body: JSON.stringify({ password: TEST_ADMIN_PASSWORD }),
+    });
+    expect(missing.status).toBe(200);
+
+    const read = await secured.app.request("http://127.0.0.1:3000/api/health", {
+      headers: { "sec-fetch-site": "cross-site" },
+    });
+    expect(read.status).toBe(200);
+
+    const tokenWrite = await secured.app.request("http://127.0.0.1:3000/api/directory", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${ADMIN_TOKEN}`,
+        "X-Open-MCP-Space": "spc_default",
+      },
+      body: JSON.stringify({ name: "Headerless Bot", handle: "headerless-bot", kind: "bot", role: "Agent" }),
+    });
+    expect(tokenWrite.status).toBe(201);
+
+    const created = await secured.keyStore.createKey({ label: "fetch-site-mcp" });
+    const mcp = await secured.app.request("http://127.0.0.1:3000/mcp", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${created.token}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    expect(mcp.status).toBe(200);
   });
 
   it("rejects Origin that does not match the request Host even when both hosts are allowlisted", async () => {
@@ -250,13 +309,24 @@ describe("adversarial admin CSRF, hosts, sessions, setup code, and recovery", ()
       adminPassword: TEST_ADMIN_PASSWORD,
       trustProxy: true,
     });
+    const bound = await listen(app, "127.0.0.1");
     try {
-      const res = await app.app.request("http://127.0.0.1:3000/api/health", {
-        headers: { host: "127.0.0.1:3000", "x-forwarded-host": "evil.example" },
+      const status = await new Promise<number>((resolve, reject) => {
+        const req = httpRequest({
+          hostname: "127.0.0.1",
+          port: bound.port,
+          path: "/api/health",
+          headers: { host: "127.0.0.1:3000", "x-forwarded-host": "evil.example" },
+        }, (res) => {
+          res.resume();
+          res.on("end", () => resolve(res.statusCode ?? 0));
+        });
+        req.on("error", reject);
+        req.end();
       });
-      expect(res.status).toBe(400);
-      expect(await res.json()).toMatchObject({ code: "host_not_allowed" });
+      expect(status).toBe(400);
     } finally {
+      await bound.close();
       await app.close();
     }
   });
@@ -541,7 +611,7 @@ describe("adversarial admin CSRF, hosts, sessions, setup code, and recovery", ()
       headers: browserHeaders({ cookie: cookieA }),
     });
     expect(revoked.status).toBe(200);
-    const afterOne = await secured.app.request("http://127.0.0.1:3000/api/directory", { headers: { cookie: cookieB, "X-Open-MCP-Space": "spc_default" } });
+    const afterOne = await secured.app.request("http://127.0.0.1:3000/api/directory", { headers: { cookie: cookieB } });
     expect(afterOne.status).toBe(401);
     const stillA = await secured.app.request("http://127.0.0.1:3000/api/directory", { headers: { cookie: cookieA, "X-Open-MCP-Space": "spc_default" } });
     expect(stillA.status).toBe(200);
@@ -551,7 +621,7 @@ describe("adversarial admin CSRF, hosts, sessions, setup code, and recovery", ()
       headers: browserHeaders({ cookie: cookieA }),
     });
     expect(logoutAll.status).toBe(200);
-    const afterAll = await secured.app.request("http://127.0.0.1:3000/api/directory", { headers: { cookie: cookieA, "X-Open-MCP-Space": "spc_default" } });
+    const afterAll = await secured.app.request("http://127.0.0.1:3000/api/directory", { headers: { cookie: cookieA } });
     expect(afterAll.status).toBe(401);
   });
 
@@ -563,7 +633,7 @@ describe("adversarial admin CSRF, hosts, sessions, setup code, and recovery", ()
     });
     const cookie = `omcp_admin=${cookieValue(login.res.headers.get("set-cookie"), "omcp_admin")}`;
     await secured.db.query("update admin_sessions set expires_at = now() - interval '1 minute'");
-    const listed = await secured.app.request("http://127.0.0.1:3000/api/directory", { headers: { cookie, "X-Open-MCP-Space": "spc_default" } });
+    const listed = await secured.app.request("http://127.0.0.1:3000/api/directory", { headers: { cookie } });
     expect(listed.status).toBe(401);
   });
 
@@ -940,6 +1010,127 @@ describe("adversarial admin CSRF, hosts, sessions, setup code, and recovery", ()
     } finally {
       await bound.close();
       await app.close();
+    }
+  });
+
+  it("rejects Origin values whose scheme or port does not match the registered origin", async () => {
+    const app = await createOpenMcpApp({
+      db: await createDbClient({ pgliteDataDir: "memory://" }),
+      pgliteDataDir: "memory://",
+      publicUrl: "https://board.tailnet.example",
+      adminPassword: TEST_ADMIN_PASSWORD,
+    });
+    try {
+      const post = (origin: string) => app.app.request("https://board.tailnet.example/api/auth/login", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          host: "board.tailnet.example",
+          origin,
+        },
+        body: JSON.stringify({ password: "wrong-password" }),
+      });
+      expect((await post("https://board.tailnet.example")).status).toBe(401);
+      expect((await post("https://board.tailnet.example:443")).status).toBe(401);
+      expect((await post("https://board.tailnet.example:9999")).status).toBe(403);
+      expect((await post("http://board.tailnet.example:8445")).status).toBe(403);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("ignores X-Forwarded-Host from a non-loopback peer and when trust proxy is off", async () => {
+    const open = await createOpenMcpApp({
+      db: await createDbClient({ pgliteDataDir: "memory://" }),
+      pgliteDataDir: "memory://",
+      adminPassword: TEST_ADMIN_PASSWORD,
+      trustProxy: false,
+    });
+    const loopback = await listen(open, "127.0.0.1");
+    try {
+      const status = await new Promise<number>((resolve, reject) => {
+        const req = httpRequest({
+          hostname: "127.0.0.1",
+          port: loopback.port,
+          path: "/api/health",
+          headers: { host: "127.0.0.1", "x-forwarded-host": "evil.example" },
+        }, (res) => {
+          res.resume();
+          res.on("end", () => resolve(res.statusCode ?? 0));
+        });
+        req.on("error", reject);
+        req.end();
+      });
+      expect(status).toBe(200);
+    } finally {
+      await loopback.close();
+      await open.close();
+    }
+
+    const trusted = await createOpenMcpApp({
+      db: await createDbClient({ pgliteDataDir: "memory://" }),
+      pgliteDataDir: "memory://",
+      adminPassword: TEST_ADMIN_PASSWORD,
+      trustProxy: true,
+    });
+    const bound = await listen(trusted, "0.0.0.0");
+    try {
+      const status = await new Promise<number>((resolve, reject) => {
+        const req = httpRequest({
+          hostname: nonLoopbackIPv4(),
+          port: bound.port,
+          path: "/api/health",
+          headers: { host: "127.0.0.1", "x-forwarded-host": "evil.example" },
+        }, (res) => {
+          res.resume();
+          res.on("end", () => resolve(res.statusCode ?? 0));
+        });
+        req.on("error", reject);
+        req.end();
+      });
+      expect(status).toBe(200);
+    } finally {
+      await bound.close();
+      await trusted.close();
+    }
+  });
+
+  it("does not consume a setup code after a weak password and consumes it after a successful save", async () => {
+    const locked = await createOpenMcpApp({
+      db: await createDbClient({ pgliteDataDir: "memory://" }),
+      pgliteDataDir: "memory://",
+      adminPassword: "",
+      adminToken: "",
+      insecureOpenAdmin: false,
+    });
+    try {
+      const created = await locked.adminStore.createSetupCode();
+      const submitted = await locked.app.request("http://127.0.0.1:3000/api/auth/setup-code", {
+        method: "POST",
+        headers: browserHeaders(),
+        body: JSON.stringify({ code: created.code }),
+      });
+      expect(submitted.status).toBe(200);
+      const grant = cookieValue(submitted.headers.get("set-cookie"), "omcp_setup");
+      const weak = await locked.app.request("http://127.0.0.1:3000/api/auth/password", {
+        method: "POST",
+        headers: browserHeaders({ cookie: `omcp_setup=${grant}` }),
+        body: JSON.stringify({ password: "short", confirm: "short" }),
+      });
+      expect(weak.status).toBe(400);
+      const unused = await locked.db.query<{ consumed_at: unknown }>("select consumed_at from admin_setup_codes");
+      expect(unused.rows.every((row) => row.consumed_at == null)).toBe(true);
+
+      const saved = await locked.app.request("http://127.0.0.1:3000/api/auth/password", {
+        method: "POST",
+        headers: browserHeaders({ cookie: `omcp_setup=${grant}` }),
+        body: JSON.stringify({ password: NEW_PASSWORD, confirm: NEW_PASSWORD }),
+      });
+      expect(saved.status).toBe(200);
+      const used = await locked.db.query<{ consumed_at: unknown }>("select consumed_at from admin_setup_codes");
+      expect(used.rows.some((row) => row.consumed_at != null)).toBe(true);
+    } finally {
+      await locked.close();
     }
   });
 });

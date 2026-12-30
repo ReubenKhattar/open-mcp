@@ -110,6 +110,20 @@ describe("encrypted backups", () => {
     expect(sessions.some((row) => row.userAgent === "CurrentPhone")).toBe(true);
   });
 
+  it("keeps the current install_kind and never clears open_admin_disabled on restore", async () => {
+    const { db, stateDir, backupDir } = await openDb();
+    opened.push(db);
+    const store = new AdminStore(db);
+    await store.setSetting("install_kind", "upgrade");
+    await store.setSetting("open_admin_disabled", "false");
+    const file = await writeBackup({ db, stateDir, backupDir, hookKey: HOOK, reason: "manual" });
+    await store.setSetting("install_kind", "fresh");
+    await store.setSetting("open_admin_disabled", "true");
+    await restoreBackup({ db, stateDir, backupPath: file, hookKey: HOOK });
+    expect(await store.getSetting("install_kind")).toBe("fresh");
+    expect(await store.getSetting("open_admin_disabled")).toBe("true");
+  });
+
   it("restores on the same install when the mirror is offline", async () => {
     const { db, stateDir, backupDir } = await openDb();
     opened.push(db);

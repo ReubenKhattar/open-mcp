@@ -256,7 +256,7 @@ async function main() {
       createdEnv = true;
       console.log(`[open-mcp setup] Created ${envPath} with generated 64-char OPEN_MCP_HOOK_KEY.`);
       console.log("[open-mcp setup] Store OPEN_MCP_HOOK_KEY separately from backups, for example in a password manager. Backups cannot be decrypted without it.");
-      console.log("[open-mcp setup] Setup does not write ADMIN_PASSWORD. Set a UI password from a local Board request, or use pnpm run admin:setup-code from a phone.");
+      console.log("[open-mcp setup] Setup does not write ADMIN_PASSWORD. Set a UI password from a local Board request, or use pnpm run admin:setup-code from a phone. The setup code is used up only when that password is saved.");
     } else {
       console.log(`[open-mcp setup] Using existing env file: ${envPath} (not overwritten).`);
       const existing = readEnvFile(envPath);
@@ -433,7 +433,7 @@ async function main() {
       console.log(`MCP endpoint    : ${mcpUrl}`);
       console.log(`Install kind    : ${installKind}`);
       console.log("Bind default    : HOST=127.0.0.1 (set HOST=0.0.0.0 for LAN/Docker).");
-      console.log("Admin UI        : set a UI password from a local request. Phone setup uses pnpm run admin:setup-code. Recovery is pnpm run admin:recover. Setup does not write ADMIN_PASSWORD.");
+      console.log("Admin UI        : set a UI password from a local request. Phone setup uses pnpm run admin:setup-code. Recovery is pnpm run admin:recover. Setup does not write ADMIN_PASSWORD. Agents use the omcp_ API key on /mcp.");
       if (openAdmin) {
         console.log("Open admin      : OPEN_MCP_INSECURE_OPEN_ADMIN is set. First run can set the password. Setup does not mint a key unless --label is passed.");
       }
