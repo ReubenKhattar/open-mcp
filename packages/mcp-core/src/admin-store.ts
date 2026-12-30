@@ -211,17 +211,24 @@ export class AdminStore {
     if (!trimmed) return null;
     return this.db.withTransaction(async (tx) => {
       const hash = sha256Hex(trimmed);
-      const consumed = await tx.query<{ id: string }>(
-        `update admin_setup_codes
-            set consumed_at = now()
+      const found = await tx.query<{ id: string }>(
+        `select id from admin_setup_codes
           where code_hash = $1
             and consumed_at is null
             and expires_at > now()
-          returning id`,
+          for update`,
         [hash],
       );
-      const row = consumed.rows[0];
+      const row = found.rows[0];
       if (!row) return null;
+      const outstanding = await tx.query<{ id: string }>(
+        `select id from admin_setup_grants
+          where code_id = $1
+            and consumed_at is null
+            and expires_at > now()`,
+        [row.id],
+      );
+      if (outstanding.rows[0]) return null;
       const grantToken = randomBytes(32).toString("base64url");
       const expiresAt = new Date(Date.now() + SETUP_GRANT_TTL_MS);
       await tx.query(
@@ -268,6 +275,12 @@ export class AdminStore {
           [grant.id],
         );
         if (!consumed.rowCount) throw new Error("Setup grant is missing, used, or expired.");
+        const codeConsumed = await tx.query(
+          `update admin_setup_codes set consumed_at = now()
+             where id = $1 and consumed_at is null returning id`,
+          [grant.codeId],
+        );
+        if (!codeConsumed.rowCount) throw new Error("Setup grant is missing, used, or expired.");
       }
       await store.setPasswordHash(hash);
       await store.disableOpenAdmin();

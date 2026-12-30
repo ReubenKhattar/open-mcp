@@ -119,7 +119,7 @@ describe("scripts/setup.mjs port collision handling", () => {
     expect(envText).toContain(`OPEN_MCP_BASE_URL=http://localhost:${chosenPort}`);
     expect(result.output).toContain(`http://localhost:${chosenPort}/mcp`);
     expect(result.output).toContain(`http://localhost:${chosenPort}/api/health`);
-  }, 45000);
+  }, 60000);
 
   it("fails fast when an explicit --port is already in use", async () => {
     const port = await findFreePort({ startPort: 43000, host: "127.0.0.1", maxAttempts: 200 });

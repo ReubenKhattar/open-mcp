@@ -53,9 +53,10 @@ import {
   hasRegisteredPublicHost,
   hostnameFromUrl,
   isLocalRequest,
+  isLoopbackAddress,
   originAllowed,
+  originMatchesRequestHost,
   requestHostHeader,
-  stripHostPort,
   type AllowedOrigin,
 } from "./request-security.js";
 
@@ -363,7 +364,11 @@ export async function createOpenMcpApp(
   }
 
   function currentHost(c: AdminContext): string {
-    const headerHost = requestHostHeader((name) => c.req.header(name), Boolean(config.trustProxy));
+    const headerHost = requestHostHeader(
+      (name) => c.req.header(name),
+      Boolean(config.trustProxy),
+      socketRemoteAddress(c),
+    );
     if (headerHost) return headerHost;
     try {
       return new URL(c.req.url).host;
@@ -413,7 +418,7 @@ export async function createOpenMcpApp(
     if (!hostAllowlistPending() && !allowedOriginForHost(host, allowedOrigins)) {
       return c.json({ error: "Host not allowed.", code: "host_not_allowed" }, 400);
     }
-    if (config.trustProxy) {
+    if (config.trustProxy && isLoopbackAddress(socketRemoteAddress(c))) {
       const forwardedHost = c.req.header("x-forwarded-host");
       if (!hostAllowlistPending() && forwardedHost && !allowedOriginForHost(forwardedHost, allowedOrigins)) {
         return c.json({ error: "Host not allowed.", code: "host_not_allowed" }, 400);
@@ -445,7 +450,7 @@ export async function createOpenMcpApp(
     const origin = c.req.header("origin");
     const host = currentHost(c);
     const originOk = hostAllowlistPending()
-      ? Boolean(origin && stripHostPort((() => { try { return new URL(origin).hostname; } catch { return ""; } })()) === stripHostPort(host))
+      ? originMatchesRequestHost(origin, host)
       : originAllowed(origin, host, allowedOrigins);
     if (!originOk) {
       return c.json({ error: "Origin not allowed.", code: "origin_not_allowed" }, 403);
@@ -923,6 +928,51 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
     } catch (err) {
       return routeError(c, err, "Could not add Space");
     }
+  });
+
+  app.use("/api/*", async (c, next) => {
+    await next();
+    const method = c.req.method.toUpperCase();
+    if (method === "GET" || method === "HEAD" || method === "OPTIONS") return;
+    if (!insecureOpenAdminActive()) return;
+    if (c.res.status >= 400) return;
+    await adminStore.recordAudit({
+      actorType: "admin_session",
+      actorLabel: "open-admin",
+      action: "open_admin_mutation",
+      entityType: "http",
+      entityId: c.req.path,
+      summary: `Open-admin ${method} ${c.req.path}`,
+    });
+  });
+
+  app.get("/api/sessions", async (c) => {
+    const sessions = await adminStore.listSessions();
+    const current = await sessionFromRequest(c);
+    return c.json({
+      sessions: sessions.map((session) => ({
+        ...session,
+        current: session.id === current?.id,
+      })),
+    });
+  });
+
+  app.delete("/api/sessions", async (c) => {
+    await adminStore.deleteAllSessions();
+    deleteCookie(c, "omcp_admin", { path: "/" });
+    await adminStore.recordAudit({
+      actorType: "admin_session",
+      actorLabel: "admin",
+      action: "logout",
+      entityType: "session",
+      summary: "Admin signed out every device.",
+    });
+    return c.json({ ok: true });
+  });
+
+  app.delete("/api/sessions/:id", async (c) => {
+    await adminStore.deleteSessionById(c.req.param("id"));
+    return c.json({ ok: true });
   });
 
   app.get("/api/events", async (c) => {
