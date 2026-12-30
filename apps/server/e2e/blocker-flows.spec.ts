@@ -37,15 +37,18 @@ test.describe("Board v2 blocker flows", () => {
       await page.getByRole("button", { name: "Continue" }).click();
       await expect(page.getByText("Owner, timezone, and Spaces")).toBeVisible();
       await page.getByLabel("Owner name").fill("Roob");
+      await page.getByLabel("Owner handle").fill("roob");
+      await page.getByLabel("Timezone").fill("America/New_York");
       await page.getByLabel("Space name").fill("Personal");
       await page.getByRole("button", { name: "Continue" }).click();
       await page.getByRole("button", { name: /already have a client|just need a key/i }).click();
       await page.getByLabel("Key label").fill(`first-run-${testInfo.project.name}`);
-      await page.getByRole("button", { name: "Continue" }).click();
+      await page.getByRole("button", { name: /Create key/ }).click();
       await expect(page.getByText("This key is shown once. Store it in the client. Board cannot show it again.")).toBeVisible();
-      const secret = (await page.locator("pre, code").filter({ hasText: /^omcp_/ }).first().innerText()).trim();
+      const secret = (await page.locator("[data-first-run-secret]").innerText()).trim();
       expect(secret.startsWith("omcp_")).toBe(true);
-      await page.getByRole("button", { name: /Done|Continue/ }).click();
+      await page.getByRole("button", { name: "Continue" }).click();
+      await page.getByRole("button", { name: /Done|Finish|Continue/ }).click();
       await expect(page.getByRole("heading", { name: "Work" }).first()).toBeVisible();
       await page.reload();
       await expect(page.getByText(secret)).toHaveCount(0);
@@ -347,15 +350,14 @@ test.describe("Board v2 blocker flows", () => {
     await page.goto(`${baseURL}/#/work`);
     const title = `Pulled ${Date.now()}`;
     await json(baseURL!, "/api/board", { method: "POST", body: JSON.stringify({ title, kind: "task" }) });
-    await expect(page.locator(".pull-to-refresh, [data-pull-refresh], .pull-refresh")).toHaveCount(1);
     await page.evaluate(() => {
       const target = document.querySelector(".work-screen") ?? document.body;
       const start = new Touch({ identifier: 1, target, clientX: 40, clientY: 80 });
-      const move = new Touch({ identifier: 1, target, clientX: 40, clientY: 220 });
+      const end = new Touch({ identifier: 1, target, clientX: 40, clientY: 220 });
       target.dispatchEvent(new TouchEvent("touchstart", { bubbles: true, touches: [start], changedTouches: [start] }));
-      target.dispatchEvent(new TouchEvent("touchmove", { bubbles: true, touches: [move], changedTouches: [move] }));
-      target.dispatchEvent(new TouchEvent("touchend", { bubbles: true, touches: [], changedTouches: [move] }));
+      target.dispatchEvent(new TouchEvent("touchend", { bubbles: true, touches: [], changedTouches: [end] }));
     });
+    await expect(page.getByRole("status").filter({ hasText: /Refreshing/ })).toBeVisible();
     await expect(page.getByText(title)).toBeVisible();
   });
 
