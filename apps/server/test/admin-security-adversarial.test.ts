@@ -764,33 +764,56 @@ describe("adversarial admin CSRF, hosts, sessions, setup code, and recovery", ()
     }
   });
 
-  it("rejects an unlisted Host on upgrade with 400 host_not_allowed even before a public host is registered", async () => {
+  it("lets an upgrade with no registered host accept requests and log a warning, then enforces the allowlist after registration", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "omcp-upgrade-host-"));
+    const seed = await createOpenMcpApp({
+      pgliteDataDir: dataDir,
+      adminPassword: TEST_ADMIN_PASSWORD,
+    });
+    await seed.adminStore.setSetting("install_kind", "upgrade");
+    await seed.close();
+
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     const upgraded = await createOpenMcpApp({
-      db: await createDbClient({ pgliteDataDir: "memory://" }),
-      pgliteDataDir: "memory://",
+      pgliteDataDir: dataDir,
       adminPassword: TEST_ADMIN_PASSWORD,
     });
     try {
-      await upgraded.adminStore.setSetting("install_kind", "upgrade");
+      expect(warn.mock.calls.some((call) => String(call[0]).includes("Host allowlist checks are off"))).toBe(true);
+      const accepted = await upgraded.app.request("http://evil.example/api/health", {
+        headers: { host: "evil.example" },
+      });
+      expect(accepted.status).toBe(200);
+      const config = await upgraded.app.request("http://127.0.0.1:3000/api/config");
+      expect(await config.json()).toMatchObject({
+        hostAllowlistPending: true,
+        hostAllowlistWarning: expect.stringContaining("Host allowlist"),
+      });
+
+      await upgraded.adminStore.registerAllowedHost("board.tailnet.example", true);
       const blocked = await upgraded.app.request("http://evil.example/api/health", {
         headers: { host: "evil.example" },
       });
       expect(blocked.status).toBe(400);
       expect(await blocked.json()).toMatchObject({ error: "Host not allowed.", code: "host_not_allowed" });
-
-      const csrf = await upgraded.app.request("http://evil.example/api/auth/login", {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          host: "evil.example",
-          origin: "http://evil.example",
-        },
-        body: JSON.stringify({ password: TEST_ADMIN_PASSWORD }),
-      });
-      expect(csrf.status).toBe(400);
-      expect(await csrf.json()).toMatchObject({ code: "host_not_allowed" });
     } finally {
+      warn.mockRestore();
       await upgraded.close();
+    }
+
+    const fresh = await createOpenMcpApp({
+      db: await createDbClient({ pgliteDataDir: "memory://" }),
+      pgliteDataDir: "memory://",
+      adminPassword: TEST_ADMIN_PASSWORD,
+    });
+    try {
+      const denied = await fresh.app.request("http://evil.example/api/health", {
+        headers: { host: "evil.example" },
+      });
+      expect(denied.status).toBe(400);
+      expect(await denied.json()).toMatchObject({ error: "Host not allowed.", code: "host_not_allowed" });
+    } finally {
+      await fresh.close();
     }
   });
 
@@ -829,6 +852,89 @@ describe("adversarial admin CSRF, hosts, sessions, setup code, and recovery", ()
       expect(await failedLogin("203.0.113.10")).toBe(401);
       expect(await failedLogin("203.0.113.11")).toBe(401);
       expect(await failedLogin("198.51.100.9")).toBe(429);
+    } finally {
+      await bound.close();
+      await app.close();
+    }
+  });
+
+  it("ignores forwarded client headers from a non-loopback peer even when trust proxy is on", async () => {
+    const app = await createOpenMcpApp({
+      db: await createDbClient({ pgliteDataDir: "memory://" }),
+      pgliteDataDir: "memory://",
+      adminPassword: TEST_ADMIN_PASSWORD,
+      trustProxy: true,
+      adminLoginMaxFailures: 2,
+      adminLoginGlobalMaxFailures: 30,
+      adminLoginWindowMs: 60_000,
+    });
+    const bound = await listen(app, "0.0.0.0");
+    try {
+      const failedLogin = (forwardedFor: string) => new Promise<number>((resolve, reject) => {
+        const req = httpRequest({
+          hostname: nonLoopbackIPv4(),
+          port: bound.port,
+          path: "/api/auth/login",
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            host: "127.0.0.1",
+            origin: "http://127.0.0.1",
+            "x-forwarded-for": forwardedFor,
+            "tailscale-user-login": `${forwardedFor}@example`,
+          },
+        }, (res) => {
+          res.resume();
+          res.on("end", () => resolve(res.statusCode ?? 0));
+        });
+        req.on("error", reject);
+        req.end(JSON.stringify({ password: "wrong-password" }));
+      });
+      expect(await failedLogin("203.0.113.10")).toBe(401);
+      expect(await failedLogin("203.0.113.11")).toBe(401);
+      expect(await failedLogin("198.51.100.9")).toBe(429);
+    } finally {
+      await bound.close();
+      await app.close();
+    }
+  });
+
+  it("keys the login bucket on Tailscale-User-Login when trust proxy is on behind loopback", async () => {
+    const app = await createOpenMcpApp({
+      db: await createDbClient({ pgliteDataDir: "memory://" }),
+      pgliteDataDir: "memory://",
+      publicUrl: "https://board.tailnet.example",
+      adminPassword: TEST_ADMIN_PASSWORD,
+      trustProxy: true,
+      adminLoginMaxFailures: 2,
+      adminLoginGlobalMaxFailures: 30,
+      adminLoginWindowMs: 60_000,
+    });
+    const bound = await listen(app);
+    try {
+      const failedLogin = (login: string) => new Promise<number>((resolve, reject) => {
+        const req = httpRequest({
+          hostname: "127.0.0.1",
+          port: bound.port,
+          path: "/api/auth/login",
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            host: "board.tailnet.example",
+            origin: "https://board.tailnet.example",
+            "tailscale-user-login": login,
+          },
+        }, (res) => {
+          res.resume();
+          res.on("end", () => resolve(res.statusCode ?? 0));
+        });
+        req.on("error", reject);
+        req.end(JSON.stringify({ password: "wrong-password" }));
+      });
+      expect(await failedLogin("phone-a@example")).toBe(401);
+      expect(await failedLogin("phone-a@example")).toBe(401);
+      expect(await failedLogin("phone-a@example")).toBe(429);
+      expect(await failedLogin("phone-b@example")).toBe(401);
     } finally {
       await bound.close();
       await app.close();
