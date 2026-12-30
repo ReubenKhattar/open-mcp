@@ -16,6 +16,7 @@ import {
 } from "../../api";
 import { errorMessage } from "../../lib/optional-api";
 import { enqueuePage, useInfiniteScroll } from "../../lib/paging";
+import { CHANGED_ELSEWHERE_RELOADED, isVersionConflict, versionedFetch } from "../../lib/versioned-fetch";
 import { strings } from "../../strings";
 
 export function DesktopMembers({
@@ -195,6 +196,7 @@ function MemberDetail({
   const [name, setName] = useState(member.name);
   const [handle, setHandle] = useState(member.handle);
   const [role, setRole] = useState(member.role);
+  const [version, setVersion] = useState(member.version);
   const [webhookUrl, setWebhookUrl] = useState(member.webhookUrl);
   const [bearer, setBearer] = useState("");
   const [hmac, setHmac] = useState("");
@@ -220,6 +222,7 @@ function MemberDetail({
     setName(member.name);
     setHandle(member.handle);
     setRole(member.role);
+    setVersion(member.version);
     setWebhookUrl(member.webhookUrl);
     setLabels(member.webhookLabels.join(", "));
     setEvents(member.webhookEvents);
@@ -272,24 +275,38 @@ function MemberDetail({
     });
   }
 
+  async function reloadAfterConflict() {
+    await onReload();
+    setNotice(CHANGED_ELSEWHERE_RELOADED);
+  }
+
   async function saveIdentity() {
     setError("");
+    setNotice("");
     try {
-      await apiFetch(`/api/directory/${member.id}`, {
+      const result = await versionedFetch<{ member: DirectoryMember }>(`/api/directory/${member.id}`, version, {
         method: "PATCH",
+        headers: versionHeaders(version),
         body: JSON.stringify({ name, handle, role, actor_id: actorId || undefined }),
       });
+      if (result.member?.version) setVersion(result.member.version);
       await onReload();
     } catch (err) {
+      if (isVersionConflict(err)) {
+        await reloadAfterConflict();
+        return;
+      }
       setError(errorMessage(err, "Failed to save identity"));
     }
   }
 
   async function saveWebhook() {
     setError("");
+    setNotice("");
     try {
-      const result = await apiFetch<{ signingSecret?: string }>(`/api/directory/${member.id}`, {
+      const result = await versionedFetch<{ member: DirectoryMember; signingSecret?: string }>(`/api/directory/${member.id}`, version, {
         method: "PATCH",
+        headers: versionHeaders(version),
         body: JSON.stringify({
           webhookUrl,
           webhookSecret: bearer || undefined,
@@ -300,10 +317,15 @@ function MemberDetail({
           actor_id: actorId || undefined,
         }),
       });
+      if (result.member?.version) setVersion(result.member.version);
       if (result.signingSecret) setShownSecret(result.signingSecret);
       setBearer("");
       await onReload();
     } catch (err) {
+      if (isVersionConflict(err)) {
+        await reloadAfterConflict();
+        return;
+      }
       setError(errorMessage(err, "Failed to save webhook"));
     }
   }
@@ -455,10 +477,16 @@ function MemberDetail({
               type="button"
               className="danger"
               onClick={() => {
-                void apiFetch(`/api/directory/${member.id}?revoke_keys=${revokeKeys ? "1" : "0"}`, { method: "DELETE", headers: versionHeaders(member.version) })
+                void versionedFetch(`/api/directory/${member.id}?revoke_keys=${revokeKeys ? "1" : "0"}`, version, { method: "DELETE", headers: versionHeaders(version) })
                   .then(() => onReload())
                   .then(onBack)
-                  .catch((err) => setError(errorMessage(err, "Remove failed")));
+                  .catch(async (err) => {
+                    if (isVersionConflict(err)) {
+                      await reloadAfterConflict();
+                      return;
+                    }
+                    setError(errorMessage(err, "Remove failed"));
+                  });
               }}
             >
               Confirm remove
@@ -568,6 +596,39 @@ function GroupDetail({
   const [addId, setAddId] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [version, setVersion] = useState(group.version);
+
+  useEffect(() => {
+    setName(group.name);
+    setUrl(group.webhookUrl);
+    setLabels(group.webhookLabels.join(", "));
+    setVersion(group.version);
+  }, [group]);
+
+  async function reloadAfterConflict() {
+    await onReload();
+    setNotice(CHANGED_ELSEWHERE_RELOADED);
+  }
+
+  async function saveGroup(body: Record<string, unknown>) {
+    setError("");
+    setNotice("");
+    try {
+      const result = await versionedFetch<{ group: AssignmentGroup }>(`/api/groups/${group.id}`, version, {
+        method: "PATCH",
+        headers: versionHeaders(version),
+        body: JSON.stringify({ ...body, actor_id: actorId || undefined }),
+      });
+      if (result.group?.version) setVersion(result.group.version);
+      await onReload();
+    } catch (err) {
+      if (isVersionConflict(err)) {
+        await reloadAfterConflict();
+        return;
+      }
+      setError(errorMessage(err, "Save failed"));
+    }
+  }
 
   return (
     <div className="member-detail">
@@ -577,7 +638,7 @@ function GroupDetail({
       <section className="card">
         <h2>Group</h2>
         <div className="field"><label htmlFor="group-name">Name</label><input id="group-name" value={name} onChange={(e) => setName(e.target.value)} /></div>
-        <button type="button" onClick={() => void apiFetch(`/api/groups/${group.id}`, { method: "PATCH", body: JSON.stringify({ name, actor_id: actorId || undefined }) }).then(onReload).catch((err) => setError(errorMessage(err, "Save failed")))}>{strings.save}</button>
+        <button type="button" onClick={() => void saveGroup({ name })}>{strings.save}</button>
       </section>
       <section className="card">
         <h2>Roster</h2>
@@ -585,7 +646,7 @@ function GroupDetail({
           {group.members.map((member) => (
             <li key={member.id} className="row space-between">
               <span>{member.name}</span>
-              <button type="button" className="secondary sm" onClick={() => void apiFetch(`/api/groups/${group.id}/members/${member.id}`, { method: "DELETE" }).then(onReload)}>Remove</button>
+              <button type="button" className="secondary sm" onClick={() => void versionedFetch<{ version?: number }>(`/api/groups/${group.id}/members/${member.id}`, version, { method: "DELETE", headers: versionHeaders(version) }).then((result) => { if (result.version) setVersion(result.version); return onReload(); }).catch(async (err) => { if (isVersionConflict(err)) { await reloadAfterConflict(); return; } setError(errorMessage(err, "Could not remove member")); })}>Remove</button>
             </li>
           ))}
         </ul>
@@ -596,7 +657,7 @@ function GroupDetail({
               <option key={member.id} value={member.id}>{member.name} (@{member.handle})</option>
             ))}
           </select>
-          <button type="button" disabled={!addId} onClick={() => void apiFetch(`/api/groups/${group.id}/members`, { method: "POST", headers: versionHeaders(group.version), body: JSON.stringify({ memberId: addId }) }).then(() => { setAddId(""); return onReload(); }).catch((err) => setError(errorMessage(err, "Could not add member")))}>Add</button>
+          <button type="button" disabled={!addId} onClick={() => void versionedFetch<{ version?: number }>(`/api/groups/${group.id}/members`, version, { method: "POST", headers: versionHeaders(version), body: JSON.stringify({ memberId: addId }) }).then((result) => { if (result.version) setVersion(result.version); setAddId(""); return onReload(); }).catch(async (err) => { if (isVersionConflict(err)) { await reloadAfterConflict(); return; } setError(errorMessage(err, "Could not add member")); })}>Add</button>
         </div>
       </section>
       <section className="card">
@@ -605,7 +666,7 @@ function GroupDetail({
         <div className="field"><label>Label subscriptions</label><input value={labels} onChange={(e) => setLabels(e.target.value)} /></div>
         <p className="muted">Bearer: {group.hasWebhookBearer ? "Set" : "Not set"}. HMAC: {group.hasWebhookSigningSecret ? "Set" : "Not set"}.</p>
         <div className="row">
-          <button type="button" onClick={() => void apiFetch(`/api/groups/${group.id}`, { method: "PATCH", headers: versionHeaders(group.version), body: JSON.stringify({ webhookUrl: url, webhookLabels: labels.split(",").map((item) => item.trim()).filter(Boolean) }) }).then(onReload).catch((err) => setError(errorMessage(err, "Save failed")))}>{strings.save}</button>
+          <button type="button" onClick={() => void saveGroup({ webhookUrl: url, webhookLabels: labels.split(",").map((item) => item.trim()).filter(Boolean) })}>{strings.save}</button>
           <button type="button" className="secondary" onClick={() => void apiFetch<WebhookPingResult>(`/api/groups/${group.id}/test-webhook`, { method: "POST", body: "{}" }).then((result) => setNotice(result.ok ? `HTTP ${result.status}` : result.text)).catch((err) => setError(errorMessage(err, "Ping failed")))}>{strings.testPing}</button>
         </div>
       </section>
@@ -619,7 +680,7 @@ function GroupDetail({
         className="danger"
         onClick={() => {
           if (!window.confirm(`Delete group ${group.name}? ${assignedCount} records leave this group queue and become unassigned to the group. The records are not deleted. ${group.members.length} roster members stay in the Directory. The group webhook is removed.`)) return;
-          void apiFetch(`/api/groups/${group.id}`, { method: "DELETE", headers: versionHeaders(group.version) }).then(onReload).then(onBack).catch((err) => setError(errorMessage(err, "Delete failed")));
+          void versionedFetch(`/api/groups/${group.id}`, version, { method: "DELETE", headers: versionHeaders(version) }).then(onReload).then(onBack).catch(async (err) => { if (isVersionConflict(err)) { await reloadAfterConflict(); return; } setError(errorMessage(err, "Delete failed")); });
         }}
       >
         Delete group

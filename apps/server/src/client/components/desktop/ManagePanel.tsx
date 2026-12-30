@@ -1,11 +1,13 @@
 import { useEffect, useState } from "react";
 import { apiFetch, type ProjectRecord } from "../../api";
 import { errorMessage, optionalFetch } from "../../lib/optional-api";
+import { CHANGED_ELSEWHERE_RELOADED, isVersionConflict, versionedFetch } from "../../lib/versioned-fetch";
 import { strings } from "../../strings";
 
 interface LabelRecord {
   id?: string;
   name: string;
+  version?: number;
 }
 
 export function ManagePanel({
@@ -35,6 +37,16 @@ export function ManagePanel({
     } finally {
       setLoading(false);
     }
+  }
+
+  async function refreshAfterConflict(err: unknown, fallback: string) {
+    if (isVersionConflict(err)) {
+      await onReload();
+      await loadLabels();
+      setError(CHANGED_ELSEWHERE_RELOADED);
+      return;
+    }
+    setError(errorMessage(err, fallback));
   }
 
   useEffect(() => {
@@ -71,14 +83,14 @@ export function ManagePanel({
           <li key={project.id} className="row space-between">
             <span>{project.name}{project.archivedAt ? " (archived)" : ""}</span>
             {project.archivedAt ? (
-              <button type="button" className="secondary sm" onClick={() => void apiFetch(`/api/projects/${project.id}/restore`, { method: "POST" }).then(onReload).catch((err) => setError(errorMessage(err, "Restore failed")))}>{strings.restore}</button>
+              <button type="button" className="secondary sm" onClick={() => void versionedFetch(`/api/projects/${project.id}/restore`, project.version, { method: "POST" }).then(onReload).catch((err) => void refreshAfterConflict(err, "Restore failed"))}>{strings.restore}</button>
             ) : (
               <button
                 type="button"
                 className="secondary sm"
                 onClick={() => {
                   if (!window.confirm(`Archive project ${project.name}? Records stay in the project and remain visible. New records cannot choose it until you restore it.`)) return;
-                  void apiFetch(`/api/projects/${project.id}/archive`, { method: "POST" }).then(onReload).catch((err) => setError(errorMessage(err, "Archive failed")));
+                  void versionedFetch(`/api/projects/${project.id}/archive`, project.version, { method: "POST" }).then(onReload).catch((err) => void refreshAfterConflict(err, "Archive failed"));
                 }}
               >
                 {strings.archive}

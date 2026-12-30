@@ -4,8 +4,15 @@ import { backupDownloadName } from "../../lib/backup-download";
 import { errorMessage, optionalFetch } from "../../lib/optional-api";
 import { enqueuePage, parseAuditRows, useInfiniteScroll } from "../../lib/paging";
 import type { SpaceRecord } from "../../lib/space";
+import { CHANGED_ELSEWHERE_RELOADED, isVersionConflict, versionedFetch } from "../../lib/versioned-fetch";
 import type { ThemePreference } from "../../lib/theme";
 import { strings } from "../../strings";
+
+function spaceVersion(space: SpaceRecord | null | undefined): number | undefined {
+  if (!space) return undefined;
+  const version = (space as SpaceRecord & { version?: number }).version;
+  return typeof version === "number" ? version : undefined;
+}
 
 interface SessionRow {
   id: string;
@@ -211,9 +218,16 @@ function SpacesSection({
           className="row"
           onSubmit={(e) => {
             e.preventDefault();
-            void apiFetch(`/api/spaces/${renameId}`, { method: "PATCH", body: JSON.stringify({ name: renameName }) })
+            void apiFetch(`/api/spaces/${renameId}`, { method: "PATCH", headers: versionHeaders(spaceVersion(spaces.find((space) => space.id === renameId))), body: JSON.stringify({ name: renameName }) })
               .then(() => { setRenameId(""); return onChanged(); })
-              .catch((err) => onError(errorMessage(err, "Could not rename Space")));
+              .catch((err) => {
+                if (isVersionConflict(err)) {
+                  void onChanged();
+                  onError(CHANGED_ELSEWHERE_RELOADED);
+                  return;
+                }
+                onError(errorMessage(err, "Could not rename Space"));
+              });
           }}
         >
           <input value={renameName} onChange={(e) => setRenameName(e.target.value)} aria-label="Rename Space" />
@@ -230,9 +244,16 @@ function SpacesSection({
             disabled={deleteTyped !== deleting.name}
             onClick={() => {
               void apiFetch(`/api/spaces/${deleting.id}/delete-preview`)
-                .then(() => apiFetch(`/api/spaces/${deleting.id}`, { method: "DELETE", body: JSON.stringify({ confirm: deleteTyped }) }))
+                .then(() => apiFetch(`/api/spaces/${deleting.id}`, { method: "DELETE", headers: versionHeaders(spaceVersion(deleting)), body: JSON.stringify({ confirm: deleteTyped }) }))
                 .then(() => { setDeleteId(""); return onChanged(); })
-                .catch((err) => onError(errorMessage(err, "Could not delete Space")));
+                .catch((err) => {
+                  if (isVersionConflict(err)) {
+                    void onChanged();
+                    onError(CHANGED_ELSEWHERE_RELOADED);
+                    return;
+                  }
+                  onError(errorMessage(err, "Could not delete Space"));
+                });
             }}
           >
             Delete Space
@@ -618,7 +639,14 @@ function HooksSection() {
                 <button type="button" className="secondary sm" onClick={() => void apiFetch(`/api/hooks/${hook.id}/test`, { method: "POST", body: "{}" })}>Test</button>
                 <button type="button" className="danger sm" onClick={() => {
                   if (!window.confirm(`Delete global hook ${hook.name}? Board stops sending events to ${hook.url} and cancels its queued deliveries. Delivery history for this hook stays.`)) return;
-                  void apiFetch(`/api/hooks/${hook.id}`, { method: "DELETE", headers: versionHeaders(hook.version) }).then(load).catch((err) => setError(errorMessage(err, "Delete failed")));
+                  void versionedFetch(`/api/hooks/${hook.id}`, hook.version, { method: "DELETE" }).then(load).catch((err) => {
+                    if (isVersionConflict(err)) {
+                      void load();
+                      setError(CHANGED_ELSEWHERE_RELOADED);
+                      return;
+                    }
+                    setError(errorMessage(err, "Delete failed"));
+                  });
                 }}>Delete</button>
               </span>
             </li>
