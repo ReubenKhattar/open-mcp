@@ -39,7 +39,7 @@ test.describe("Board PR6 UX", () => {
     });
 
     await page.goto("/#board");
-    await expect(page.getByRole("heading", { name: "Board" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Work" })).toBeVisible();
     await page.getByLabel("Theme").selectOption("dark");
     await expect(page.locator("html")).toHaveClass(/dark/);
     await page.reload();
@@ -47,7 +47,7 @@ test.describe("Board PR6 UX", () => {
     await expect(page.getByLabel("Theme")).toHaveValue("dark");
 
     await expect(page.getByText("Live")).toBeVisible();
-    await expect(page.getByRole("button", { name: /Overdue/ })).toBeVisible();
+    await expect(page.getByRole("tab", { name: /Overdue/ })).toBeVisible();
     await expect(page.getByText("PR6 overdue child")).toBeVisible();
     await expect(page.locator("tr").filter({ hasText: "PR6 overdue child" }).getByText("Overdue", { exact: true })).toBeVisible();
 
@@ -76,8 +76,7 @@ test.describe("Board PR6 UX", () => {
     await page.getByLabel("Select PR6 parent").check();
     await expect(page.getByRole("region", { name: "Bulk actions" })).toBeVisible();
     await page.getByLabel("Bulk set status").selectOption("done");
-    await page.getByRole("button", { name: "Apply Status" }).click();
-    await expect(page.locator("tr").filter({ hasText: "PR6 parent" }).getByRole("button", { name: "Done" }).first()).toBeVisible();
+    await expect(page.locator("tr").filter({ hasText: "PR6 parent" }).getByText("Done").first()).toBeVisible();
 
     await page.keyboard.press("n");
     await expect(page.getByRole("heading", { name: "New Record" })).toBeVisible();
@@ -87,7 +86,7 @@ test.describe("Board PR6 UX", () => {
     await expect(page.getByLabel("Global search")).toBeFocused();
 
     await page.goto("/#keys");
-    await expect(page.getByRole("heading", { name: "API Keys & Connect" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Connect", exact: true })).toBeVisible();
     const snippet = page.locator("pre.code-block").first();
     await expect(snippet).toBeVisible();
     const backgrounds = await snippet.locator("code").evaluate((el) => getComputedStyle(el).backgroundColor);

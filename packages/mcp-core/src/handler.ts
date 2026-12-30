@@ -245,6 +245,9 @@ export function createMcpHttpHandler(options: McpHandlerOptions) {
         const result = await runWithSpace(boundSpace, () =>
           options.registry.callTool(toolName, args, { identity, request }),
         );
+        if (result.isError && /actor_override_forbidden/i.test(result.text)) {
+          return rpcError(id, -32003, "This key cannot act as another member.", { code: "actor_override_forbidden" });
+        }
         if (result.rpcCode) {
           if (result.rpcCode === MCP_NOT_FOUND) {
             return rpcError(id, MCP_NOT_FOUND, "Not found.");

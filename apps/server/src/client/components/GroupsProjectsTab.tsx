@@ -257,10 +257,10 @@ export function GroupsProjectsTab({
                 <span className="pill accent">{countForGroup(g.name)}</span>
               </div>
               <div className="muted">{g.description || g.slug}</div>
-              <div className="muted" style={{ marginTop: 6 }}>{g.webhookUrl || "No group webhook"}{g.hasWebhookSigningSecret ? " · signing set" : ""}{g.webhookLabels?.length ? ` · ${g.webhookLabels.join(", ")}` : ""}</div>
+              <div className="muted mt-6">{g.webhookUrl || "No group webhook"}{g.hasWebhookSigningSecret ? " · signing set" : ""}{g.webhookLabels?.length ? ` · ${g.webhookLabels.join(", ")}` : ""}</div>
               {g.lanHttpGrandfathered && <span className="pill warn">LAN http – grandfathered</span>}
-              {ping[g.id] && <div className="muted" style={{ marginTop: 4 }}>{ping[g.id]}</div>}
-              <div className="row" style={{ marginTop: 10 }}>
+              {ping[g.id] && <div className="muted mt-4">{ping[g.id]}</div>}
+              <div className="row mt-10">
                 {roster.length === 0 ? <span className="muted">No members yet</span> : roster.map((member) => (
                   <span key={member.id} className="chip active">
                     {member.name}
@@ -268,7 +268,7 @@ export function GroupsProjectsTab({
                   </span>
                 ))}
               </div>
-              <div className="row" style={{ marginTop: 10 }}>
+              <div className="row mt-10">
                 <select
                   aria-label={`Add member to ${g.name}`}
                   value={addMember[g.id] ?? ""}
@@ -314,7 +314,7 @@ export function GroupsProjectsTab({
                     {editingProject === p.id ? (
                       <div onClick={(e) => e.stopPropagation()}>
                         <input value={editName} onChange={(e) => setEditName(e.target.value)} aria-label="Project name" />
-                        <input value={editDesc} onChange={(e) => setEditDesc(e.target.value)} aria-label="Project description" style={{ marginTop: 6 }} />
+                        <input value={editDesc} onChange={(e) => setEditDesc(e.target.value)} aria-label="Project description" className="mt-6" />
                       </div>
                     ) : (
                       <>

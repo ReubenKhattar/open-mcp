@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { mkdirSync } from "node:fs";
 import { expect, test } from "@playwright/test";
+import { screenshotPath } from "./helpers";
 
 type Captured = {
   headers: IncomingMessage["headers"];
@@ -74,17 +74,16 @@ test.describe("Board reliable queue UX", () => {
         return (deliveries.body.deliveries as { status: string }[]).some((item) => item.status === "retrying" || item.status === "dead" || item.status === "pending");
       }).toBeTruthy();
 
-      mkdirSync("/opt/cursor/artifacts", { recursive: true });
       await signInUi(page, origin);
-      await page.getByTitle("Directory").click();
-      await page.getByRole("heading", { name: "Webhook Delivery Log" }).waitFor();
-      await page.locator(".delivery-table").screenshot({ path: "/opt/cursor/artifacts/delivery-log-retry-dead-light.png" });
+      await page.getByRole("button", { name: "Settings" }).click();
+      await page.getByRole("heading", { name: "Delivery", exact: true }).waitFor();
+      await page.locator(".delivery-table").screenshot({ path: screenshotPath("delivery-log-retry-dead-light.png") });
       await page.evaluate(() => {
         localStorage.setItem("open-mcp-theme", "dark");
         document.documentElement.dataset.theme = "dark";
         document.documentElement.classList.add("dark");
       });
-      await page.locator(".delivery-table").screenshot({ path: "/opt/cursor/artifacts/delivery-log-retry-dead-dark.png" });
+      await page.locator(".delivery-table").screenshot({ path: screenshotPath("delivery-log-retry-dead-dark.png") });
 
       online = true;
       const listed = await json(origin, `/api/webhooks/deliveries?target_id=${memberId}`);
@@ -107,25 +106,30 @@ test.describe("Board reliable queue UX", () => {
       }
 
       await applyTheme("light");
+      await page.getByRole("button", { name: "Members" }).click();
       const localCard = page.locator(".member-card").filter({ hasText: "Local Runtime" });
-      await localCard.getByRole("button", { name: "Edit" }).click();
-      await page.getByRole("heading", { name: "Edit member" }).scrollIntoViewIfNeeded();
-      await page.locator(".card").filter({ has: page.getByRole("heading", { name: "Edit member" }) }).screenshot({
-        path: "/opt/cursor/artifacts/target-settings-signing-labels-lan-light.png",
+      await localCard.click();
+      await page.getByRole("heading", { name: "Webhook" }).scrollIntoViewIfNeeded();
+      await page.locator(".card").filter({ has: page.getByRole("heading", { name: "Webhook" }) }).screenshot({
+        path: screenshotPath("target-settings-signing-labels-lan-light.png"),
       });
-      await page.getByRole("heading", { name: "LAN webhook settings" }).scrollIntoViewIfNeeded();
-      await page.locator(".card").filter({ has: page.getByRole("heading", { name: "LAN webhook settings" }) }).screenshot({
-        path: "/opt/cursor/artifacts/lan-http-setting-light.png",
+      await page.getByRole("button", { name: "Settings" }).click();
+      await page.getByRole("heading", { name: "Network" }).scrollIntoViewIfNeeded();
+      await page.locator(".card").filter({ has: page.getByRole("heading", { name: "Network" }) }).screenshot({
+        path: screenshotPath("lan-http-setting-light.png"),
       });
 
       await applyTheme("dark");
-      await page.getByRole("heading", { name: "Edit member" }).scrollIntoViewIfNeeded();
-      await page.locator(".card").filter({ has: page.getByRole("heading", { name: "Edit member" }) }).screenshot({
-        path: "/opt/cursor/artifacts/target-settings-signing-labels-lan-dark.png",
+      await page.getByRole("button", { name: "Members" }).click();
+      await page.locator(".member-card").filter({ hasText: "Local Runtime" }).click();
+      await page.getByRole("heading", { name: "Webhook" }).scrollIntoViewIfNeeded();
+      await page.locator(".card").filter({ has: page.getByRole("heading", { name: "Webhook" }) }).screenshot({
+        path: screenshotPath("target-settings-signing-labels-lan-dark.png"),
       });
-      await page.getByRole("heading", { name: "LAN webhook settings" }).scrollIntoViewIfNeeded();
-      await page.locator(".card").filter({ has: page.getByRole("heading", { name: "LAN webhook settings" }) }).screenshot({
-        path: "/opt/cursor/artifacts/lan-http-setting-dark.png",
+      await page.getByRole("button", { name: "Settings" }).click();
+      await page.getByRole("heading", { name: "Network" }).scrollIntoViewIfNeeded();
+      await page.locator(".card").filter({ has: page.getByRole("heading", { name: "Network" }) }).screenshot({
+        path: screenshotPath("lan-http-setting-dark.png"),
       });
 
       await json(origin, "/api/settings", { method: "PATCH", body: JSON.stringify({ allowLanHttp: true, revokeGrandfatheredLanHttp: false }) });
@@ -144,29 +148,36 @@ test.describe("Board reliable queue UX", () => {
       await json(origin, `/api/directory/${(lan.body.member as { id: string }).id}/test-webhook`, { method: "POST", body: "{}" });
 
       await applyTheme("light");
-      await page.getByTitle("Directory").click();
+      await page.getByRole("button", { name: "Members" }).click();
       await page.reload();
-      await page.getByText("LAN http – grandfathered").first().waitFor();
-      await expect(page.getByLabel("Allow plain HTTP webhooks to LAN / Docker / .local targets")).not.toBeChecked();
-      await page.locator(".member-card").filter({ hasText: "Grandfathered Runtime" }).screenshot({
-        path: "/opt/cursor/artifacts/grandfathered-badge-directory-light.png",
+      await expect(page.getByRole("heading", { name: "Members" }).first()).toBeVisible();
+      const grandfathered = page.locator(".member-card").filter({ hasText: "Grandfathered Runtime" });
+      await expect(grandfathered).toBeVisible();
+      await grandfathered.screenshot({
+        path: screenshotPath("grandfathered-badge-directory-light.png"),
       });
-      await page.getByRole("heading", { name: "Webhook Delivery Log" }).scrollIntoViewIfNeeded();
-      await page.locator(".delivery-table").screenshot({ path: "/opt/cursor/artifacts/grandfathered-badge-delivery-log-light.png" });
-      await page.getByRole("heading", { name: "LAN webhook settings" }).scrollIntoViewIfNeeded();
-      await page.locator(".card").filter({ has: page.getByRole("heading", { name: "LAN webhook settings" }) }).screenshot({
-        path: "/opt/cursor/artifacts/revoke-grandfathered-setting-light.png",
+      await page.getByRole("button", { name: "Settings" }).click();
+      await page.getByRole("heading", { name: "Delivery", exact: true }).scrollIntoViewIfNeeded();
+      await page.locator(".delivery-table").screenshot({ path: screenshotPath("grandfathered-badge-delivery-log-light.png") });
+      await page.getByRole("heading", { name: "Network" }).scrollIntoViewIfNeeded();
+      await expect(page.getByLabel("Allow LAN HTTP webhook targets")).not.toBeChecked();
+      await page.locator(".card").filter({ has: page.getByRole("heading", { name: "Network" }) }).screenshot({
+        path: screenshotPath("revoke-grandfathered-setting-light.png"),
       });
 
       await applyTheme("dark");
-      await page.locator(".member-card").filter({ hasText: "Grandfathered Runtime" }).screenshot({
-        path: "/opt/cursor/artifacts/grandfathered-badge-directory-dark.png",
+      await page.getByRole("button", { name: "Members" }).click();
+      const grandfatheredDark = page.locator(".member-card").filter({ hasText: "Grandfathered Runtime" });
+      await expect(grandfatheredDark).toBeVisible();
+      await grandfatheredDark.screenshot({
+        path: screenshotPath("grandfathered-badge-directory-dark.png"),
       });
-      await page.getByRole("heading", { name: "Webhook Delivery Log" }).scrollIntoViewIfNeeded();
-      await page.locator(".delivery-table").screenshot({ path: "/opt/cursor/artifacts/grandfathered-badge-delivery-log-dark.png" });
-      await page.getByRole("heading", { name: "LAN webhook settings" }).scrollIntoViewIfNeeded();
-      await page.locator(".card").filter({ has: page.getByRole("heading", { name: "LAN webhook settings" }) }).screenshot({
-        path: "/opt/cursor/artifacts/revoke-grandfathered-setting-dark.png",
+      await page.getByRole("button", { name: "Settings" }).click();
+      await page.getByRole("heading", { name: "Delivery", exact: true }).scrollIntoViewIfNeeded();
+      await page.locator(".delivery-table").screenshot({ path: screenshotPath("grandfathered-badge-delivery-log-dark.png") });
+      await page.getByRole("heading", { name: "Network" }).scrollIntoViewIfNeeded();
+      await page.locator(".card").filter({ has: page.getByRole("heading", { name: "Network" }) }).screenshot({
+        path: screenshotPath("revoke-grandfathered-setting-dark.png"),
       });
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));

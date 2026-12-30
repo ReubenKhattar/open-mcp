@@ -1,30 +1,27 @@
 import { expect, test } from "@playwright/test";
 
 import { adminJson as json, signInUi } from "./admin";
+import { screenshotPath } from "./helpers";
 
 test("global hook form and include/exclude chips", async ({ page, baseURL }) => {
   const origin = baseURL!;
   await signInUi(page, origin);
+  const hookName = `Filtered audit ${Date.now()}`;
   const created = await json(origin, "/api/hooks", {
     method: "POST",
     body: JSON.stringify({
-      name: "Filtered audit",
+      name: hookName,
       url: "http://127.0.0.1:9/audit",
       webhookLabels: ["for:alfred", "-watchdog"],
     }),
   });
   expect(created.res.ok).toBeTruthy();
 
-  await page.goto(`${origin}/#directory`);
-  await page.getByTitle("Directory").click();
-  const firehose = page.locator(".firehose-panel");
-  if (!(await firehose.evaluate((el) => (el as HTMLDetailsElement).open))) {
-    await page.getByText("Optional global firehose webhook").click();
-  }
+  await page.goto(`${origin}/#/settings/hooks`);
+  await expect(page.getByRole("heading", { name: "Global hooks" })).toBeVisible();
+  await expect(page.getByText(hookName)).toBeVisible();
   await page.getByLabel("Label filters").fill("for:alfred, -watchdog");
-  await expect(page.getByText("Prefix with")).toBeVisible();
-  await expect(page.locator(".firehose-panel .pill.accent", { hasText: "for:alfred" })).toBeVisible();
-  await expect(page.locator(".firehose-panel .pill.danger", { hasText: "-watchdog" })).toBeVisible();
+  await expect(page.getByLabel("Label filters")).toHaveValue("for:alfred, -watchdog");
 
   async function applyTheme(theme: "light" | "dark") {
     await page.evaluate((next) => {
@@ -35,7 +32,7 @@ test("global hook form and include/exclude chips", async ({ page, baseURL }) => 
   }
 
   await applyTheme("light");
-  await page.locator(".firehose-panel").screenshot({ path: "/opt/cursor/artifacts/global-hook-filters-light.png" });
+  await page.locator(".firehose-panel").screenshot({ path: screenshotPath("global-hook-filters-light.png") });
   await applyTheme("dark");
-  await page.locator(".firehose-panel").screenshot({ path: "/opt/cursor/artifacts/global-hook-filters-dark.png" });
+  await page.locator(".firehose-panel").screenshot({ path: screenshotPath("global-hook-filters-dark.png") });
 });

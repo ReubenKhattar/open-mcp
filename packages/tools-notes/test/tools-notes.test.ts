@@ -162,8 +162,17 @@ describe("@open-mcp/tools-notes", () => {
     const picked = await registry.callTool("pickup", { project: "Platform Core" }, ctxBotB);
     expect(picked.text).toContain("Add health endpoint");
 
-    const claimed = await registry.callTool("claim", { name: noteId, expected_version: (await store.getNoteById(noteId))?.version }, ctxBotB);
-    expect(claimed.text).toContain("Backend Team");
+    const unbound = await registry.callTool("claim", { name: noteId, expected_version: (await store.getNoteById(noteId))?.version }, ctxBotB);
+    expect(unbound.isError).toBe(true);
+    expect(unbound.text).toContain("not bound to a Directory member");
+    expect(unbound.text).not.toMatch(/not found/i);
+
+    const backend = await store.createMember({ name: "Backend Team", handle: "backend-team", kind: "bot" });
+    const claimed = await registry.callTool("claim", { name: noteId, expected_version: (await store.getNoteById(noteId))?.version }, {
+      identity: { ...ctxBotB.identity, memberId: backend.id },
+    });
+    expect(claimed.isError).toBeFalsy();
+    expect(claimed.text).toContain("backend-team");
 
     const completed = await registry.callTool(
       "complete",
@@ -179,7 +188,7 @@ describe("@open-mcp/tools-notes", () => {
     expect(reopened.text).toContain("Reopened");
     const afterReopen = await store.getNoteById(noteId);
     expect(afterReopen?.status).toBe("open");
-    expect(afterReopen?.claimedBy).toBe("");
+    expect(afterReopen?.assignedToId).toBe(backend.id);
 
     // Archive project & delete temporary group
     const ap = await registry.callTool("archive_project", { id: "Platform Core", expected_version: (await store.listProjects(true)).find((project) => project.name === "Platform Core")?.version }, ctxBotA);
@@ -223,6 +232,8 @@ describe("@open-mcp/tools-notes", () => {
     const got = await registry.callTool("get_note", { id }, ctxBotA);
     expect(got.text).toContain("Added section 3.");
     expect(got.text).toContain("Engineering");
+    expect(got.text).toContain("space_id: spc_default");
+    expect(got.text).toContain("space_slug: default");
 
     const readRes = await registry.callTool("read_note", { name: "Architecture Plan" }, ctxBotA);
     expect(readRes.text).toContain("Architecture Plan");

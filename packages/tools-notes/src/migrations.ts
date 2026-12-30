@@ -659,4 +659,16 @@ export const NOTES_MIGRATIONS: DbMigration[] = [
         on webhook_deliveries (space_id, status, next_attempt_at, created_at);
     `,
   },
+  {
+    id: "notes_0014_first_run",
+    sql: `
+      insert into board_settings (key, value, updated_at)
+      select 'install_kind', 'upgrade', now()
+      where not exists (select 1 from board_settings where key = 'install_kind')
+        and (
+          exists (select 1 from board_notes)
+          or exists (select 1 from directory_members)
+        );
+    `,
+  },
 ];

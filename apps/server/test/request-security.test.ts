@@ -5,6 +5,8 @@ import {
   cookieShouldBeSecure,
   isLocalRequest,
   originAllowed,
+  originMatchesRequestHost,
+  secFetchSiteAllowed,
   requestHostHeader,
   stripHostPort,
 } from "../src/server/request-security.js";
@@ -127,6 +129,24 @@ describe("request security helpers", () => {
     const explicitHttp = buildAllowedOrigins({ allowedHostsEnv: "http://board.tailnet.example" });
     expect(allowedOriginForHost("board.tailnet.example", explicitHttp)).toMatchObject({ https: false });
     expect(cookieShouldBeSecure("board.tailnet.example", explicitHttp)).toBe(false);
+  });
+
+  it("allows same-origin, same-site, none, and a missing Sec-Fetch-Site header", () => {
+    expect(secFetchSiteAllowed(undefined)).toBe(true);
+    expect(secFetchSiteAllowed("")).toBe(true);
+    expect(secFetchSiteAllowed("same-origin")).toBe(true);
+    expect(secFetchSiteAllowed("same-site")).toBe(true);
+    expect(secFetchSiteAllowed("none")).toBe(true);
+    expect(secFetchSiteAllowed("cross-site")).toBe(false);
+    expect(secFetchSiteAllowed(" Cross-Site ")).toBe(false);
+  });
+
+  it("during a pending upgrade, requires https Origin on a non-loopback Host", () => {
+    expect(originMatchesRequestHost("http://board.tailnet.example", "board.tailnet.example", { pendingUpgrade: true })).toBe(false);
+    expect(originMatchesRequestHost("https://board.tailnet.example", "board.tailnet.example", { pendingUpgrade: true })).toBe(true);
+    expect(originMatchesRequestHost("http://127.0.0.1:3000", "127.0.0.1:3000", { pendingUpgrade: true })).toBe(true);
+    expect(originMatchesRequestHost("http://localhost:3000", "localhost:3000", { pendingUpgrade: true })).toBe(true);
+    expect(originMatchesRequestHost("http://[::1]:3000", "[::1]:3000", { pendingUpgrade: true })).toBe(true);
   });
 
   it("ignores X-Forwarded-Host while trust proxy is off", () => {

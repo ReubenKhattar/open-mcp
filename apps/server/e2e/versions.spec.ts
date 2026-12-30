@@ -3,6 +3,7 @@ import { expect, test } from "@playwright/test";
 import { adminJson as json, signInUi } from "./admin";
 
 test.describe("Board version UI", () => {
+  test.use({ serviceWorkers: "block" });
   test("keeps drafts, shows live conflicts, and refreshes after links", async ({ page, baseURL }) => {
     const origin = baseURL!;
     await signInUi(page, origin);
@@ -38,7 +39,7 @@ test.describe("Board version UI", () => {
     await expect(page.getByText("This record changed while you were editing.")).toBeVisible({ timeout: 10000 });
     await expect(page.getByRole("dialog").locator("input").first()).toHaveValue(`Draft title ${stamp}`);
 
-    await expect(page.getByRole("button", { name: "Save" })).toBeDisabled();
+    await expect(page.locator("#record-save")).toBeDisabled();
     await expect(page.getByText("This record changed while you were editing.")).toBeVisible();
     await expect(page.getByRole("dialog").locator("input").first()).toHaveValue(`Draft title ${stamp}`);
 
@@ -72,7 +73,7 @@ test.describe("Board version UI", () => {
     await expect(page.getByRole("dialog").getByRole("button", { name: target.title })).toBeVisible();
     await expect(page.getByText("This record changed while you were editing.")).toHaveCount(0);
     await expect(page.getByRole("dialog").locator("input").first()).toHaveValue(`Saved after link ${stamp}`);
-    await page.getByRole("button", { name: "Save" }).click();
+    await page.locator("#record-save").click();
     await expect(page.getByRole("dialog").getByRole("heading", { name: `Saved after link ${stamp}` })).toBeVisible();
     await expect(page.getByText("This record changed while you were editing.")).toHaveCount(0);
   });
@@ -120,7 +121,7 @@ test.describe("Board version UI", () => {
     await page.getByRole("button", { name: "Add link" }).click();
     await expect(page.getByText("This record changed while you were editing.")).toBeVisible({ timeout: 10000 });
     await expect(page.getByRole("dialog").locator("input").first()).toHaveValue(`Draft after race ${stamp}`);
-    const save = page.getByRole("button", { name: "Save" });
+    const save = page.locator("#record-save");
     await expect(save).toBeDisabled();
     await save.click({ force: true });
     const after = await json(origin, `/api/board/${note.id}`);
@@ -139,14 +140,15 @@ test.describe("Board version UI", () => {
     });
     const note = created.body.note as { id: string; version: number };
     await page.goto("/#board");
+    await expect(page.getByLabel(`Select Bulk conflict ${stamp}`)).toBeVisible();
     await page.getByLabel(`Select Bulk conflict ${stamp}`).check();
+    await expect(page.getByRole("region", { name: "Bulk actions" })).toBeVisible();
     await json(origin, `/api/board/${note.id}`, {
       method: "PATCH",
       headers: { "If-Match": `"${note.version}"` },
       body: JSON.stringify({ body: "Someone else edited" }),
     });
     await page.getByLabel("Bulk set status").selectOption("done");
-    await page.getByRole("button", { name: "Apply Status" }).click();
     await expect(page.getByText(`Bulk conflict ${stamp} changed while you were editing.`)).toBeVisible();
   });
 });

@@ -256,12 +256,12 @@ describe("admin login rate limits", () => {
       }
 
       const session = await app.app.request("http://127.0.0.1:3000/api/directory", {
-        headers: { cookie },
+        headers: { cookie, "X-Open-MCP-Space": "spc_default" },
       });
       expect(session.status).toBe(200);
 
       const token = await app.app.request("http://127.0.0.1:3000/api/directory", {
-        headers: { authorization: `Bearer ${TEST_ADMIN_PASSWORD}` },
+        headers: { authorization: `Bearer ${TEST_ADMIN_PASSWORD}`, "X-Open-MCP-Space": "spc_default" },
       });
       expect(token.status).toBe(200);
 

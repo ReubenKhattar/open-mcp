@@ -1,3 +1,5 @@
+import { DEFAULT_SPACE_ID, SPACE_HEADER, readStoredSpaceId } from "./lib/space";
+
 export interface AppConfig {
   serverName: string;
   appName: string;
@@ -78,6 +80,8 @@ export interface MemberDeletePreview {
 
 export interface BoardNote {
   id: string;
+  spaceId: string;
+  spaceSlug: string;
   title: string;
   body: string;
   project: string;
@@ -104,6 +108,10 @@ export interface BoardNote {
   parentId: string;
   dueAt: string;
   slaAt: string;
+  dueOn?: string;
+  dueDateOnly?: boolean;
+  slaOn?: string;
+  slaDateOnly?: boolean;
   dueEscalatedAt: string;
   slaEscalatedAt: string;
   version: number;
@@ -159,6 +167,7 @@ export interface ApiKeyRecord {
   lastUsedAt: string | null;
   revokedAt: string | null;
   memberId: string | null;
+  fingerprint?: string;
   spaceId?: string;
   access?: "read" | "write";
   projectIds?: string[];
@@ -209,6 +218,19 @@ export interface BoardSettings {
   webhookMaxAttempts: number;
   webhookRetryMs: number;
   webhookMaxAgeMs: number;
+  publicUrl?: string;
+  timezone?: string;
+  timezoneConfirmed?: boolean;
+  auditRetentionDays?: number;
+  deliveryRetentionDays?: number;
+  backupInterval?: string;
+  backupRetention?: number;
+  backupMirrorDir?: string;
+  grandfatheredTargetCount?: number;
+  trustProxy?: boolean;
+  insecureOpenAdmin?: boolean;
+  rateLimit?: { loginFailures?: number; globalFailures?: number };
+  tokens?: { adminTokenSet?: boolean; mcpTokenSet?: boolean; mcpTokenSpace?: string };
 }
 
 export interface KeyAuditEvent {
@@ -239,6 +261,7 @@ export interface NoteHookRecord {
 
 export interface BoardPayload {
   notes: BoardNote[];
+  nextCursor?: string | null;
   projects: ProjectRecord[];
   groups: AssignmentGroup[];
   members: DirectoryMember[];
@@ -251,45 +274,91 @@ export interface WebhookPingResult {
   text: string;
 }
 
-export class ApiError extends Error {
-  status: number;
-  body: Record<string, unknown>;
-  constructor(message: string, status: number, body: Record<string, unknown>) {
-    super(message);
-    this.name = "ApiError";
-    this.status = status;
-    this.body = body;
-  }
+let currentSpaceId = typeof localStorage === "undefined" ? DEFAULT_SPACE_ID : readStoredSpaceId();
+let onUnauthorized: (() => void) | null = null;
+
+export function setApiSpaceId(id: string): void {
+  currentSpaceId = id || DEFAULT_SPACE_ID;
+}
+
+export function getApiSpaceId(): string {
+  return currentSpaceId;
 }
 
 export function versionHeaders(version: number | undefined): Record<string, string> {
   return version ? { "If-Match": `"${version}"` } : {};
 }
 
-let unauthorizedHandler: (() => void) | null = null;
-
 export function setUnauthorizedHandler(handler: (() => void) | null): void {
-  unauthorizedHandler = handler;
+  onUnauthorized = handler;
+}
+
+export class ApiError extends Error {
+  status: number;
+  code: string;
+  retryAfter: string | null;
+  body: unknown;
+  constructor(message: string, status: number, code = "", retryAfter: string | null = null, body: unknown = null) {
+    super(message);
+    this.status = status;
+    this.code = code;
+    this.retryAfter = retryAfter;
+    this.body = body;
+  }
+}
+
+const BOARD_WIDE_PREFIXES = [
+  "/api/spaces",
+  "/api/backups",
+  "/api/auth/password",
+  "/api/settings",
+  "/api/config",
+  "/api/sessions",
+  "/api/first-run",
+  "/api/allowed-hosts",
+  "/api/public-url",
+  "/api/webhooks/revoke-grandfathered-lan-http",
+  "/api/connect/test",
+  "/api/audit",
+  "/api/health",
+  "/api/auth/login",
+  "/api/auth/logout",
+  "/api/auth/setup-code",
+];
+
+function isBoardWide(path: string): boolean {
+  const clean = path.split("?")[0] ?? path;
+  return BOARD_WIDE_PREFIXES.some((prefix) => clean === prefix || clean.startsWith(`${prefix}/`));
 }
 
 export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers);
+  if (!headers.has("Content-Type") && init?.body && !(init.body instanceof FormData) && !(init.body instanceof Blob)) {
+    headers.set("Content-Type", "application/json");
+  }
+  if (!isBoardWide(path) && !headers.has(SPACE_HEADER)) headers.set(SPACE_HEADER, currentSpaceId);
   const res = await fetch(path, {
     ...init,
-    headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers ?? {}),
-    },
+    credentials: "same-origin",
+    headers,
   });
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
   if (!res.ok) {
     if (res.status === 401 && !path.startsWith("/api/auth/") && path !== "/api/config") {
-      unauthorizedHandler?.();
+      onUnauthorized?.();
     }
+    const payload = data as { error?: string; text?: string; code?: string };
     const message =
       res.status === 409 && data.code !== "restore_conflict"
         ? "This record changed while you were editing."
-        : (typeof data.message === "string" && data.message) || (data.error as string) || (data.text as string) || `Request failed (${res.status})`;
-    throw new ApiError(message, res.status, data);
+        : payload.code || payload.error || payload.text || `Request failed (${res.status})`;
+    throw new ApiError(
+      message,
+      res.status,
+      payload.code ?? "",
+      res.headers.get("Retry-After"),
+      data,
+    );
   }
   return data as T;
 }

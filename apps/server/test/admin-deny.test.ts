@@ -101,12 +101,12 @@ describe("admin deny-by-default", () => {
     expect(cookie).toContain("omcp_admin=");
 
     const listed = await secured.app.request("http://127.0.0.1:3000/api/directory", {
-      headers: { cookie: cookie.split(";")[0] ?? "" },
+      headers: { cookie: cookie.split(";")[0] ?? "", "X-Open-MCP-Space": "spc_default" },
     });
     expect(listed.status).toBe(200);
 
     const bearer = await secured.app.request("http://127.0.0.1:3000/api/keys", {
-      headers: { authorization: `Bearer ${TEST_ADMIN_PASSWORD}` },
+      headers: { authorization: `Bearer ${TEST_ADMIN_PASSWORD}`, "X-Open-MCP-Space": "spc_default" },
     });
     expect(bearer.status).toBe(200);
   });
@@ -132,7 +132,9 @@ describe("admin deny-by-default", () => {
   });
 
   it("opens admin routes only when OPEN_MCP_INSECURE_OPEN_ADMIN is set", async () => {
-    const listed = await open.app.request("http://127.0.0.1:3000/api/directory");
+    const listed = await open.app.request("http://127.0.0.1:3000/api/directory", {
+      headers: { "X-Open-MCP-Space": "spc_default" },
+    });
     expect(listed.status).toBe(200);
     const config = await open.app.request("http://127.0.0.1:3000/api/config");
     expect(await config.json()).toMatchObject({ insecureOpenAdmin: true, authenticated: true, adminLocked: false });

@@ -84,13 +84,15 @@ function lineFor(note: BoardNote): string {
   const watch = note.watchers.length ? `\n  watch_list: ${note.watchers.map((m) => m.handle).join(", ")}` : "";
   const claimed = note.claimedBy ? `\n  claimed_by: ${note.claimedBy}` : "";
   const status = note.kind === "note" && !note.status ? "" : `\n  status: ${note.status || "open"}`;
-  return `- ${titleOf(note)}\n  id: ${note.id}\n  version: ${note.version}\n  project: ${note.project || "Unsorted"}\n  folder: ${note.folder || "Notes"}\n  source: ${note.source || "Unknown"}${caller ? `\n  caller: ${caller}` : ""}${assigned ? `\n  assigned_to: ${assigned}` : ""}${who}${status}${claimed}${watch}${tags}\n  updated: ${note.updatedAt}\n  preview: ${snippet(note.body) || "Empty"}`;
+  return `- ${titleOf(note)}\n  id: ${note.id}\n  space_id: ${note.spaceId}\n  space_slug: ${note.spaceSlug}\n  version: ${note.version}\n  project: ${note.project || "Unsorted"}\n  folder: ${note.folder || "Notes"}\n  source: ${note.source || "Unknown"}${caller ? `\n  caller: ${caller}` : ""}${assigned ? `\n  assigned_to: ${assigned}` : ""}${who}${status}${claimed}${watch}${tags}\n  updated: ${note.updatedAt}\n  preview: ${snippet(note.body) || "Empty"}`;
 }
 
 function formatFullNote(note: BoardNote): string {
   const lines = [
     `# ${titleOf(note)}`,
     `id: ${note.id}`,
+    `space_id: ${note.spaceId}`,
+    `space_slug: ${note.spaceSlug}`,
     `project: ${note.project || "Unsorted"}`,
     `folder: ${note.folder || "Notes"}`,
     `kind: ${note.kind}`,
@@ -235,6 +237,35 @@ function callerLabel(ctx: McpCallContext): string {
   return ctx.identity.label || ctx.identity.id || "agent";
 }
 
+export const ACTOR_OVERRIDE_FORBIDDEN = "actor_override_forbidden";
+
+async function assertBoundKeyActor(args: Args, ctx: McpCallContext, store: NotesStore): Promise<void> {
+  const boundId = ctx.identity.memberId?.trim();
+  if (!boundId) return;
+  const actorId = optional(args, "actor_id", 120);
+  const actorHandle = optional(args, "actor_handle", 80);
+  const actor = optional(args, "actor", 80);
+  if (!actorId && !actorHandle && !actor) return;
+  const member = await store.findMember(actorId || actorHandle || actor);
+  if (!member || member.id !== boundId) {
+    throw new Error(ACTOR_OVERRIDE_FORBIDDEN);
+  }
+}
+
+async function actorFrom(args: Args, ctx: McpCallContext, store: NotesStore): Promise<MutationActorInput> {
+  await assertBoundKeyActor(args, ctx, store);
+  const actorId = optional(args, "actor_id", 120) || undefined;
+  const actorHandle = optional(args, "actor_handle", 80) || undefined;
+  const actor = optional(args, "actor", 80) || undefined;
+  if (actorId || actorHandle || actor) {
+    return { actorId, actorHandle, actor: actor || callerLabel(ctx) };
+  }
+  if (ctx.identity.memberId) {
+    return { actorId: ctx.identity.memberId, actor: callerLabel(ctx) };
+  }
+  return { actor: callerLabel(ctx) };
+}
+
 async function requireVisibleNote(store: NotesStore, id: string, ctx: McpCallContext): Promise<BoardNote> {
   const note = await store.getNoteById(id);
   const scope = scopeFromIdentity(ctx.identity);
@@ -273,17 +304,26 @@ async function requireEntityVersion<T extends { version: number }>(
   return expected;
 }
 
-function actorFrom(args: Args, ctx: McpCallContext): MutationActorInput {
-  const actorId = optional(args, "actor_id", 120) || undefined;
-  const actorHandle = optional(args, "actor_handle", 80) || undefined;
-  const actor = optional(args, "actor", 80) || undefined;
+async function resolveClaimActor(args: Args, ctx: McpCallContext, store: NotesStore): Promise<MutationActorInput & { actor: string; actorId: string }> {
+  await assertBoundKeyActor(args, ctx, store);
+  const actorId = optional(args, "actor_id", 120);
+  const actorHandle = optional(args, "actor_handle", 80);
+  const actor = optional(args, "actor", 80);
   if (actorId || actorHandle || actor) {
-    return { actorId, actorHandle, actor: actor || callerLabel(ctx) };
+    const member = await store.findMember(actorId || actorHandle || actor);
+    if (!member) {
+      throw new Error("Pass a Directory member as actor, actor_id, or actor_handle.");
+    }
+    return { actorId: member.id, actorHandle: member.handle, actor: member.handle };
   }
   if (ctx.identity.memberId) {
-    return { actorId: ctx.identity.memberId, actor: callerLabel(ctx) };
+    const member = await store.getMemberById(ctx.identity.memberId);
+    if (!member) {
+      throw new Error("This API key is bound to a Directory member that is missing in this Space. Rebind the key or pass actor.");
+    }
+    return { actorId: member.id, actorHandle: member.handle, actor: member.handle };
   }
-  return { actor: callerLabel(ctx) };
+  throw new Error("This API key is not bound to a Directory member. Pass actor, actor_id, or actor_handle, or bind the key to a member.");
 }
 
 function ownershipFrom(args: Args): {
@@ -411,7 +451,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
           callerId: ownership.callerId,
           watchList: ownership.watchList,
           status: "open",
-          ...actorFrom(args, ctx),
+          ...(await actorFrom(args, ctx, store)),
         });
 
         const dest = note.assignedTo ? `@${note.assignedTo.handle}` : note.audience;
@@ -425,12 +465,13 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     // 3. claim
     {
       name: "claim",
-      description: "Claim an open handoff or task by title or id so another agent does not take it. Claim by id requires expected_version. Claim by title may omit expected_version; the atomic claim still decides the winner. A missing expected_version on claim by id returns JSON-RPC -32602 Version required. A stale expected_version returns JSON-RPC -32009.",
+      description: "Claim an open handoff or task by title or id so another agent does not take it. If actor is omitted, the key's bound Directory member is the claimer. An unbound key must pass actor, actor_id, or actor_handle. Claim by id requires expected_version. Claim by title may omit expected_version; the atomic claim still decides the winner. A missing expected_version on claim by id returns JSON-RPC -32602 Version required. A stale expected_version returns JSON-RPC -32009.",
       inputSchema: schema({
         name: str,
         project: str,
         actor: str,
         actor_id: str,
+        actor_handle: str,
         assigned_to: str,
         expected_version: { type: "integer", description: "Required when claiming by record id. Optional when claiming by title." },
       }, ["name"]),
@@ -441,17 +482,16 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
         const found = byId && !byId.trashedAt
           ? await resolveNoteByNameOrId(store, byId.id, project, ctx)
           : await resolveNoteByNameOrId(store, name, project, ctx);
+        const actor = await resolveClaimActor(args, ctx, store);
         const expectedVersion = await requireNoteVersion(store, found, args, !(byId && !byId.trashedAt));
-        const actor = actorFrom(args, ctx);
-        const claimer = actor.actor || callerLabel(ctx);
         const updated = await store.claimNote(found.id, {
           expectedVersion,
-          claimedBy: claimer,
-          assignedTo: optional(args, "assigned_to", 80) || claimer,
+          claimedBy: actor.actor,
+          assignedTo: optional(args, "assigned_to", 80) || actor.actor,
           ...actor,
         });
         return {
-          text: `Claimed "${updated.title}" (id: ${updated.id}, version: ${updated.version}) as ${claimer}.`,
+          text: `Claimed "${updated.title}" (id: ${updated.id}, version: ${updated.version}) as ${actor.actor}.`,
           target: updated.id,
         };
       },
@@ -468,7 +508,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
         const completionNote = optional(args, "note", 10_000);
         const found = await resolveNoteByNameOrId(store, name, project, ctx);
         const expectedVersion = await requireNoteVersion(store, found, args);
-        const actor = actorFrom(args, ctx);
+        const actor = await actorFrom(args, ctx, store);
         const actorName = actor.actor || callerLabel(ctx);
 
         const body = completionNote
@@ -570,7 +610,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
           kind: isHandoff ? "handoff" : "note",
           tags: isHandoff ? ["handoff"] : [],
           status: isHandoff ? "open" : "",
-          ...actorFrom(args, ctx),
+          ...(await actorFrom(args, ctx, store)),
         });
         return {
           text: `Captured "${note.title}" in ${note.project} (id: ${note.id}).`,
@@ -593,7 +633,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
         const match = await findScopedNoteByName(store, name, ctx, project || undefined);
         if (match) {
           const expectedVersion = await requireNoteVersion(store, match, args);
-          const updated = await store.appendToNote(match.id, text, { ...actorFrom(args, ctx), expectedVersion });
+          const updated = await store.appendToNote(match.id, text, { ...await actorFrom(args, ctx, store), expectedVersion });
           return {
             text: `Appended to "${updated.title}" (id: ${updated.id}).`,
             target: updated.id,
@@ -611,7 +651,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
           tags: Array.isArray(args.tags) ? args.tags.map(String) : undefined,
           source: callerLabel(ctx),
           scopeGuard: await scopeGuardFor(store, ctx),
-          ...actorFrom(args, ctx),
+          ...await actorFrom(args, ctx, store),
         });
         return {
           text: `Created "${created.title}" in ${created.project} (id: ${created.id}).`,
@@ -713,7 +753,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     {
       name: "list_notes",
       description:
-        "List notes newest first. Skips trash unless include_trashed is true. Pass 'for' to list only open handoffs/tasks assigned to that group.",
+        "List notes newest first. Skips trash unless include_trashed is true. Pass 'for' to list only open handoffs/tasks assigned to that group. Each note includes spaceId and spaceSlug.",
       inputSchema: schema({
         project: str,
         folder: str,
@@ -721,6 +761,8 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
         assigned_to: str,
         caller: str,
         include_trashed: { type: "boolean" },
+        cursor: { ...str, description: "Opaque cursor from a previous nextCursor. Includes the Space." },
+        limit: { type: "number", description: "Page size. Defaults to 50 when cursor or limit is set. Caps at 100." },
       }),
       async handler(args, ctx): Promise<McpToolResult> {
         const project = optional(args, "project", 80);
@@ -728,8 +770,13 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
         const targetFor = optional(args, "assigned_to", 80) || optional(args, "for", 80);
         const caller = optional(args, "caller", 80);
         const includeTrashed = Boolean(args.include_trashed);
+        const cursor = optional(args, "cursor", 400) || undefined;
+        const limit = typeof args.limit === "number" ? args.limit : undefined;
+        const paginate = Boolean(cursor || limit);
 
-        let notes = await store.listAllNotes(includeTrashed);
+        const page = paginate ? await store.listNotesPage({ includeTrashed, cursor, limit: limit ?? 50 }) : null;
+        let notes = page ? page.notes : await store.listAllNotes(includeTrashed);
+        const nextCursor = page?.nextCursor ?? null;
         const scope = scopeFromIdentity(ctx.identity);
         if (scope) {
           const projects = await store.listProjects(true);
@@ -753,9 +800,9 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
         }
 
         if (notes.length === 0) {
-          return { text: "No matching notes found." };
+          return { text: nextCursor ? `No matching notes found.\nnextCursor: ${nextCursor}` : "No matching notes found." };
         }
-        return { text: notes.map(lineFor).join("\n\n") };
+        return { text: `${notes.map(lineFor).join("\n\n")}${nextCursor ? `\n\nnextCursor: ${nextCursor}` : ""}` };
       },
     },
 
@@ -803,7 +850,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     // 13. get_note
     {
       name: "get_note",
-      description: "Read one note by id, including metadata and tags.",
+      description: "Read one note by id, including metadata, tags, spaceId, and spaceSlug.",
       inputSchema: schema({ id: str }, ["id"]),
       async handler(args, ctx): Promise<McpToolResult> {
         const id = need(args, "id", 120);
@@ -842,7 +889,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     {
       name: "create_note",
       description:
-        "Create a note. Project defaults to Inbox when omitted. Set assigned_to (Directory member) and optional caller/watch_list. Assignment group ('for') is optional, including for handoffs.",
+        "Create a note. Project defaults to Inbox when omitted. Set assigned_to (Directory member) and optional caller/watch_list. Assignment group ('for') is optional, including for handoffs. A bound key may not pass actor, actor_id, or actor_handle for another member.",
       inputSchema: schema(
         {
           title: str,
@@ -904,7 +951,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
           ...(slaAt ? { slaAt } : {}),
           ...(Array.isArray(args.blocked_by) ? { blockedBy: args.blocked_by.map(String) } : {}),
           ...(Array.isArray(args.related_to) ? { relatedTo: args.related_to.map(String) } : {}),
-          ...actorFrom(args, ctx),
+          ...(await actorFrom(args, ctx, store)),
         });
         return {
           text: `Created note "${note.title}"\nid: ${note.id}\nproject: ${note.project}${note.assignedTo ? `\nassigned_to: @${note.assignedTo.handle}` : ""}${note.audience ? `\nfor: ${note.audience}` : ""}`,
@@ -916,7 +963,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     // 16. update_note
     {
       name: "update_note",
-      description: "Update a note, including caller, assigned_to, watch_list, optional assignment group, and status. Requires expected_version. Pass actor/actor_id so self-actions do not webhook the actor. Status/comment changes notify Caller and Watch List. assigned_to_id \"\" clears Assigned To and claimed_by. Replacing blocked_by or related_to bumps the other-end records. A missing expected_version returns JSON-RPC -32602 Version required. A stale expected_version returns JSON-RPC -32009.",
+      description: "Update a note, including caller, assigned_to, watch_list, optional assignment group, and status. Requires expected_version. A bound key acts only as its own member. Passing actor, actor_id, or actor_handle for another member returns actor_override_forbidden. An unbound key should pass actor, actor_id, or actor_handle so self-actions do not webhook the actor. Status/comment changes notify Caller and Watch List. assigned_to_id \"\" clears Assigned To and claimed_by. Replacing blocked_by or related_to bumps the other-end records. A missing expected_version returns JSON-RPC -32602 Version required. A stale expected_version returns JSON-RPC -32009.",
       inputSchema: schema(
         {
           id: str,
@@ -946,6 +993,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
         ["id"],
       ),
       async handler(args, ctx): Promise<McpToolResult> {
+        await assertBoundKeyActor(args, ctx, store);
         const id = need(args, "id", 120);
         const existing = await requireVisibleNote(store, id, ctx);
         const ownership = ownershipFrom(args);
@@ -984,7 +1032,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
           ...(args.sla_at !== undefined ? { slaAt: cut(args.sla_at, 40) } : {}),
           ...(args.blocked_by !== undefined ? { blockedBy: Array.isArray(args.blocked_by) ? args.blocked_by.map(String) : [] } : {}),
           ...(args.related_to !== undefined ? { relatedTo: Array.isArray(args.related_to) ? args.related_to.map(String) : [] } : {}),
-          ...actorFrom(args, ctx),
+          ...(await actorFrom(args, ctx, store)),
         });
         return {
           text: `Updated "${updated.title}" (id: ${updated.id}).`,
@@ -1003,7 +1051,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
         const text = need(args, "text", 50_000);
         const existing = await requireVisibleNote(store, id, ctx);
         const expectedVersion = await requireNoteVersion(store, existing, args);
-        const updated = await store.appendToNote(id, text, { ...actorFrom(args, ctx), expectedVersion });
+        const updated = await store.appendToNote(id, text, { ...await actorFrom(args, ctx, store), expectedVersion });
         return {
           text: `Appended to "${updated.title}" (id: ${updated.id}).`,
           target: updated.id,
@@ -1081,13 +1129,13 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     // 21. delete_note
     {
       name: "delete_note",
-      description: "Move a note to trash (soft delete). Requires expected_version.",
+      description: "Move a note to trash (soft delete). Requires expected_version. A bound key may not pass actor, actor_id, or actor_handle for another member.",
       inputSchema: schema({ id: str, actor: str, actor_id: str, expected_version: { type: "integer" } }, ["id"]),
       async handler(args, ctx): Promise<McpToolResult> {
         const id = need(args, "id", 120);
         const existing = await requireVisibleNote(store, id, ctx);
         const expectedVersion = await requireNoteVersion(store, existing, args);
-        const trashed = await store.trashNote(id, { ...actorFrom(args, ctx), expectedVersion });
+        const trashed = await store.trashNote(id, { ...await actorFrom(args, ctx, store), expectedVersion });
         return {
           text: `Moved "${trashed.title}" (id: ${trashed.id}) to trash.`,
           target: trashed.id,
@@ -1104,7 +1152,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
         const id = need(args, "id", 120);
         const existing = await requireVisibleNote(store, id, ctx);
         const expectedVersion = await requireNoteVersion(store, existing, args);
-        const restored = await store.restoreNote(id, { ...actorFrom(args, ctx), expectedVersion });
+        const restored = await store.restoreNote(id, { ...await actorFrom(args, ctx, store), expectedVersion });
         return {
           text: `Restored "${restored.title}" (id: ${restored.id}).`,
           target: restored.id,
@@ -1180,7 +1228,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
           claimedBy: "",
           ...(nextFor ? { audience: nextFor } : {}),
           ...(assignedTo ? { assignedTo } : {}),
-          ...actorFrom(args, ctx),
+          ...(await actorFrom(args, ctx, store)),
         });
         return {
           text: `Reopened "${updated.title}" (id: ${updated.id}, status: open${updated.audience ? `, for: ${updated.audience}` : ""}).`,
@@ -1538,7 +1586,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
         const revokeKeys = revokeRaw === undefined
           ? true
           : !(revokeRaw === false || revokeRaw === "false" || revokeRaw === 0 || revokeRaw === "0");
-        const deleted = await store.deleteMember(key, { revokeKeys, expectedVersion, actor: actorFrom(args, ctx) });
+        const deleted = await store.deleteMember(key, { revokeKeys, expectedVersion, actor: await actorFrom(args, ctx, store) });
         if (!deleted) throw new Error(`Directory member not found: ${cut(key, 120)}`);
         return {
           text: `Deleted Directory member ${deleted.member.name} (@${deleted.member.handle}). revoke_keys=${deleted.revokeKeys}; assigned_records=${deleted.preview.assignedRecords}; bound_keys=${deleted.preview.boundKeys}; pending_deliveries=${deleted.preview.pendingDeliveries}.`,
@@ -1561,7 +1609,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
         ["id"],
       ),
       async handler(args, ctx): Promise<McpToolResult> {
-        const actor = await store.resolveActor(actorFrom(args, ctx));
+        const actor = await store.resolveActor(await actorFrom(args, ctx, store));
         const result = await store.testMemberWebhook(need(args, "id", 120), actor);
         if (!result.ok) throw new Error(result.text);
         return { text: `${result.text} status=${result.status ?? "n/a"} latency_ms=${result.latencyMs}` };
@@ -1580,24 +1628,27 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
         event: str,
         record_id: str,
         limit: { type: "number" },
+        cursor: { ...str, description: "Opaque cursor from a previous nextCursor. Includes the Space." },
       }),
       async handler(args, ctx): Promise<McpToolResult> {
         const ok = args.ok === true ? true : args.ok === false ? false : undefined;
-        const deliveries = await store.listDeliveries({
+        const page = await store.listDeliveriesPage({
           ok,
           status: optional(args, "status", 20) || undefined,
           targetType: optional(args, "target_type", 20) || undefined,
           targetId: optional(args, "target_id", 120) || undefined,
           event: optional(args, "event", 40) || undefined,
           recordId: optional(args, "record_id", 120) || undefined,
+          cursor: optional(args, "cursor", 400) || undefined,
           limit: typeof args.limit === "number" ? args.limit : 50,
         });
-        if (deliveries.length === 0) return { text: "No webhook deliveries recorded yet." };
+        const deliveries = page.deliveries;
+        if (deliveries.length === 0) return { text: page.nextCursor ? `No webhook deliveries recorded yet.\nnextCursor: ${page.nextCursor}` : "No webhook deliveries recorded yet." };
         const scope = scopeFromIdentity(ctx.identity);
         const projects = await store.listProjects(true);
         const all = await store.listAllNotes(true);
         return {
-          text: deliveries
+          text: `${deliveries
             .map((d) => {
               const http = d.httpStatus ?? "n/a";
               const err = d.errorMessage ? ` | ${d.errorMessage}` : "";
@@ -1606,7 +1657,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
               const payload = redactDeliveryPayloadJson(d.payloadJson, scope, projects, all);
               return `- ${d.id} [${d.status}] event_id=${d.eventId || "n/a"} ${d.targetType}:${d.targetName || d.targetId} ${d.event} HTTP ${http} ${d.latencyMs}ms attempts=${d.attemptCount}${next}${grandfathered}${err} payload=${payload}`;
             })
-            .join("\n"),
+            .join("\n")}${page.nextCursor ? `\nnextCursor: ${page.nextCursor}` : ""}`,
         };
       },
     },
@@ -1707,11 +1758,12 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
         ["id"],
       ),
       async handler(args, ctx): Promise<McpToolResult> {
+        await assertBoundKeyActor(args, ctx, store);
         const found = await resolveNoteByNameOrId(store, need(args, "id", 200), undefined, ctx);
         const expectedVersion = await requireNoteVersion(store, found, args);
         const text = optional(args, "comment", 10_000) || optional(args, "body", 10_000);
         if (!text) throw new Error("comment is required");
-        const updated = await store.appendToNote(found.id, text, { ...actorFrom(args, ctx), expectedVersion });
+        const updated = await store.appendToNote(found.id, text, { ...await actorFrom(args, ctx, store), expectedVersion });
         return { text: `Comment added to "${updated.title}" (id: ${updated.id}).`, target: updated.id };
       },
     },
@@ -1719,18 +1771,28 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     {
       name: "list_activity",
       description: "List the structured activity timeline for a record, including comments, work notes, and field-change events.",
-      inputSchema: schema({ id: { ...str, description: "Record id or title." } }, ["id"]),
+      inputSchema: schema({
+        id: { ...str, description: "Record id or title." },
+        cursor: { ...str, description: "Opaque cursor from a previous nextCursor. Includes the Space." },
+        limit: { type: "number", description: "Page size. Defaults to 50 when cursor or limit is set." },
+      }, ["id"]),
       async handler(args, ctx): Promise<McpToolResult> {
         const found = await resolveNoteByNameOrId(store, need(args, "id", 200), undefined, ctx);
-        const activity = await store.listActivity(found.id);
+        const cursor = optional(args, "cursor", 400) || undefined;
+        const limit = typeof args.limit === "number" ? args.limit : undefined;
+        const page = await store.listActivityPage(found.id, {
+          cursor,
+          limit: cursor || limit ? (limit ?? 50) : undefined,
+        });
+        const activity = page.activity;
         return {
-          text: activity
+          text: `${activity
             .map((item) => {
               const who = item.actorHandle ? `@${item.actorHandle}` : item.actorName || "system";
               const body = item.body ? `\n  ${item.body}` : "";
               return `- ${item.createdAt} ${item.kind} by ${who}: ${item.summary}${body}`;
             })
-            .join("\n"),
+            .join("\n")}${page.nextCursor ? `\nnextCursor: ${page.nextCursor}` : ""}`,
           target: found.id,
         };
       },
@@ -1835,7 +1897,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
         const member = need(args, "member", 120);
         if (!(await store.findMember(member))) throw new Error(`Directory member not found: ${member}`);
         const expectedVersion = await requireNoteVersion(store, found, args);
-        const updated = await store.addWatcher(found.id, member, { ...actorFrom(args, ctx), expectedVersion });
+        const updated = await store.addWatcher(found.id, member, { ...await actorFrom(args, ctx, store), expectedVersion });
         return {
           text: `Watch List for "${updated.title}": ${updated.watchers.map((m) => `@${m.handle}`).join(", ") || "(empty)"}`,
           target: updated.id,
@@ -1861,7 +1923,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
         const member = need(args, "member", 120);
         if (!(await store.findMember(member))) throw new Error(`Directory member not found: ${member}`);
         const expectedVersion = await requireNoteVersion(store, found, args);
-        const updated = await store.removeWatcher(found.id, member, { ...actorFrom(args, ctx), expectedVersion });
+        const updated = await store.removeWatcher(found.id, member, { ...await actorFrom(args, ctx, store), expectedVersion });
         return {
           text: `Watch List for "${updated.title}": ${updated.watchers.map((m) => `@${m.handle}`).join(", ") || "(empty)"}`,
           target: updated.id,
@@ -1881,7 +1943,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
         ["id"],
       ),
       async handler(args, ctx): Promise<McpToolResult> {
-        const actor = await store.resolveActor(actorFrom(args, ctx));
+        const actor = await store.resolveActor(await actorFrom(args, ctx, store));
         const result = await store.testGroupWebhook(need(args, "id", 120), actor);
         if (!result.ok) throw new Error(result.text);
         return { text: `${result.text} status=${result.status ?? "n/a"} latency_ms=${result.latencyMs}` };
@@ -1982,7 +2044,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     {
       name: "link_records",
       description:
-        "Link two Board records. kind is blocked_by (from is blocked by to) or related_to. Self-links and blocked_by cycles are rejected. Requires expected_version for the from record. A successful link bumps both records and commits with the version check.",
+        "Link two Board records. kind is blocked_by (from is blocked by to) or related_to. Self-links and blocked_by cycles are rejected. Requires expected_version for the from record. A successful link bumps both records and commits with the version check. A bound key may not pass actor, actor_id, or actor_handle for another member.",
       inputSchema: schema(
         {
           from_id: str,
@@ -2001,7 +2063,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
         const from = await store.getNoteById(fromId) ? await requireVisibleNote(store, fromId, ctx) : await resolveNoteByNameOrId(store, fromId, undefined, ctx);
         const to = await store.getNoteById(toId) ? await requireVisibleNote(store, toId, ctx) : await resolveNoteByNameOrId(store, toId, undefined, ctx);
         const expectedVersion = await requireNoteVersion(store, from, args);
-        const link = await store.linkRecords(from.id, to.id, kind, { ...actorFrom(args, ctx), expectedVersion });
+        const link = await store.linkRecords(from.id, to.id, kind, { ...await actorFrom(args, ctx, store), expectedVersion });
         return { text: `Linked ${link.fromId} ${link.kind} ${link.toId}. version: ${link.version}`, target: link.fromId };
       },
     },
@@ -2027,7 +2089,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
         const from = await store.getNoteById(fromId) ? await requireVisibleNote(store, fromId, ctx) : await resolveNoteByNameOrId(store, fromId, undefined, ctx);
         const to = await store.getNoteById(toId) ? await requireVisibleNote(store, toId, ctx) : await resolveNoteByNameOrId(store, toId, undefined, ctx);
         const expectedVersion = await requireNoteVersion(store, from, args);
-        const result = await store.unlinkRecords(from.id, to.id, kind, { ...actorFrom(args, ctx), expectedVersion });
+        const result = await store.unlinkRecords(from.id, to.id, kind, { ...await actorFrom(args, ctx, store), expectedVersion });
         return { text: result.removed ? `Unlinked ${fromId} ${kind} ${toId}. version: ${result.version}` : "No matching link found.", target: fromId };
       },
     },

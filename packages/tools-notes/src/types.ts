@@ -92,6 +92,8 @@ export interface ActorRef {
 
 export interface BoardNote {
   id: string;
+  spaceId: string;
+  spaceSlug: string;
   title: string;
   body: string;
   project: string;
@@ -161,6 +163,7 @@ export interface ChangeEvent {
   type: ChangeTopic;
   recordId?: string;
   spaceId: string;
+  spaceSlug: string;
   at: string;
 }
 
@@ -278,6 +281,8 @@ export interface BoardSettings {
   webhookMaxAttempts: number;
   webhookRetryMs: number;
   webhookMaxAgeMs: number;
+  timezone?: string;
+  timezoneConfirmed?: boolean;
   publicUrl: string;
 }
 
@@ -321,6 +326,8 @@ export interface MemberWebhookPayload {
 
 export interface ExportedBoardNote {
   id: string;
+  spaceId: string;
+  spaceSlug: string;
   title: string;
   body: string;
   project: string;
