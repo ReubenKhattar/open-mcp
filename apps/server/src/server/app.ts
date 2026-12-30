@@ -977,9 +977,16 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
     }
     const key = apiKeyFrom(c);
     const header = key?.spaceId || c.req.header("x-open-mcp-space")?.trim() || "";
-    if (!header) return c.json({ error: "Space required.", code: "space_required" }, 400);
-    if (header === "board") {
-      return c.json({ error: "not_found", code: "not_found" }, 404);
+    if (path === "/api/audit") {
+      if (!header || header === "board") {
+        await next();
+        return;
+      }
+    } else {
+      if (!header) return c.json({ error: "Space required.", code: "space_required" }, 400);
+      if (header === "board") {
+        return c.json({ error: "not_found", code: "not_found" }, 404);
+      }
     }
     if (key?.spaceId) {
       const requested = c.req.header("x-open-mcp-space")?.trim() || "";
@@ -1170,13 +1177,18 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
   // ---- Board API ----
   app.get("/api/board", async (c) => {
     const includeTrashed = c.req.query("includeTrashed") === "true";
-    const [notes, projects, groups, members] = await Promise.all([
-      notesStore.listAllNotes(includeTrashed),
+    const cursor = c.req.query("cursor") || undefined;
+    const limitRaw = c.req.query("limit");
+    const paginate = Boolean(cursor || limitRaw);
+    const [page, projects, groups, members] = await Promise.all([
+      paginate
+        ? notesStore.listNotesPage({ includeTrashed, cursor, limit: limitRaw ? Number(limitRaw) : 50 })
+        : notesStore.listAllNotes(includeTrashed).then((notes) => ({ notes, nextCursor: null as string | null })),
       notesStore.listProjects(true),
       notesStore.listGroups(),
       notesStore.listMembers(),
     ]);
-    return c.json({ notes, projects, groups, members });
+    return c.json({ notes: page.notes, nextCursor: page.nextCursor, projects, groups, members });
   });
 
   app.post("/api/board/reset", async (c) => {
@@ -1544,8 +1556,13 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
 
   app.get("/api/board/:id/activity", async (c) => {
     try {
-      const activity = await notesStore.listActivity(c.req.param("id"));
-      return c.json({ activity });
+      const cursor = c.req.query("cursor") || undefined;
+      const limitRaw = c.req.query("limit");
+      const page = await notesStore.listActivityPage(c.req.param("id"), {
+        cursor,
+        limit: cursor || limitRaw ? (limitRaw ? Number(limitRaw) : 50) : undefined,
+      });
+      return c.json({ activity: page.activity, nextCursor: page.nextCursor });
     } catch (err) {
       return routeError(c, err, "Not found", 404);
     }
@@ -2065,16 +2082,19 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
         : statusRaw === "failed"
           ? "dead"
           : undefined;
-    const deliveries = await notesStore.listDeliveries({
+    const cursor = c.req.query("cursor") || undefined;
+    const limitRaw = c.req.query("limit");
+    const page = await notesStore.listDeliveriesPage({
       ok: status ? undefined : ok ?? (statusRaw === "ok" ? true : statusRaw === "failed" ? false : undefined),
       status,
       targetType: c.req.query("target_type") || c.req.query("targetType") || undefined,
       targetId: c.req.query("target_id") || c.req.query("targetId") || undefined,
       event: c.req.query("event") || undefined,
       recordId: c.req.query("record_id") || c.req.query("recordId") || undefined,
-      limit: c.req.query("limit") ? Number(c.req.query("limit")) : 100,
+      cursor,
+      limit: cursor || limitRaw ? (limitRaw ? Number(limitRaw) : 50) : 100,
     });
-    return c.json({ deliveries });
+    return c.json({ deliveries: page.deliveries, nextCursor: page.nextCursor });
   });
 
   app.post("/api/webhooks/deliveries/:id/retry", async (c) => {
@@ -2093,6 +2113,30 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       return c.json({ deliveries });
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : "Replay failed" }, 400);
+    }
+  });
+
+  app.get("/api/audit", async (c) => {
+    try {
+      const header = c.req.header("x-open-mcp-space")?.trim() || "";
+      const spaceId = !header ? null : header === "board" ? "board" : header;
+      const resolved = spaceId && spaceId !== "board" ? await resolveSpaceRef(db, spaceId) : null;
+      if (spaceId && spaceId !== "board" && !resolved) {
+        return c.json({ error: "not_found", code: "not_found" }, 404);
+      }
+      const page = await adminStore.listAudit({
+        spaceId: spaceId === "board" ? "board" : resolved?.id ?? null,
+        actor: c.req.query("actor") || undefined,
+        action: c.req.query("action") || undefined,
+        entity: c.req.query("entity") || undefined,
+        from: c.req.query("from") || undefined,
+        to: c.req.query("to") || undefined,
+        cursor: c.req.query("cursor") || undefined,
+        limit: c.req.query("limit") ? Number(c.req.query("limit")) : 50,
+      });
+      return c.json({ audit: page.audit, nextCursor: page.nextCursor });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Failed to list audit" }, 400);
     }
   });
 

@@ -603,6 +603,8 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
         assigned_to: str,
         caller: str,
         include_trashed: { type: "boolean" },
+        cursor: { ...str, description: "Opaque cursor from a previous nextCursor. Includes the Space." },
+        limit: { type: "number", description: "Page size. Defaults to 50 when cursor or limit is set. Caps at 100." },
       }),
       async handler(args): Promise<McpToolResult> {
         const project = optional(args, "project", 80);
@@ -610,8 +612,13 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
         const targetFor = optional(args, "assigned_to", 80) || optional(args, "for", 80);
         const caller = optional(args, "caller", 80);
         const includeTrashed = Boolean(args.include_trashed);
+        const cursor = optional(args, "cursor", 400) || undefined;
+        const limit = typeof args.limit === "number" ? args.limit : undefined;
+        const paginate = Boolean(cursor || limit);
 
-        let notes = await store.listAllNotes(includeTrashed);
+        const page = paginate ? await store.listNotesPage({ includeTrashed, cursor, limit: limit ?? 50 }) : null;
+        let notes = page ? page.notes : await store.listAllNotes(includeTrashed);
+        const nextCursor = page?.nextCursor ?? null;
         if (project) {
           const pSlug = slugify(project);
           notes = notes.filter((n) => slugify(n.project) === pSlug);
@@ -630,9 +637,9 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
         }
 
         if (notes.length === 0) {
-          return { text: "No matching notes found." };
+          return { text: nextCursor ? `No matching notes found.\nnextCursor: ${nextCursor}` : "No matching notes found." };
         }
-        return { text: notes.map(lineFor).join("\n\n") };
+        return { text: `${notes.map(lineFor).join("\n\n")}${nextCursor ? `\n\nnextCursor: ${nextCursor}` : ""}` };
       },
     },
 
@@ -1339,21 +1346,24 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
         event: str,
         record_id: str,
         limit: { type: "number" },
+        cursor: { ...str, description: "Opaque cursor from a previous nextCursor. Includes the Space." },
       }),
       async handler(args): Promise<McpToolResult> {
         const ok = args.ok === true ? true : args.ok === false ? false : undefined;
-        const deliveries = await store.listDeliveries({
+        const page = await store.listDeliveriesPage({
           ok,
           status: optional(args, "status", 20) || undefined,
           targetType: optional(args, "target_type", 20) || undefined,
           targetId: optional(args, "target_id", 120) || undefined,
           event: optional(args, "event", 40) || undefined,
           recordId: optional(args, "record_id", 120) || undefined,
+          cursor: optional(args, "cursor", 400) || undefined,
           limit: typeof args.limit === "number" ? args.limit : 50,
         });
-        if (deliveries.length === 0) return { text: "No webhook deliveries recorded yet." };
+        const deliveries = page.deliveries;
+        if (deliveries.length === 0) return { text: page.nextCursor ? `No webhook deliveries recorded yet.\nnextCursor: ${page.nextCursor}` : "No webhook deliveries recorded yet." };
         return {
-          text: deliveries
+          text: `${deliveries
             .map((d) => {
               const http = d.httpStatus ?? "n/a";
               const err = d.errorMessage ? ` | ${d.errorMessage}` : "";
@@ -1361,7 +1371,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
               const grandfathered = d.lanHttpGrandfathered ? " lan_http_grandfathered=true" : "";
               return `- ${d.id} [${d.status}] event_id=${d.eventId || "n/a"} ${d.targetType}:${d.targetName || d.targetId} ${d.event} HTTP ${http} ${d.latencyMs}ms attempts=${d.attemptCount}${next}${grandfathered}${err}`;
             })
-            .join("\n"),
+            .join("\n")}${page.nextCursor ? `\nnextCursor: ${page.nextCursor}` : ""}`,
         };
       },
     },
@@ -1464,18 +1474,28 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     {
       name: "list_activity",
       description: "List the structured activity timeline for a record, including comments, work notes, and field-change events.",
-      inputSchema: schema({ id: { ...str, description: "Record id or title." } }, ["id"]),
+      inputSchema: schema({
+        id: { ...str, description: "Record id or title." },
+        cursor: { ...str, description: "Opaque cursor from a previous nextCursor. Includes the Space." },
+        limit: { type: "number", description: "Page size. Defaults to 50 when cursor or limit is set." },
+      }, ["id"]),
       async handler(args): Promise<McpToolResult> {
         const found = await resolveNoteByNameOrId(store, need(args, "id", 200));
-        const activity = await store.listActivity(found.id);
+        const cursor = optional(args, "cursor", 400) || undefined;
+        const limit = typeof args.limit === "number" ? args.limit : undefined;
+        const page = await store.listActivityPage(found.id, {
+          cursor,
+          limit: cursor || limit ? (limit ?? 50) : undefined,
+        });
+        const activity = page.activity;
         return {
-          text: activity
+          text: `${activity
             .map((item) => {
               const who = item.actorHandle ? `@${item.actorHandle}` : item.actorName || "system";
               const body = item.body ? `\n  ${item.body}` : "";
               return `- ${item.createdAt} ${item.kind} by ${who}: ${item.summary}${body}`;
             })
-            .join("\n"),
+            .join("\n")}${page.nextCursor ? `\nnextCursor: ${page.nextCursor}` : ""}`,
           target: found.id,
         };
       },
