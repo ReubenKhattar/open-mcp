@@ -1058,6 +1058,12 @@ pre.code-block code,
 .insecure-admin-banner {
   position: relative;
   z-index: 1;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.insecure-admin-banner.compact {
+  flex-wrap: wrap;
 }
 
 .mobile-only { display: none; }
@@ -1248,7 +1254,14 @@ pre.code-block code,
     overflow: hidden;
   }
   .modal-body {
+    overflow: auto;
     padding-bottom: calc(1.1rem + env(safe-area-inset-bottom));
+  }
+  .modal-panel .row.space-between {
+    position: sticky;
+    bottom: 0;
+    background: var(--surface);
+    padding: 0.6rem 0 calc(0.6rem + env(safe-area-inset-bottom));
   }
   .mobile-meta {
     display: flex;
@@ -1563,12 +1576,21 @@ pre.code-block code,
   border-top: 1px solid var(--border);
 }
 
+.sheet-actions button,
+.sticky-bulk button,
+.insecure-admin-banner button {
+  min-width: 44px;
+  min-height: 44px;
+}
+
 .insecure-admin-banner.compact {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 0.5rem;
   min-height: 44px;
+  max-width: 100%;
 }
 
 .sticky-bulk {
@@ -1585,10 +1607,27 @@ pre.code-block code,
 @media (max-width: 820px) {
   input, select, textarea { font-size: 16px; }
   .desktop-sidebar { display: none; }
+  button, .bottom-tab, .view-chip, .phone-new-record { min-height: 44px; }
+  button.sm { min-height: 44px; min-width: 44px; }
+  .modal-panel {
+    height: 100dvh;
+    max-height: 100dvh;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .sheet-panel, .bottom-tab, .view-chip { transition: none; }
+}
+
+.first-run-frame {
+  min-height: 100dvh;
+  overflow: auto;
+  padding-bottom: calc(1rem + env(safe-area-inset-bottom));
+}
+
+.first-run-continue {
+  position: sticky;
+  bottom: calc(0.5rem + env(safe-area-inset-bottom));
 }
 
 .skip-link {

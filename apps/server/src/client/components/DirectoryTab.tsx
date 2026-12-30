@@ -334,6 +334,13 @@ export function DirectoryTab({
               <label htmlFor="directory-name">Name</label>
               <input
                 id="directory-name"
+                type="text"
+                inputMode="text"
+                enterKeyHint="next"
+                autoCapitalize="words"
+                autoCorrect="on"
+                spellCheck={true}
+                autoComplete="name"
                 value={form.name}
                 onChange={(e) => {
                   const name = e.target.value;
@@ -351,6 +358,13 @@ export function DirectoryTab({
               <label htmlFor="directory-handle">Handle</label>
               <input
                 id="directory-handle"
+                type="text"
+                inputMode="text"
+                enterKeyHint="next"
+                autoCapitalize="off"
+                autoCorrect="off"
+                spellCheck={false}
+                autoComplete="username"
                 value={form.handle}
                 onChange={(e) => setForm((prev) => ({ ...prev, handle: e.target.value, handleTouched: true }))}
                 placeholder="auto-derived from name"
@@ -365,23 +379,23 @@ export function DirectoryTab({
             </div>
             <div className="field">
               <label htmlFor="directory-role">Role</label>
-              <input id="directory-role" value={form.role} onChange={(e) => setForm((prev) => ({ ...prev, role: e.target.value }))} placeholder="Software Engineer" />
+              <input id="directory-role" type="text" inputMode="text" enterKeyHint="next" autoCapitalize="words" autoCorrect="on" spellCheck={true} autoComplete="organization-title" value={form.role} onChange={(e) => setForm((prev) => ({ ...prev, role: e.target.value }))} placeholder="Software Engineer" />
             </div>
           </div>
           <div className="row">
             <div className="field" style={{ flex: 2 }}>
               <label>Webhook URL</label>
-              <input value={form.webhookUrl} onChange={(e) => setForm((prev) => ({ ...prev, webhookUrl: e.target.value }))} placeholder="https://example.com/hooks/agent" />
+              <input id="directory-webhook" type="url" inputMode="url" enterKeyHint="next" autoCapitalize="off" autoCorrect="off" spellCheck={false} autoComplete="url" value={form.webhookUrl} onChange={(e) => setForm((prev) => ({ ...prev, webhookUrl: e.target.value }))} placeholder="https://example.com/hooks/agent" />
             </div>
             <div className="field">
               <label>Bearer secret</label>
-              <input type="password" value={form.webhookSecret} onChange={(e) => setForm((prev) => ({ ...prev, webhookSecret: e.target.value }))} placeholder={editingId ? "Leave blank to keep current secret" : "Optional"} />
+              <input type="password" inputMode="text" enterKeyHint="next" autoCapitalize="off" autoCorrect="off" spellCheck={false} autoComplete="off" aria-label="Bearer secret" value={form.webhookSecret} onChange={(e) => setForm((prev) => ({ ...prev, webhookSecret: e.target.value }))} placeholder={editingId ? "Leave blank to keep current secret" : "Optional"} />
             </div>
           </div>
           <div className="row">
             <div className="field">
               <label>HMAC signing secret</label>
-              <input type="password" value={form.webhookSigningSecret} onChange={(e) => setForm((prev) => ({ ...prev, webhookSigningSecret: e.target.value }))} placeholder={editingId ? "Leave blank to keep current signing secret" : "Optional"} />
+              <input type="password" inputMode="text" enterKeyHint="done" autoCapitalize="off" autoCorrect="off" spellCheck={false} autoComplete="off" aria-label="HMAC signing secret" value={form.webhookSigningSecret} onChange={(e) => setForm((prev) => ({ ...prev, webhookSigningSecret: e.target.value }))} placeholder={editingId ? "Leave blank to keep current signing secret" : "Optional"} />
             </div>
             <div className="field" style={{ flex: 2 }}>
               <label>Label subscriptions</label>

@@ -23,15 +23,15 @@ export function BulkBar({
   return (
     <div className="bulk-bar sticky-bulk" role="region" aria-label="Bulk actions">
       <strong>{strings.selectedCount(count)}</strong>
-      <button type="button" className="secondary sm" onClick={onAssign}>Assign</button>
-      <button type="button" className="secondary sm" onClick={onStatus}>Set status</button>
-      <button type="button" className="secondary sm" onClick={onLabel}>Add label</button>
+      <button type="button" className="secondary" onClick={onAssign}>Assign</button>
+      <button type="button" className="secondary" onClick={onStatus}>Set status</button>
+      <button type="button" className="secondary" onClick={onLabel}>Add label</button>
       {archived ? (
-        <button type="button" className="secondary sm" onClick={onRestore}>Restore</button>
+        <button type="button" className="secondary" onClick={onRestore}>Restore</button>
       ) : (
-        <button type="button" className="secondary sm" onClick={onArchive}>Archive</button>
+        <button type="button" className="secondary" onClick={onArchive}>Archive</button>
       )}
-      <button type="button" className="secondary sm" onClick={onClear}>{strings.cancel}</button>
+      <button type="button" className="secondary" onClick={onClear}>{strings.cancel}</button>
     </div>
   );
 }

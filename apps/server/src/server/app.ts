@@ -53,6 +53,7 @@ const MIME_TYPES: Record<string, string> = {
   ".png": "image/png",
   ".json": "application/json; charset=utf-8",
   ".ico": "image/x-icon",
+  ".webmanifest": "application/manifest+json; charset=utf-8",
 };
 
 function escapeHtml(text: string): string {
@@ -566,6 +567,16 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
     try {
       const id = c.req.param("id");
       const body = (await c.req.json()) as Record<string, unknown>;
+      const current = await notesStore.getNoteById(id);
+      const requestedVersion = typeof body.version === "number" ? body.version : undefined;
+      const currentVersion = current
+        ? (typeof (current as { version?: number }).version === "number"
+          ? (current as { version?: number }).version
+          : Date.parse(current.updatedAt))
+        : undefined;
+      if (current && requestedVersion !== undefined && currentVersion !== undefined && requestedVersion !== currentVersion && body.overwrite !== true) {
+        return c.json({ error: "This record changed while you were editing.", current: { ...current, version: currentVersion } }, 409);
+      }
       const note = await notesStore.updateNote(id, {
         ...(body.title !== undefined ? { title: String(body.title) } : {}),
         ...(body.body !== undefined ? { body: String(body.body) } : {}),

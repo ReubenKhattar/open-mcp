@@ -10,7 +10,7 @@ export function InsecureBanner({
   return (
     <div className={`insecure-admin-banner ${phone ? "compact" : ""}`} role="alert">
       <span>{strings.insecureBanner}</span>
-      <button type="button" className="secondary sm" onClick={onSetPassword}>
+      <button type="button" className="secondary" onClick={onSetPassword}>
         {phone ? strings.setAdminPassword : strings.howToSetPassword}
       </button>
     </div>

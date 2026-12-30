@@ -181,8 +181,8 @@ export function DesktopConnect({
             }).catch((err) => setError(errorMessage(err, "Failed to create key")));
           }}
         >
-          <div className="field"><label htmlFor="key-label">Key Label</label><input id="key-label" value={label} onChange={(e) => setLabel(e.target.value)} required /></div>
-          <div className="field"><label>Note</label><input value={note} onChange={(e) => setNote(e.target.value)} /></div>
+          <div className="field"><label htmlFor="key-label">Key Label</label><input id="key-label" type="text" inputMode="text" enterKeyHint="next" autoCapitalize="off" autoCorrect="off" spellCheck={false} autoComplete="off" value={label} onChange={(e) => setLabel(e.target.value)} required /></div>
+          <div className="field"><label htmlFor="key-note">Note</label><input id="key-note" type="text" inputMode="text" enterKeyHint="done" autoCapitalize="sentences" autoCorrect="on" spellCheck={true} autoComplete="off" placeholder="Where this key is used" value={note} onChange={(e) => setNote(e.target.value)} /></div>
           <div className="field">
             <label htmlFor="key-member">Bind to member</label>
             <select id="key-member" value={memberId} onChange={(e) => setMemberId(e.target.value)}>

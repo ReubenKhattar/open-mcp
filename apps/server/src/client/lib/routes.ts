@@ -122,7 +122,7 @@ export interface RedirectResult {
 export function redirectLegacyHash(rawHash: string, firstRunIncomplete: boolean): RedirectResult {
   const raw = rawHash.replace(/^#/, "");
   if (!raw || raw === "/") {
-    return { hash: "#/work", movedNote: null, redirected: true };
+    return { hash: firstRunIncomplete ? "#/first-run" : "#/work", movedNote: null, redirected: firstRunIncomplete };
   }
   if (raw.startsWith("/")) {
     return { hash: rawHash.startsWith("#") ? rawHash : `#${raw}`, movedNote: null, redirected: false };

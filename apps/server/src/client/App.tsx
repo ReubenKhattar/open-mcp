@@ -271,13 +271,14 @@ export function App() {
       const incomplete = await loadFirstRun();
       await loadSpaces();
       await loadWorkspace();
+      const incoming = window.location.hash;
       const applied = applyHashRedirect(incomplete);
-      if (!window.location.hash || window.location.hash === "#" || window.location.hash === "#/") {
+      if (!incoming || incoming === "#" || incoming === "#/") {
         navigate(incomplete ? { ...DEFAULT_ROUTE, area: "first-run" } : { ...DEFAULT_ROUTE, spaceSlug: currentSpace?.slug ?? "default" }, "replace");
       } else {
         setRoute(applied.route);
       }
-      if (incomplete && applied.route.area !== "login") {
+      if (incomplete && (!incoming || incoming === "#" || incoming === "#/" || applied.route.area === "first-run")) {
         navigate({ ...DEFAULT_ROUTE, area: "first-run" }, "replace");
       }
     })();
@@ -349,24 +350,19 @@ export function App() {
 
   async function patchNote(id: string, patch: Record<string, unknown>) {
     const current = notes.find((note) => note.id === id);
-    const version = typeof patch.version === "number" ? patch.version : current?.version;
+    const version = typeof patch.version === "number"
+      ? patch.version
+      : current?.version ?? (current ? Date.parse(current.updatedAt) : undefined);
     const headers: Record<string, string> = {};
     if (typeof version === "number") headers["If-Match"] = `"${version}"`;
     try {
       await apiFetch(`/api/board/${id}`, {
         method: "PATCH",
         headers,
-        body: JSON.stringify({ ...patch, actor_id: actingAsId || undefined }),
+        body: JSON.stringify({ ...patch, version, actor_id: actingAsId || undefined }),
       });
     } catch (err) {
-      if (err instanceof ApiError && err.status === 428 && typeof version === "number") {
-        await apiFetch(`/api/board/${id}`, {
-          method: "PATCH",
-          body: JSON.stringify({ ...patch, actor_id: actingAsId || undefined }),
-        });
-      } else {
-        throw err;
-      }
+      throw err;
     }
     await loadWorkspace();
   }
@@ -477,7 +473,7 @@ export function App() {
   if (route.area === "first-run") {
     return (
       <div className="app-frame first-run-frame">
-        {config.insecureOpenAdmin && <InsecureBanner phone={phone} onSetPassword={() => setPasswordSheet(true)} />}
+        {config.insecureOpenAdmin && <InsecureBanner phone={phone} onSetPassword={() => navigate({ ...DEFAULT_ROUTE, area: "settings", settingsSection: "security" })} />}
         <FirstRunScreen
           passwordRequired={!config.authRequired || Boolean(config.insecureOpenAdmin)}
           onSkip={() => {
@@ -493,6 +489,14 @@ export function App() {
             navigate({ ...DEFAULT_ROUTE, area: "work" });
           }}
         />
+        {passwordSheet && (
+          <Sheet title={strings.setAdminPassword} onClose={() => setPasswordSheet(false)}>
+            <label className="field">
+              <span>New admin password</span>
+              <input id="new-password" type="password" inputMode="text" enterKeyHint="next" autoCapitalize="off" autoCorrect="off" spellCheck={false} autoComplete="new-password" />
+            </label>
+          </Sheet>
+        )}
       </div>
     );
   }
@@ -549,7 +553,7 @@ export function App() {
               <button type="button" className="secondary sm" onClick={() => void loadWorkspace()}>{strings.retry}</button>
             </div>
           )}
-          {config.insecureOpenAdmin && <InsecureBanner phone={phone} onSetPassword={() => setPasswordSheet(true)} />}
+          {config.insecureOpenAdmin && <InsecureBanner phone={phone} onSetPassword={() => navigate({ ...DEFAULT_ROUTE, area: "settings", settingsSection: "security" })} />}
           {movedNote && (
             <div className="notice-banner">
               {strings.movedToMembers}
@@ -733,7 +737,7 @@ export function App() {
           actions={(
             <>
               <button type="button" onClick={() => void patchNote(selected.id, { status: "claimed" })}>Claim</button>
-              <button type="button" onClick={() => void patchNote(selected.id, {})}>Save</button>
+              <button type="button" onClick={() => (document.getElementById("record-save") ?? document.querySelector<HTMLButtonElement>(".record-save"))?.click()}>Save</button>
               <button type="button" className="secondary" onClick={() => void trashNote(selected)}>Archive</button>
             </>
           )}
@@ -799,6 +803,14 @@ export function App() {
       {passwordSheet && (
         <Sheet title={strings.setAdminPassword} onClose={() => setPasswordSheet(false)}>
           <p>Set a password to turn open admin off. This phone stays signed in.</p>
+          <label className="field">
+            <span>New admin password</span>
+            <input id="new-password" type="password" inputMode="text" enterKeyHint="next" autoCapitalize="off" autoCorrect="off" spellCheck={false} autoComplete="new-password" />
+          </label>
+          <label className="field">
+            <span>Confirm admin password</span>
+            <input id="confirm-password" type="password" inputMode="text" enterKeyHint="done" autoCapitalize="off" autoCorrect="off" spellCheck={false} autoComplete="new-password" />
+          </label>
           <button type="button" onClick={() => { setPasswordSheet(false); navigate({ ...DEFAULT_ROUTE, area: "settings", settingsSection: "security" }); }}>
             Continue
           </button>

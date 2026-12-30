@@ -52,6 +52,7 @@ export function RecordDrawer({
   const baselineUpdatedAt = useRef(note.updatedAt);
   const editingRef = useRef(false);
   const openRecordId = useRef(note.id);
+  const baseVersion = useRef<number | undefined>(note.version ?? Date.parse(note.updatedAt));
 
   useEffect(() => {
     editingRef.current = editing;
@@ -60,6 +61,7 @@ export function RecordDrawer({
   useEffect(() => {
     if (openRecordId.current === note.id && editingRef.current) return;
     openRecordId.current = note.id;
+    baseVersion.current = note.version ?? Date.parse(note.updatedAt);
     setTitle(note.title);
     setBody(note.body);
     setTagsText(note.tags.join(", "));
@@ -69,7 +71,7 @@ export function RecordDrawer({
     setError("");
     setConflict(null);
     setConfirmPurge("");
-  }, [note.id, note.updatedAt, note.title, note.body, note.tags]);
+  }, [note.id, note.updatedAt, note.title, note.body, note.tags, editing, conflict]);
 
   useEffect(() => {
     baselineUpdatedAt.current = note.updatedAt;
@@ -98,7 +100,7 @@ export function RecordDrawer({
 
   async function patch(fields: Record<string, unknown>) {
     try {
-      await onPatch(note.id, { ...fields, actor_id: actorId || undefined, version: note.version });
+      await onPatch(note.id, { ...fields, actor_id: actorId || undefined, version: baseVersion.current ?? note.version ?? Date.parse(note.updatedAt) });
       setConflict(null);
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
@@ -388,10 +390,10 @@ export function RecordDrawer({
           <div className="row space-between" style={{ marginBottom: 8 }}>
             <strong>Description</strong>
             {!editing ? (
-              <button type="button" className="secondary sm" onClick={() => { baselineUpdatedAt.current = note.updatedAt; setEditing(true); }}>Edit</button>
+              <button type="button" className="secondary sm" onClick={() => { baselineUpdatedAt.current = note.updatedAt; baseVersion.current = note.version ?? Date.parse(note.updatedAt); setEditing(true); }}>Edit</button>
             ) : (
               <div className="row">
-                <button type="button" className="sm" onClick={() => void saveEdits()} disabled={saving}>
+                <button id="record-save" type="button" className="sm record-save" onClick={() => void saveEdits()} disabled={saving}>
                   <Save size={13} /> Save
                 </button>
                 <button type="button" className="secondary sm" onClick={() => { setEditing(false); setTitle(note.title); setBody(note.body); }}>
@@ -498,7 +500,7 @@ export function RecordDrawer({
               Unassign
             </button>
           )}
-          <button type="button" className="sm" onClick={() => void saveEdits()} disabled={saving || Boolean(conflict)}>
+          <button type="button" className="sm record-save" onClick={() => void saveEdits()} disabled={saving || Boolean(conflict)}>
             <Save size={13} /> {saving ? strings.working : strings.save}
           </button>
           {note.trashedAt ? (

@@ -85,7 +85,7 @@ export function FirstRunScreen({
             <input type="checkbox" checked={hookSaved} onChange={(e) => setHookSaved(e.target.checked)} />
             {strings.hookKeyConfirm}
           </label>
-          <button type="submit">Continue</button>
+          <button type="submit" className="first-run-continue">Continue</button>
         </form>
       )}
       {step === "spaces" && (

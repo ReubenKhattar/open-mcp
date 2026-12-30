@@ -4,6 +4,8 @@ import { parseRoute, redirectLegacyHash, serializeRoute } from "../src/client/li
 describe("Board v2 route map and old-URL redirects", () => {
   it("redirects legacy hashes onto v2 routes", () => {
     expect(redirectLegacyHash("", false).hash).toBe("#/work");
+    expect(redirectLegacyHash("", true).hash).toBe("#/first-run");
+    expect(redirectLegacyHash("", false).redirected).toBe(false);
     expect(redirectLegacyHash("#board", false).hash).toBe("#/work");
     expect(redirectLegacyHash("#assigned", false).hash).toBe("#/work?view=assigned");
     expect(redirectLegacyHash("#opened", false).hash).toBe("#/work?view=opened");

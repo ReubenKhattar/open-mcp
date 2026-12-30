@@ -2926,6 +2926,25 @@ export class NotesStore {
     return { changes: collected, next_cursor: encodeCursor(collected.length ? collected[collected.length - 1].seq : lastSeq) };
   }
 
+  async readBoardSettingMap(): Promise<Record<string, string>> {
+    const map: Record<string, string> = {};
+    try {
+      const res = await this.db.query<{ key: string; value: string }>("select key, value from board_settings");
+      for (const row of res.rows) map[row.key] = row.value;
+    } catch {
+      // Settings table may not exist on a partially migrated database.
+    }
+    return map;
+  }
+
+  async writeBoardSetting(key: string, value: string): Promise<void> {
+    await this.db.query(
+      `insert into board_settings (key, value, updated_at) values ($1, $2, now())
+       on conflict (key) do update set value = excluded.value, updated_at = now()`,
+      [key, value],
+    );
+  }
+
   async getSettings(): Promise<BoardSettings> {
     if (this.settingsCache) return this.settingsCache;
     const defaults = resolveWebhookRetryOptions(this.webhookRetry);

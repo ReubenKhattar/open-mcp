@@ -132,16 +132,16 @@ export function DesktopSettings({
         {config.authRequired && <button type="button" className="secondary" onClick={onLogout}>{strings.signOut}</button>}
       </section>
 
-      <SpacesSection spaces={spaces} detailId={spaceDetailId} onChanged={onSpacesChanged} onError={setError} />
-      <TimezoneSection settings={settings} onSave={patchSettings} />
-      <PublicUrlSection settings={settings} config={config} onSave={patchSettings} />
-      <SecuritySection config={config} settings={settings} onError={setError} onNotice={setNotice} />
-      <NetworkSection settings={settings} onSave={patchSettings} onError={setError} />
-      <DeliverySection settings={settings} onSave={patchSettings} />
-      <HooksSection />
-      <AuditSection spaces={spaces} />
-      <BackupsSection />
-      <DangerSection spaces={spaces} />
+      {(!section || section === "spaces") && <SpacesSection spaces={spaces} detailId={spaceDetailId} onChanged={onSpacesChanged} onError={setError} />}
+      {(!section || section === "timezone") && <TimezoneSection settings={settings} onSave={patchSettings} />}
+      {(!section || section === "public-url") && <PublicUrlSection settings={settings} config={config} onSave={patchSettings} />}
+      {(!section || section === "security") && <SecuritySection config={config} settings={settings} onError={setError} onNotice={setNotice} />}
+      {(!section || section === "network") && <NetworkSection settings={settings} onSave={patchSettings} onError={setError} />}
+      {(!section || section === "delivery") && <DeliverySection settings={settings} onSave={patchSettings} />}
+      {(!section || section === "hooks") && <HooksSection />}
+      {(!section || section === "audit") && <AuditSection spaces={spaces} />}
+      {(!section || section === "backups") && <BackupsSection />}
+      {(!section || section === "danger") && <DangerSection spaces={spaces} />}
 
       <section className="card" id="settings-about">
         <h2>{strings.about}</h2>
@@ -235,7 +235,7 @@ function PublicUrlSection({
       <p className="muted">Current reachable URL: {config.publicUrl || "unset"}. Changing Public URL can leave an installed phone app on the old origin until it is reinstalled.</p>
       <div className="field">
         <label htmlFor="public-url">{strings.publicUrl}</label>
-        <input id="public-url" type="url" value={value} onChange={(e) => setValue(e.target.value)} />
+        <input id="public-url" type="url" inputMode="url" enterKeyHint="done" autoCapitalize="off" autoCorrect="off" spellCheck={false} autoComplete="url" value={value} onChange={(e) => setValue(e.target.value)} />
       </div>
       <button
         type="button"
@@ -300,8 +300,8 @@ function SecuritySection({
         {config.authRequired && (
           <div className="field"><label htmlFor="current-password">Current password</label><input id="current-password" type="password" autoComplete="current-password" value={current} onChange={(e) => setCurrent(e.target.value)} /></div>
         )}
-        <div className="field"><label htmlFor="new-password">New password</label><input id="new-password" type="password" autoComplete="new-password" value={next} onChange={(e) => setNext(e.target.value)} /></div>
-        <div className="field"><label htmlFor="confirm-password">Confirm password</label><input id="confirm-password" type="password" autoComplete="new-password" value={confirm} onChange={(e) => setConfirm(e.target.value)} /></div>
+        <div className="field"><label htmlFor="new-password">New password</label><input id="new-password" type="password" inputMode="text" enterKeyHint="next" autoCapitalize="off" autoCorrect="off" spellCheck={false} autoComplete="new-password" value={next} onChange={(e) => setNext(e.target.value)} /></div>
+        <div className="field"><label htmlFor="confirm-password">Confirm password</label><input id="confirm-password" type="password" inputMode="text" enterKeyHint="done" autoCapitalize="off" autoCorrect="off" spellCheck={false} autoComplete="new-password" value={confirm} onChange={(e) => setConfirm(e.target.value)} /></div>
         <button type="submit">{config.authRequired ? strings.changePassword : strings.setPassword}</button>
       </form>
       <h3>{strings.boardTokens}</h3>
@@ -616,7 +616,7 @@ function DangerSection({ spaces }: { spaces: SpaceRecord[] }) {
         : `Reset Space ${current?.name ?? ""}? Type ${current?.name ?? ""} to confirm.`}</p>
       <div className="field">
         <label htmlFor="reset-confirm">Type {expected} to confirm</label>
-        <input id="reset-confirm" value={typed} onChange={(e) => setTyped(e.target.value)} autoComplete="off" />
+        <input id="reset-confirm" type="text" inputMode="text" enterKeyHint="done" autoCapitalize="off" autoCorrect="off" spellCheck={false} autoComplete="off" value={typed} onChange={(e) => setTyped(e.target.value)} />
       </div>
       <button
         type="button"
