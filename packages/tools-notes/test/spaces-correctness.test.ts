@@ -10,7 +10,7 @@ import {
   runWithSpace,
   type DbClient,
 } from "@open-mcp/core";
-import { createNotesToolModule, NOTES_MIGRATIONS, NotesStore } from "../src/index.js";
+import { createNotesToolModule, NotesStore } from "../src/index.js";
 import { HOOK, migrateCurrent, migratePreV2, openMemoryDb, seedPopulatedPreV2 } from "./spaces-fixture.js";
 
 describe("Space correctness: groups, members, projects, and title lookup", () => {

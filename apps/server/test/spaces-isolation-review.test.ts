@@ -245,7 +245,7 @@ describe("Alfred isolation review for Spaces", () => {
     expect(leakedToWork).toEqual([]);
   });
 
-  it("key create, update, and revoke events carry space_id and SSE drops untagged events", async () => {
+  it("key create, update, and revoke events carry space_id", async () => {
     const created = await rest("/api/keys", {
       space: WORK_SPACE_ID,
       method: "POST",
@@ -274,7 +274,9 @@ describe("Alfred isolation review for Spaces", () => {
     );
     expect(events.rows.map((row) => row.kind)).toEqual(expect.arrayContaining(["created", "updated", "revoked"]));
     expect(events.rows.every((row) => row.space_id === WORK_SPACE_ID)).toBe(true);
+  });
 
+  it("SSE never delivers an untagged event to any Space", async () => {
     const defaultJoined = await collectSse(DEFAULT_SPACE_ID, async () => {
       const again = await rest("/api/keys", {
         space: WORK_SPACE_ID,
