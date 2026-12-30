@@ -87,8 +87,8 @@ describe("open admin rejects credential-like material", () => {
         "X-Open-MCP-Space": "spc_default",
       },
     });
-    // This branch does not yet include PR 4 key-scope REST. The Bearer key must not become open admin.
-    expect(board.status).toBe(401);
+    // A well-formed Bearer key may read records in its Space. It must not become open admin.
+    expect(board.status).toBe(200);
 
     const patched = await open.app.request(`http://127.0.0.1:3000/api/keys/${keyId}`, {
       method: "PATCH",
