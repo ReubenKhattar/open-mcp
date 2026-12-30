@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { currentSpaceId, NOT_FOUND, resolveSpaceRef, runAcrossSpaces, runWithSpace, ScopeError, spaceFilterId, type DbClient } from "@open-mcp/core";
 import {
@@ -39,7 +40,7 @@ function isIanaTimeZone(value: string): boolean {
     return false;
   }
 }
-import { generateSigningSecret } from "./signing.js";
+import { generateSigningSecret, signingOverlapActive } from "./signing.js";
 import type {
   ActivityKind,
   ActorRef,
@@ -92,6 +93,13 @@ import {
   isGrandfatheredLanHttpUrl,
   type WebhookUrlPolicy,
 } from "./webhook-url.js";
+import {
+  DEFAULT_SPACE_ID,
+  DEFAULT_SPACE_SLUG,
+  enrichSpacePayload,
+  resolvePublicUrl,
+  type SpaceRef,
+} from "./webhook-space.js";
 import { MAX_VERSION, VersionConflictError, VersionRequiredError } from "./versions.js";
 import { clampPageLimit, decodePageCursor, encodePageCursor } from "./page-cursor.js";
 
@@ -156,7 +164,11 @@ type GroupRow = {
   webhook_url: string;
   webhook_bearer_enc: string;
   webhook_signing_secret_enc?: string;
+  webhook_signing_secret_previous_enc?: string;
+  webhook_signing_rotated_at?: string | Date | null;
+  webhook_enabled?: boolean | null;
   webhook_labels?: string;
+  space_id?: string | null;
   created_at: string | Date;
   updated_at: string | Date;
   version?: number | string | null;
@@ -169,7 +181,11 @@ type HookRow = {
   url: string;
   bearer_enc: string;
   signing_secret_enc?: string;
+  signing_secret_previous_enc?: string;
+  signing_rotated_at?: string | Date | null;
   webhook_labels?: string;
+  enabled?: boolean | null;
+  space_id?: string | null;
   updated_at: string | Date;
   version?: number | string | null;
 };
@@ -183,8 +199,12 @@ type MemberRow = {
   webhook_url: string;
   webhook_secret_encrypted: string;
   webhook_signing_secret_encrypted?: string;
+  webhook_signing_secret_previous_encrypted?: string;
+  webhook_signing_rotated_at?: string | Date | null;
+  webhook_enabled?: boolean | null;
   webhook_labels?: string;
   webhook_events: string;
+  space_id?: string | null;
   created_at: string | Date;
   updated_at: string | Date;
   version?: number | string | null;
@@ -209,6 +229,7 @@ type DeliveryRow = {
   payload_json: string;
   route?: string;
   next_attempt_at?: string | Date | null;
+  space_id?: string | null;
   created_at: string | Date;
   last_attempt_at: string | Date;
 };
@@ -287,9 +308,11 @@ function toMember(row: MemberRow): DirectoryMember {
     webhookUrl: row.webhook_url ?? "",
     hasWebhookSecret: Boolean(row.webhook_secret_encrypted),
     hasWebhookSigningSecret: Boolean(row.webhook_signing_secret_encrypted),
+    webhookEnabled: row.webhook_enabled !== false,
     webhookLabels: parseLabelFilters(row.webhook_labels ?? "[]").entries,
     webhookEvents: parseWebhookEvents(row.webhook_events),
     lanHttpGrandfathered: false,
+    spaceId: row.space_id || DEFAULT_SPACE_ID,
     version: rowVersion(row.version),
     createdAt: iso(row.created_at),
     updatedAt: iso(row.updated_at),
@@ -396,8 +419,10 @@ function toGroup(row: GroupRow, members: MemberSummary[] = []): AssignmentGroup 
     webhookUrl: row.webhook_url ?? "",
     hasWebhookBearer: Boolean(row.webhook_bearer_enc),
     hasWebhookSigningSecret: Boolean(row.webhook_signing_secret_enc),
+    webhookEnabled: row.webhook_enabled !== false,
     webhookLabels: parseLabelFilters(row.webhook_labels ?? "[]").entries,
     lanHttpGrandfathered: false,
+    spaceId: row.space_id || DEFAULT_SPACE_ID,
     members,
     version: rowVersion(row.version),
     createdAt: iso(row.created_at),
@@ -435,6 +460,7 @@ function toDelivery(row: DeliveryRow): WebhookDelivery {
     route: row.route ?? "",
     nextAttemptAt: row.next_attempt_at ? iso(row.next_attempt_at) : "",
     lanHttpGrandfathered: false,
+    spaceId: row.space_id || DEFAULT_SPACE_ID,
     createdAt: iso(row.created_at),
     lastAttemptAt: iso(row.last_attempt_at),
   };
@@ -501,6 +527,8 @@ function toHook(row: HookRow): NoteHookRecord {
     hasSigningSecret: Boolean(row.signing_secret_enc),
     webhookLabels: parseLabelFilters(row.webhook_labels ?? "[]").entries,
     lanHttpGrandfathered: false,
+    enabled: row.enabled !== false,
+    spaceId: row.space_id || DEFAULT_SPACE_ID,
     version: rowVersion(row.version),
     updatedAt: iso(row.updated_at),
   };
@@ -536,6 +564,7 @@ export interface NotesStoreOptions {
   allowLanHttp?: boolean;
   revokeGrandfatheredLanHttp?: boolean;
   startQueueWorker?: boolean;
+  publicUrl?: string;
   onChange?: (event: ChangeEvent) => void;
 }
 
@@ -601,6 +630,15 @@ export function rowVersion(value: unknown): number {
   return Number.isInteger(parsed) && parsed >= 1 ? parsed : 1;
 }
 
+export class ImportValidationError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = "ImportValidationError";
+    this.code = code;
+  }
+}
+
 export class NotesStore {
   readonly defaultProject: string;
   private readonly hookSecret?: string;
@@ -617,8 +655,11 @@ export class NotesStore {
   private readonly inFlight = new Set<string>();
   private closed = false;
   private settingsCache: BoardSettings | null = null;
+  private readonly suppressRecordWebhooks = new AsyncLocalStorage<boolean>();
+  private readonly publicUrlOption?: string;
   lastGeneratedSigningSecret = "";
-  private suppressRecordWebhooks = false;
+  lastLabelDeleteWarning = "";
+  private restoreWebhooksSuppressed = false;
   lastRestoreCompletedSpaces: string[] = [];
 
   constructor(
@@ -637,6 +678,7 @@ export class NotesStore {
     this.webhookRetry = options.webhookRetry;
     this.allowLanHttpOption = options.allowLanHttp;
     this.revokeGrandfatheredLanHttpOption = options.revokeGrandfatheredLanHttp;
+    this.publicUrlOption = options.publicUrl;
     this.onChange = options.onChange;
     if (options.startQueueWorker !== false) this.startQueueWorker();
   }
@@ -771,6 +813,400 @@ export class NotesStore {
     const normalized = normalizeHookUrl(raw, policy);
     if (!normalized) throw new Error(webhookUrlError(policy));
     return normalized;
+  }
+
+  private resolveSigningSecretOnCreate(input: {
+    webhookUrl: string;
+    generateSigningSecret?: boolean;
+    webhookSigningSecret?: string;
+  }): string {
+    if (input.generateSigningSecret) return generateSigningSecret();
+    if (input.webhookSigningSecret !== undefined) return input.webhookSigningSecret.trim();
+    if (input.webhookUrl.trim()) return generateSigningSecret();
+    return "";
+  }
+
+  private async resolveSpace(spaceId?: string | null): Promise<SpaceRef> {
+    const id = (spaceId || DEFAULT_SPACE_ID).trim() || DEFAULT_SPACE_ID;
+    try {
+      const res = await this.db.query<{ id: string; slug: string }>(
+        "select id, slug from spaces where id = $1 or slug = $1 limit 1",
+        [id],
+      );
+      if (res.rows[0]) return { id: res.rows[0].id, slug: res.rows[0].slug };
+    } catch {
+      // Spaces table is owned by PR 2. Until it lands, Board has the default Space only.
+    }
+    if (id === DEFAULT_SPACE_ID || id === DEFAULT_SPACE_SLUG) {
+      return { id: DEFAULT_SPACE_ID, slug: DEFAULT_SPACE_SLUG };
+    }
+    return { id, slug: id };
+  }
+
+  private recordWebhooksSuppressed(): boolean {
+    return this.restoreWebhooksSuppressed || this.suppressRecordWebhooks.getStore() === true;
+  }
+
+  private async confineHookPayload(
+    payload: unknown,
+    spaceId: string,
+    recordId: string,
+    targetType: WebhookTargetType,
+    targetId: string,
+    route?: string,
+  ): Promise<unknown> {
+    const notes = await this.db.query<{ id: string; space_id: string | null; tags: string; audience: string }>(
+      "select id, space_id, tags, audience from board_notes",
+    );
+    const byId = new Map(notes.rows.map((row) => [row.id, row]));
+    const inSpace = (id: string) => {
+      const row = byId.get(id);
+      if (!row) return true;
+      return (row.space_id || DEFAULT_SPACE_ID) === spaceId;
+    };
+    const matchesFilter = async (id: string) => {
+      const row = byId.get(id);
+      if (!row) return true;
+      if (!inSpace(id)) return false;
+      const labels = recordLabels({
+        tags: String(row.tags ?? "").split(",").map((item) => item.trim()).filter(Boolean),
+        audience: row.audience ?? "",
+      });
+      if (targetType === "global" && targetId && targetId !== "env") {
+        const hook = await this.db.query<{ webhook_labels: string | null }>(
+          "select webhook_labels from note_hooks where id = $1 limit 1",
+          [targetId],
+        );
+        return globalHookMatchesLabels(hook.rows[0]?.webhook_labels ?? "[]", labels);
+      }
+      if ((targetType === "member" || targetType === "group") && route === "label") {
+        if (targetType === "member") {
+          const member = await this.db.query<{ webhook_labels: string | null }>(
+            "select webhook_labels from directory_members where id = $1 limit 1",
+            [targetId],
+          );
+          return subscriptionMatchesLabels(member.rows[0]?.webhook_labels ?? "[]", labels);
+        }
+        const group = await this.db.query<{ webhook_labels: string | null }>(
+          "select webhook_labels from assignment_groups where id = $1 limit 1",
+          [targetId],
+        );
+        return subscriptionMatchesLabels(group.rows[0]?.webhook_labels ?? "[]", labels);
+      }
+      return true;
+    };
+    const allowed = async (id: string) => inSpace(id) && (await matchesFilter(id));
+    const walk = async (value: unknown): Promise<unknown> => {
+      if (Array.isArray(value)) {
+        const next = [];
+        for (const item of value) {
+          if (item && typeof item === "object" && !Array.isArray(item) && typeof (item as { id?: unknown }).id === "string") {
+            if (!(await allowed(String((item as { id: string }).id)))) continue;
+          }
+          next.push(await walk(item));
+        }
+        return next;
+      }
+      if (!value || typeof value !== "object") return value;
+      const source = value as Record<string, unknown>;
+      const out: Record<string, unknown> = {};
+      for (const [key, nested] of Object.entries(source)) {
+        if ((key === "parent_id" || key === "parentId") && typeof nested === "string" && nested && !(await allowed(nested))) {
+          out[key] = "";
+          continue;
+        }
+        if ((key === "record" || key === "note") && nested && typeof nested === "object") {
+          const nestedId = String((nested as { id?: unknown }).id ?? "");
+          if (nestedId && !(await allowed(nestedId))) {
+            out[key] = { id: nestedId };
+            delete out.comment;
+            delete out.changes;
+            delete out.tags;
+            continue;
+          }
+        }
+        out[key] = await walk(nested);
+      }
+      if (typeof out.id === "string" && typeof out.title === "string" && !(await allowed(out.id))) {
+        return { id: out.id };
+      }
+      return out;
+    };
+    if (recordId && !(await allowed(recordId)) && payload && typeof payload === "object") {
+      const stripped = (await walk(payload)) as Record<string, unknown>;
+      if (stripped && typeof stripped === "object") {
+        delete stripped.record;
+        delete stripped.title;
+        delete stripped.body;
+        delete stripped.comment;
+        delete stripped.changes;
+        delete stripped.tags;
+      }
+      return stripped;
+    }
+    return walk(payload);
+  }
+
+  private async recordSpaceId(recordId: string): Promise<string | null> {
+    if (!recordId) return null;
+    try {
+      const res = await this.db.query<{ space_id: string | null }>(
+        "select space_id from board_notes where id = $1 limit 1",
+        [recordId],
+      );
+      return res.rows[0]?.space_id || null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async destinationSpaceId(delivery: WebhookDelivery): Promise<string | null> {
+    if (delivery.targetType === "member" && delivery.targetId) {
+      const res = await this.db.query<{ space_id: string | null }>(
+        "select space_id from directory_members where id = $1 limit 1",
+        [delivery.targetId],
+      );
+      return res.rows[0] ? res.rows[0].space_id || DEFAULT_SPACE_ID : null;
+    }
+    if (delivery.targetType === "group" && delivery.targetId) {
+      const res = await this.db.query<{ space_id: string | null }>(
+        "select space_id from assignment_groups where id = $1 limit 1",
+        [delivery.targetId],
+      );
+      return res.rows[0] ? res.rows[0].space_id || DEFAULT_SPACE_ID : null;
+    }
+    if (delivery.targetType === "global" && delivery.targetId && delivery.targetId !== "env") {
+      const res = await this.db.query<{ space_id: string | null }>(
+        "select space_id from note_hooks where id = $1 limit 1",
+        [delivery.targetId],
+      );
+      return res.rows[0] ? res.rows[0].space_id || DEFAULT_SPACE_ID : null;
+    }
+    return DEFAULT_SPACE_ID;
+  }
+
+  async cancelQueuedDeliveries(
+    targetType: WebhookTargetType,
+    targetId: string,
+    reason: string,
+  ): Promise<number> {
+    const res = await this.db.query(
+      `update webhook_deliveries
+          set status = 'dead',
+              dead_reason = $3,
+              next_attempt_at = null,
+              ok = false,
+              error_message = case when coalesce(error_message, '') = '' then $3 else error_message end
+        where target_type = $1
+          and target_id = $2
+          and status in ('pending', 'retrying')`,
+      [targetType, targetId, reason],
+    );
+    return res.rowCount;
+  }
+
+  /**
+   * Mark queued deliveries in one Space dead. Call this before a Space delete or
+   * Board reset removes that Space's hooks, so the worker does not send them.
+   */
+  async cancelSpaceDeliveries(spaceId: string, reason = "space_deleted"): Promise<number> {
+    const res = await this.db.query(
+      `update webhook_deliveries
+          set status = 'dead',
+              dead_reason = $2,
+              next_attempt_at = null,
+              ok = false,
+              error_message = case when coalesce(error_message, '') = '' then $2 else error_message end
+        where space_id = $1
+          and status in ('pending', 'retrying')`,
+      [spaceId, reason],
+    );
+    return res.rowCount;
+  }
+
+  async emitSpaceCompletion(
+    event: "import.completed" | "restore.completed",
+    spaceId = DEFAULT_SPACE_ID,
+    extra: Record<string, unknown> = {},
+  ): Promise<void> {
+    const space = await this.resolveSpace(spaceId);
+    const eventId = randomUUID();
+    const payload = {
+      event,
+      timestamp: new Date().toISOString(),
+      ...extra,
+    };
+    const enqueue = async (input: {
+      url: string;
+      targetType: WebhookTargetType;
+      targetId: string;
+      targetName: string;
+    }) => {
+      if (!input.url) return;
+      const deliveryId = await this.beginDelivery({
+        targetType: input.targetType,
+        targetId: input.targetId,
+        targetName: input.targetName,
+        targetUrl: input.url,
+        event,
+        recordId: "",
+        payload,
+        eventId,
+        route: "global",
+        spaceId: space.id,
+      });
+      await this.processDelivery(deliveryId);
+    };
+    if (this.globalWebhookUrl && space.id === DEFAULT_SPACE_ID) {
+      await enqueue({
+        url: this.globalWebhookUrl,
+        targetType: "global",
+        targetId: "env",
+        targetName: "OPEN_MCP_WEBHOOK_URL",
+      });
+    }
+    let hooks: { rows: HookRow[] };
+    try {
+      hooks = await this.db.query<HookRow>("select * from note_hooks");
+    } catch {
+      return;
+    }
+    for (const hook of hooks.rows) {
+      if (hook.enabled === false) continue;
+      if ((hook.space_id || DEFAULT_SPACE_ID) !== space.id) continue;
+      if (hook.environment !== "all" && hook.environment !== this.environment) continue;
+      const filters = parseLabelFilters(hook.webhook_labels ?? "[]");
+      if (filters.include.length > 0) continue;
+      await enqueue({ url: hook.url, targetType: "global", targetId: hook.id, targetName: hook.name });
+    }
+  }
+
+  async afterBackupRestore(spaceId?: string): Promise<void> {
+    if (spaceId?.trim()) {
+      if (this.lastRestoreCompletedSpaces.includes(spaceId)) return;
+      this.lastRestoreCompletedSpaces.push(spaceId);
+      await this.emitSpaceCompletion("restore.completed", spaceId);
+      return;
+    }
+    let spaces: { id: string }[] = [];
+    try {
+      const res = await this.db.query<{ id: string }>("select id from spaces order by id asc");
+      spaces = res.rows;
+    } catch {
+      spaces = [];
+    }
+    if (spaces.length === 0) {
+      if (!this.lastRestoreCompletedSpaces.includes(DEFAULT_SPACE_ID)) {
+        this.lastRestoreCompletedSpaces.push(DEFAULT_SPACE_ID);
+        await this.emitSpaceCompletion("restore.completed", DEFAULT_SPACE_ID);
+      }
+      return;
+    }
+    for (const space of spaces) {
+      if (this.lastRestoreCompletedSpaces.includes(space.id)) continue;
+      this.lastRestoreCompletedSpaces.push(space.id);
+      await this.emitSpaceCompletion("restore.completed", space.id);
+    }
+  }
+
+  /**
+   * Disable member, group, and global hooks in one Space when a deleted label was
+   * their last include or exclude filter. Call this from the Space-scoped deleteLabel.
+   */
+  async disableHooksLosingLastLabelFilter(
+    spaceId: string,
+    labelName: string,
+  ): Promise<{ disabledHooks: string[]; warning: string }> {
+    const label = labelName.trim().toLowerCase();
+    const space = spaceId.trim() || DEFAULT_SPACE_ID;
+    const disabledHooks: string[] = [];
+    if (!label) return { disabledHooks, warning: "" };
+
+    const disableIfLast = async (
+      filtersRaw: string,
+      disable: () => Promise<void>,
+      rewrite: (entries: string[]) => Promise<void>,
+      id: string,
+    ) => {
+      const parsed = parseLabelFilters(filtersRaw);
+      const hadInclude = parsed.include.includes(label);
+      const hadExclude = parsed.exclude.includes(label);
+      if (!hadInclude && !hadExclude) return;
+      const next = parsed.entries.filter((entry) => entry !== label && entry !== `-${label}`);
+      await rewrite(next);
+      const remaining = parseLabelFilters(next);
+      const lastInclude = hadInclude && remaining.include.length === 0 && parsed.include.length === 1;
+      const lastExclude = hadExclude && remaining.exclude.length === 0 && parsed.exclude.length === 1;
+      if (lastInclude || lastExclude) {
+        await disable();
+        disabledHooks.push(id);
+      }
+    };
+
+    const members = await this.db.query<MemberRow>("select * from directory_members where space_id = $1", [space]);
+    for (const member of members.rows) {
+      await disableIfLast(
+        member.webhook_labels ?? "[]",
+        async () => {
+          await this.db.query(
+            "update directory_members set webhook_enabled = false, updated_at = now() where id = $1 and space_id = $2",
+            [member.id, space],
+          );
+          await this.cancelQueuedDeliveries("member", member.id, "hook_disabled");
+        },
+        async (entries) => {
+          await this.db.query("update directory_members set webhook_labels = $2, updated_at = now() where id = $1 and space_id = $3", [
+            member.id,
+            JSON.stringify(entries),
+            space,
+          ]);
+        },
+        member.id,
+      );
+    }
+    const groups = await this.db.query<GroupRow>("select * from assignment_groups where space_id = $1", [space]);
+    for (const group of groups.rows) {
+      await disableIfLast(
+        group.webhook_labels ?? "[]",
+        async () => {
+          await this.db.query(
+            "update assignment_groups set webhook_enabled = false, updated_at = now() where id = $1 and space_id = $2",
+            [group.id, space],
+          );
+          await this.cancelQueuedDeliveries("group", group.id, "hook_disabled");
+        },
+        async (entries) => {
+          await this.db.query("update assignment_groups set webhook_labels = $2, updated_at = now() where id = $1 and space_id = $3", [
+            group.id,
+            JSON.stringify(entries),
+            space,
+          ]);
+        },
+        group.id,
+      );
+    }
+    const hooks = await this.db.query<HookRow>("select * from note_hooks where space_id = $1", [space]);
+    for (const hook of hooks.rows) {
+      await disableIfLast(
+        hook.webhook_labels ?? "[]",
+        async () => {
+          await runWithSpace(space, () => this.disableHook(hook.id));
+        },
+        async (entries) => {
+          await this.db.query("update note_hooks set webhook_labels = $2, updated_at = now() where id = $1 and space_id = $3", [
+            hook.id,
+            JSON.stringify(entries),
+            space,
+          ]);
+        },
+        hook.id,
+      );
+    }
+
+    const warning = disabledHooks.length
+      ? `Deleted label ${label}. ${disabledHooks.length} hook${disabledHooks.length === 1 ? "" : "s"} turned off because this was the last include or exclude filter.`
+      : "";
+    return { disabledHooks, warning };
   }
 
   private async retryOptions(): Promise<Required<WebhookRetryOptions>> {
@@ -964,9 +1400,11 @@ export class NotesStore {
     const secretEnc = input.webhookSecret?.trim()
       ? encryptHookBearer(input.webhookSecret, this.hookSecret)
       : "";
-    const signingPlain = input.generateSigningSecret
-      ? generateSigningSecret()
-      : input.webhookSigningSecret?.trim() || "";
+    const signingPlain = this.resolveSigningSecretOnCreate({
+      webhookUrl,
+      generateSigningSecret: input.generateSigningSecret,
+      webhookSigningSecret: input.webhookSigningSecret,
+    });
     const signingEnc = signingPlain ? encryptHookBearer(signingPlain, this.hookSecret) : "";
     const labels = serializeLabelFilters(input.webhookLabels ?? [], { strict: true });
     const events = serializeWebhookEvents(
@@ -1016,6 +1454,7 @@ export class NotesStore {
       webhookSecret?: string | null;
       webhookSigningSecret?: string | null;
       generateSigningSecret?: boolean;
+      webhookEnabled?: boolean;
       webhookLabels?: string[] | string;
       webhookEvents?: string[] | string;
       expectedVersion?: number;
@@ -1070,14 +1509,25 @@ export class NotesStore {
     }
 
     let nextSigning = existing.webhook_signing_secret_encrypted ?? "";
+    let nextPrevious = existing.webhook_signing_secret_previous_encrypted ?? "";
+    let nextRotatedAt = existing.webhook_signing_rotated_at ?? null;
     let generated = "";
     if (input.generateSigningSecret) {
       generated = generateSigningSecret();
+      if (nextSigning) {
+        nextPrevious = nextSigning;
+        nextRotatedAt = new Date().toISOString();
+      }
       nextSigning = encryptHookBearer(generated, this.hookSecret);
     } else if (input.webhookSigningSecret !== undefined) {
       nextSigning = input.webhookSigningSecret && String(input.webhookSigningSecret).trim()
         ? encryptHookBearer(String(input.webhookSigningSecret), this.hookSecret)
         : "";
+      nextPrevious = "";
+      nextRotatedAt = null;
+    } else if (!existing.webhook_url && nextUrl && !nextSigning) {
+      generated = generateSigningSecret();
+      nextSigning = encryptHookBearer(generated, this.hookSecret);
     }
 
     const nextLabels = input.webhookLabels !== undefined
@@ -1088,18 +1538,45 @@ export class NotesStore {
       ? serializeWebhookEvents(parseWebhookEvents(input.webhookEvents))
       : existing.webhook_events;
 
+    const urlAdded = !existing.webhook_url && Boolean(nextUrl);
+    const nextEnabled =
+      input.webhookEnabled !== undefined
+        ? Boolean(input.webhookEnabled)
+        : !nextUrl
+          ? false
+          : urlAdded
+            ? true
+            : existing.webhook_enabled !== false;
     const res = await this.db.query<MemberRow>(
       `update directory_members
        set name = $2, handle = $3, kind = $4, role = $5, webhook_url = $6,
            webhook_secret_encrypted = $7, webhook_signing_secret_encrypted = $8,
-           webhook_labels = $9, webhook_events = $10, updated_at = now(),
+           webhook_labels = $9, webhook_events = $10, webhook_enabled = $11,
+           webhook_signing_secret_previous_encrypted = $12, webhook_signing_rotated_at = $13,
+           updated_at = now(),
            version = version + 1
        where id = $1
-         and space_id = $11
+         and space_id = $14
          and version < 2147483647
-         and ($12::int is null or version = $12)
+         and ($15::int is null or version = $15)
        returning *`,
-      [existing.id, nextName, nextHandle, nextKind, nextRole, nextUrl, nextSecret, nextSigning, nextLabels, nextEvents, this.spaceId(), input.expectedVersion ?? null],
+      [
+        existing.id,
+        nextName,
+        nextHandle,
+        nextKind,
+        nextRole,
+        nextUrl,
+        nextSecret,
+        nextSigning,
+        nextLabels,
+        nextEvents,
+        nextEnabled,
+        nextPrevious,
+        nextRotatedAt,
+        this.spaceId(),
+        input.expectedVersion ?? null,
+      ],
     );
     if (!res.rows[0]) {
       const current = await this.findMember(existing.id);
@@ -1108,6 +1585,9 @@ export class NotesStore {
     }
     if (generated) this.lastGeneratedSigningSecret = generated;
     const member = await this.flagMember(toMember(res.rows[0]));
+    if (!member.webhookUrl || !member.webhookEnabled) {
+      await this.cancelQueuedDeliveries("member", member.id, member.webhookUrl ? "hook_disabled" : "hook_deleted");
+    }
     this.emitChange("directory", member.id);
     return member;
   }
@@ -1341,15 +1821,17 @@ export class NotesStore {
         targetName: input.targetName,
         targetUrl: input.url,
         event: "member.deleted",
-        recordId: member.id,
+        recordId: "",
         payload,
         eventId,
         route: "global",
+        spaceId: member.spaceId || DEFAULT_SPACE_ID,
       });
       await this.processDelivery(deliveryId);
     };
 
-    if (this.globalWebhookUrl && this.spaceId() === "spc_default") {
+    const memberSpace = member.spaceId || DEFAULT_SPACE_ID;
+    if (this.globalWebhookUrl && memberSpace === DEFAULT_SPACE_ID) {
       await enqueue({ url: this.globalWebhookUrl, targetId: "env", targetName: "OPEN_MCP_WEBHOOK_URL" });
     }
     const space = this.scopedSpace();
@@ -1357,6 +1839,8 @@ export class NotesStore {
       ? await this.db.query<HookRow>("select * from note_hooks where space_id = $1", [space])
       : await this.db.query<HookRow>("select * from note_hooks");
     for (const hook of hooks.rows) {
+      if (hook.enabled === false) continue;
+      if ((hook.space_id || DEFAULT_SPACE_ID) !== memberSpace) continue;
       if (hook.environment !== "all" && hook.environment !== this.environment) continue;
       const filters = parseLabelFilters(hook.webhook_labels ?? "[]");
       if (filters.include.length > 0) continue;
@@ -1427,6 +1911,7 @@ export class NotesStore {
       payload: { ...payload, event_id: eventId },
       eventId,
       route: "test",
+      spaceId: decrypted.member.spaceId || DEFAULT_SPACE_ID,
     });
     await this.processDelivery(deliveryId, { immediateRetries: true });
     const updated = await this.getDelivery(deliveryId);
@@ -1793,6 +2278,7 @@ export class NotesStore {
       payload: { ...payload, event_id: eventId },
       eventId,
       route: "test",
+      spaceId: group.space_id || DEFAULT_SPACE_ID,
     });
     await this.processDelivery(deliveryId, { immediateRetries: true });
     const updated = await this.getDelivery(deliveryId);
@@ -1856,9 +2342,11 @@ export class NotesStore {
     const webhookBearerEnc = input.webhookBearer?.trim()
       ? encryptHookBearer(input.webhookBearer, this.hookSecret)
       : "";
-    const signingPlain = input.generateSigningSecret
-      ? generateSigningSecret()
-      : input.webhookSigningSecret?.trim() || "";
+    const signingPlain = this.resolveSigningSecretOnCreate({
+      webhookUrl,
+      generateSigningSecret: input.generateSigningSecret,
+      webhookSigningSecret: input.webhookSigningSecret,
+    });
     const signingEnc = signingPlain ? encryptHookBearer(signingPlain, this.hookSecret) : "";
     const labels = serializeLabelFilters(input.webhookLabels ?? [], { strict: true });
 
@@ -1888,6 +2376,7 @@ export class NotesStore {
       webhookBearer?: string | null;
       webhookSigningSecret?: string | null;
       generateSigningSecret?: boolean;
+      webhookEnabled?: boolean;
       webhookLabels?: string[] | string;
       expectedVersion?: number;
     },
@@ -1920,30 +2409,53 @@ export class NotesStore {
     }
 
     let nextSigning = existing.webhook_signing_secret_enc ?? "";
+    let nextPrevious = existing.webhook_signing_secret_previous_enc ?? "";
+    let nextRotatedAt = existing.webhook_signing_rotated_at ?? null;
     if (input.generateSigningSecret) {
       const generated = generateSigningSecret();
+      if (nextSigning) {
+        nextPrevious = nextSigning;
+        nextRotatedAt = new Date().toISOString();
+      }
       nextSigning = encryptHookBearer(generated, this.hookSecret);
       this.lastGeneratedSigningSecret = generated;
     } else if (input.webhookSigningSecret !== undefined) {
       nextSigning = input.webhookSigningSecret && String(input.webhookSigningSecret).trim()
         ? encryptHookBearer(String(input.webhookSigningSecret), this.hookSecret)
         : "";
+      nextPrevious = "";
+      nextRotatedAt = null;
+    } else if (!existing.webhook_url && nextUrl && !nextSigning) {
+      const generated = generateSigningSecret();
+      nextSigning = encryptHookBearer(generated, this.hookSecret);
+      this.lastGeneratedSigningSecret = generated;
     }
     const nextLabels = input.webhookLabels !== undefined
       ? serializeLabelFilters(input.webhookLabels, { strict: true })
       : existing.webhook_labels ?? "[]";
+    const urlAdded = !existing.webhook_url && Boolean(nextUrl);
+    const nextEnabled =
+      input.webhookEnabled !== undefined
+        ? Boolean(input.webhookEnabled)
+        : !nextUrl
+          ? false
+          : urlAdded
+            ? true
+            : existing.webhook_enabled !== false;
 
     const res = await this.db.query<GroupRow>(
       `update assignment_groups
        set name = $2, slug = $3, description = $4, webhook_url = $5, webhook_bearer_enc = $6,
-           webhook_signing_secret_enc = $7, webhook_labels = $8, updated_at = now(),
+           webhook_signing_secret_enc = $7, webhook_labels = $8, webhook_enabled = $9,
+           webhook_signing_secret_previous_enc = $10, webhook_signing_rotated_at = $11,
+           updated_at = now(),
            version = version + 1
        where id = $1
-         and space_id = $9
+         and space_id = $12
          and version < 2147483647
-         and ($10::int is null or version = $10)
+         and ($13::int is null or version = $13)
        returning *`,
-      [existing.id, nextName, nextSlug, nextDesc, nextUrl, nextBearerEnc, nextSigning, nextLabels, this.spaceId(), input.expectedVersion ?? null],
+      [existing.id, nextName, nextSlug, nextDesc, nextUrl, nextBearerEnc, nextSigning, nextLabels, nextEnabled, nextPrevious, nextRotatedAt, this.spaceId(), input.expectedVersion ?? null],
     );
     if (!res.rows[0]) {
       const current = await this.findGroup(existing.id);
@@ -1951,6 +2463,9 @@ export class NotesStore {
       throw new VersionConflictError(await this.flagGroup(toGroup(current)), rowVersion(current.version));
     }
     const group = await this.flagGroup(toGroup(res.rows[0]));
+    if (!group.webhookUrl || !group.webhookEnabled) {
+      await this.cancelQueuedDeliveries("group", group.id, group.webhookUrl ? "hook_disabled" : "hook_deleted");
+    }
     this.emitChange("groups", group.id);
     return group;
   }
@@ -1967,6 +2482,7 @@ export class NotesStore {
         [existing.id, this.spaceId(), expectedVersion],
       );
       if (!locked.rows[0]) return false;
+      await this.cancelQueuedDeliveries("group", existing.id, "hook_deleted");
       await this.db.query("delete from group_members where group_id = $1 and space_id = $2", [existing.id, this.spaceId()]);
       await this.db.query(
         "update board_notes set group_id = null, audience = '', updated_at = now(), version = version + 1 where group_id = $1 and space_id = $2 and version < 2147483647",
@@ -2032,6 +2548,8 @@ export class NotesStore {
     bearer?: string;
     signingSecret?: string;
     generateSigningSecret?: boolean;
+    enabled?: boolean;
+    webhookEnabled?: boolean;
     webhookLabels?: string[] | string;
     environment?: "preview" | "production" | "all";
     expectedVersion?: number;
@@ -2040,14 +2558,17 @@ export class NotesStore {
     if (!name) throw new Error("Webhook name is required");
     const url = await this.normalizeTargetUrl(input.url);
     const environment = input.environment ?? "all";
-    const signingPlain = input.generateSigningSecret
-      ? generateSigningSecret()
-      : input.signingSecret?.trim() || "";
+    const signingPlain = this.resolveSigningSecretOnCreate({
+      webhookUrl: url,
+      generateSigningSecret: input.generateSigningSecret,
+      webhookSigningSecret: input.signingSecret,
+    });
 
     if (input.id) {
+      const space = this.spaceId();
       const existing = await this.db.query<HookRow>(
         "select * from note_hooks where id = $1 and space_id = $2",
-        [input.id, this.spaceId()],
+        [input.id, space],
       );
       const row = existing.rows[0];
       if (!row) throw notFoundError("Webhook not found");
@@ -2058,20 +2579,46 @@ export class NotesStore {
             : ""
           : row.bearer_enc;
       let signingEnc = row.signing_secret_enc ?? "";
-      if (input.generateSigningSecret || input.signingSecret !== undefined) {
+      let previousEnc = row.signing_secret_previous_enc ?? "";
+      let rotatedAt = row.signing_rotated_at ?? null;
+      let generated = "";
+      if (input.generateSigningSecret) {
+        generated = generateSigningSecret();
+        if (signingEnc) {
+          previousEnc = signingEnc;
+          rotatedAt = new Date().toISOString();
+        }
+        signingEnc = encryptHookBearer(generated, this.hookSecret);
+      } else if (input.signingSecret !== undefined) {
         signingEnc = signingPlain ? encryptHookBearer(signingPlain, this.hookSecret) : "";
+        previousEnc = "";
+        rotatedAt = null;
+      } else if (!row.url && url && !signingEnc) {
+        generated = generateSigningSecret();
+        signingEnc = encryptHookBearer(generated, this.hookSecret);
       }
       const labels = input.webhookLabels !== undefined ? serializeLabelFilters(input.webhookLabels, { strict: true }) : row.webhook_labels ?? "[]";
+      const requestedEnabled = input.webhookEnabled !== undefined ? input.webhookEnabled : input.enabled;
+      const urlAdded = !row.url && Boolean(url);
+      const enabled =
+        requestedEnabled !== undefined
+          ? Boolean(requestedEnabled)
+          : !url
+            ? false
+            : urlAdded
+              ? true
+              : row.enabled !== false;
       const res = await this.db.query<HookRow>(
         `update note_hooks set name = $2, url = $3, bearer_enc = $4, environment = $5,
-                signing_secret_enc = $6, webhook_labels = $7, updated_at = now(),
+                signing_secret_enc = $6, webhook_labels = $7, enabled = $8,
+                signing_secret_previous_enc = $9, signing_rotated_at = $10, updated_at = now(),
                 version = version + 1
          where id = $1
-           and space_id = $8
+           and space_id = $11
            and version < 2147483647
-           and ($9::int is null or version = $9)
+           and ($12::int is null or version = $12)
          returning *`,
-        [input.id, name, url, bearerEnc, environment, signingEnc, labels, this.spaceId(), input.expectedVersion ?? null],
+        [input.id, name, url, bearerEnc, environment, signingEnc, labels, enabled, previousEnc, rotatedAt, space, input.expectedVersion ?? null],
       );
       if (!res.rows[0]) {
         const current = await this.db.query<HookRow>("select * from note_hooks where id = $1 and space_id = $2", [input.id, this.spaceId()]);
@@ -2079,8 +2626,10 @@ export class NotesStore {
         const hook = await this.flagHook(toHook(current.rows[0]));
         throw new VersionConflictError(hook, hook.version);
       }
-      if (signingPlain) this.lastGeneratedSigningSecret = signingPlain;
-      return this.flagHook(toHook(res.rows[0]));
+      if (generated) this.lastGeneratedSigningSecret = generated;
+      const hook = await this.flagHook(toHook(res.rows[0]));
+      if (!hook.enabled) await this.cancelQueuedDeliveries("global", hook.id, "hook_disabled");
+      return hook;
     }
 
     const bearerEnc = input.bearer?.trim()
@@ -2100,15 +2649,60 @@ export class NotesStore {
   async deleteHook(id: string, expectedVersion?: number): Promise<boolean> {
     if (expectedVersion == null) throw new VersionRequiredError();
     const space = this.scopedSpace();
-    const res = space
-      ? await this.db.query("delete from note_hooks where id = $1 and space_id = $2 and version = $3", [id, space, expectedVersion])
-      : await this.db.query("delete from note_hooks where id = $1 and version = $2", [id, expectedVersion]);
-    if ((res.rowCount ?? 0) === 0) {
+    const existing = space
+      ? await this.db.query("select id from note_hooks where id = $1 and space_id = $2", [id, space])
+      : await this.db.query("select id from note_hooks where id = $1", [id]);
+    if (!existing.rows[0]) return false;
+    const deleted = await this.db.withTransaction(async () => {
+      const locked = space
+        ? await this.db.query<{ id: string }>(
+            "select id from note_hooks where id = $1 and space_id = $2 and version = $3 for update",
+            [id, space, expectedVersion],
+          )
+        : await this.db.query<{ id: string }>(
+            "select id from note_hooks where id = $1 and version = $2 for update",
+            [id, expectedVersion],
+          );
+      if (!locked.rows[0]) return false;
+      const gone = space
+        ? await this.db.query<{ id: string }>(
+            "delete from note_hooks where id = $1 and space_id = $2 and version = $3 returning id",
+            [id, space, expectedVersion],
+          )
+        : await this.db.query<{ id: string }>(
+            "delete from note_hooks where id = $1 and version = $2 returning id",
+            [id, expectedVersion],
+          );
+      if (!gone.rows[0]) return false;
+      await this.cancelQueuedDeliveries("global", id, "hook_deleted");
+      return true;
+    });
+    if (!deleted) {
       const latest = (await this.listHooks()).find((hook) => hook.id === id);
       if (!latest) return false;
       throw new VersionConflictError(latest, latest.version);
     }
     return true;
+  }
+
+  async disableHook(id: string): Promise<NoteHookRecord | null> {
+    const space = this.scopedSpace();
+    const existing = space
+      ? await this.db.query<HookRow>("select * from note_hooks where id = $1 and space_id = $2 limit 1", [id, space])
+      : await this.db.query<HookRow>("select * from note_hooks where id = $1 limit 1", [id]);
+    const row = existing.rows[0];
+    if (!row) return null;
+    const res = space
+      ? await this.db.query<HookRow>(
+          "update note_hooks set enabled = false, updated_at = now() where id = $1 and space_id = $2 returning *",
+          [id, space],
+        )
+      : await this.db.query<HookRow>(
+          "update note_hooks set enabled = false, updated_at = now() where id = $1 returning *",
+          [id],
+        );
+    await this.cancelQueuedDeliveries("global", id, "hook_disabled");
+    return this.flagHook(toHook(res.rows[0]));
   }
 
   async getDecryptedHook(id: string): Promise<{ url: string; bearer: string; signingSecret: string } | null> {
@@ -2126,20 +2720,17 @@ export class NotesStore {
   }
 
   beginBackupRestore(): void {
-    this.suppressRecordWebhooks = true;
+    this.restoreWebhooksSuppressed = true;
+    this.lastRestoreCompletedSpaces = [];
   }
 
   endBackupRestore(): void {
-    this.suppressRecordWebhooks = false;
-  }
-
-  async afterBackupRestore(spaceId = "spc_default"): Promise<void> {
-    this.lastRestoreCompletedSpaces.push(spaceId);
-    // PR 7 delivers one restore.completed webhook per Space. Until that lands, the hook records the Space id.
+    this.restoreWebhooksSuppressed = false;
   }
 
   async notifyNoteChange(notice: NoteNotice, eventId = randomUUID()): Promise<void> {
-    if (this.suppressRecordWebhooks) return;
+    if (this.recordWebhooksSuppressed()) return;
+    const spaceId = (await this.recordSpaceId(notice.id)) || this.spaceId();
     const seen = new Set<string>();
     const enqueue = async (input: {
       url: string;
@@ -2162,11 +2753,12 @@ export class NotesStore {
         payload: input.payload,
         eventId,
         route: input.route,
+        spaceId,
       });
       await this.processDelivery(deliveryId);
     };
 
-    if (this.globalWebhookUrl && this.spaceId() === "spc_default") {
+    if (this.globalWebhookUrl && spaceId === DEFAULT_SPACE_ID) {
       await enqueue({
         url: this.globalWebhookUrl,
         targetType: "global",
@@ -2192,6 +2784,8 @@ export class NotesStore {
       ? await this.db.query<HookRow>("select * from note_hooks where space_id = $1", [space])
       : await this.db.query<HookRow>("select * from note_hooks");
       for (const hook of hooks.rows) {
+        if (hook.enabled === false) continue;
+        if ((hook.space_id || DEFAULT_SPACE_ID) !== spaceId) continue;
         if (hook.environment !== "all" && hook.environment !== this.environment) continue;
         if (!globalHookMatchesLabels(hook.webhook_labels ?? "[]", labels)) continue;
         const labelMatch = parseLabelFilters(hook.webhook_labels ?? "[]").entries.length > 0;
@@ -2220,7 +2814,7 @@ export class NotesStore {
 
       if (notice.for) {
         const group = await this.findGroup(notice.for);
-        if (group?.webhook_url) {
+        if (group?.webhook_url && group.webhook_enabled !== false && (group.space_id || DEFAULT_SPACE_ID) === spaceId) {
           try {
             decryptHookBearer(group.webhook_bearer_enc, this.hookSecret);
             await enqueue({
@@ -2249,6 +2843,8 @@ export class NotesStore {
         : await this.db.query<GroupRow>("select * from assignment_groups");
       for (const group of groups.rows) {
         if (!group.webhook_url) continue;
+        if (group.webhook_enabled === false) continue;
+        if ((group.space_id || DEFAULT_SPACE_ID) !== spaceId) continue;
         if (!subscriptionMatchesLabels(group.webhook_labels ?? "[]", labels)) continue;
         try {
           decryptHookBearer(group.webhook_bearer_enc, this.hookSecret);
@@ -2287,7 +2883,7 @@ export class NotesStore {
   }
 
   private fireNotice(notice: NoteNotice, eventId = randomUUID()): void {
-    if (this.suppressRecordWebhooks) return;
+    if (this.recordWebhooksSuppressed()) return;
     this.enqueueNotify(() => this.notifyNoteChange(notice, eventId));
   }
 
@@ -2299,7 +2895,7 @@ export class NotesStore {
     changes?: Record<string, unknown>;
     eventId?: string;
   }): Promise<void> {
-    if (this.suppressRecordWebhooks) return;
+    if (this.recordWebhooksSuppressed()) return;
     const recipientIds = new Set<string>();
     const routes = new Map<string, string>();
     const mark = (id: string, route: string) => {
@@ -2329,7 +2925,7 @@ export class NotesStore {
     for (const memberId of recipientIds) {
       if (input.actor?.id && input.actor.id === memberId) continue;
       const decrypted = await this.getDecryptedMemberSecret(memberId);
-      if (!decrypted?.member.webhookUrl) continue;
+      if (!decrypted?.member.webhookUrl || !decrypted.member.webhookEnabled) continue;
       if (input.event !== "escalated" && !decrypted.member.webhookEvents.includes(input.event)) continue;
       const payload = {
         event: input.event,
@@ -2363,6 +2959,7 @@ export class NotesStore {
     changes?: Record<string, unknown>;
     noticeEvent?: NoteNotice["event"];
   }): void {
+    if (this.recordWebhooksSuppressed()) return;
     const eventId = randomUUID();
     this.fireNotice({
       id: input.note.id,
@@ -3322,6 +3919,7 @@ export class NotesStore {
       payload,
       eventId,
       route: "test",
+      spaceId: record?.spaceId || DEFAULT_SPACE_ID,
     });
     await this.processDelivery(deliveryId, { immediateRetries: true });
     const updated = await this.getDelivery(deliveryId);
@@ -3345,13 +3943,16 @@ export class NotesStore {
     payload: unknown;
     eventId?: string;
     route?: string;
+    spaceId?: string;
   }): Promise<string> {
     const id = randomUUID();
     const eventId = input.eventId?.trim() || randomUUID();
-    const payload =
-      input.payload && typeof input.payload === "object" && !Array.isArray(input.payload)
-        ? { ...(input.payload as Record<string, unknown>), delivery_id: id, event_id: eventId }
-        : { value: input.payload, delivery_id: id, event_id: eventId };
+    const recordSpace = input.recordId ? await this.recordSpaceId(input.recordId) : null;
+    const space = await this.resolveSpace(input.spaceId || recordSpace || this.spaceId());
+    const settings = await this.getSettings();
+    const confined = await this.confineHookPayload(input.payload, space.id, input.recordId, input.targetType, input.targetId, input.route);
+    const enriched = enrichSpacePayload(confined, space, settings.publicUrl, recordSpace === space.id ? input.recordId : "");
+    const payload = { ...enriched, delivery_id: id, event_id: eventId };
     await this.db.query(
       `insert into webhook_deliveries
          (id, event_id, target_type, target_id, target_name, target_url, event, record_id, payload_json,
@@ -3364,11 +3965,11 @@ export class NotesStore {
         input.targetId.slice(0, 120),
         input.targetName.slice(0, 120),
         input.targetUrl.slice(0, 500),
-        input.event.slice(0, 40),
+        input.event.slice(0, 80),
         input.recordId.slice(0, 120),
         sanitizeWebhookPayload(payload).slice(0, 20_000),
         (input.route ?? "").slice(0, 40),
-        this.spaceId(),
+        space.id,
       ],
     );
     this.emitChange("deliveries", input.recordId || undefined);
@@ -3403,50 +4004,116 @@ export class NotesStore {
     );
   }
 
+  private async expirePreviousSecret(
+    table: "directory_members" | "assignment_groups" | "note_hooks",
+    id: string,
+    previousColumn: string,
+    rotatedColumn: string,
+    rotatedAt: string | Date | null | undefined,
+  ): Promise<void> {
+    if (!rotatedAt || signingOverlapActive(rotatedAt)) return;
+    await this.db.query(
+      `update ${table} set ${previousColumn} = '', ${rotatedColumn} = null where id = $1`,
+      [id],
+    );
+  }
+
+  private previousIfActive(previousEnc: string | undefined, rotatedAt: string | Date | null | undefined): string {
+    if (!previousEnc || !signingOverlapActive(rotatedAt)) return "";
+    try {
+      return decryptHookBearer(previousEnc, this.hookSecret);
+    } catch {
+      return "";
+    }
+  }
+
   private async resolveDeliveryTarget(
     delivery: WebhookDelivery,
-  ): Promise<{ url: string; bearer: string; signingSecret: string } | null> {
+  ): Promise<{ url: string; bearer: string; signingSecret: string; previousSigningSecret: string; spaceId: string; enabled: boolean } | null> {
     if (delivery.targetType === "member" && delivery.targetId) {
-      const decrypted = await this.getDecryptedMemberSecret(delivery.targetId);
-      if (!decrypted?.member.webhookUrl) return null;
+      const res = await this.db.query<MemberRow>("select * from directory_members where id = $1 limit 1", [delivery.targetId]);
+      const row = res.rows[0];
+      if (!row?.webhook_url) return null;
+      await this.expirePreviousSecret(
+        "directory_members",
+        row.id,
+        "webhook_signing_secret_previous_encrypted",
+        "webhook_signing_rotated_at",
+        row.webhook_signing_rotated_at,
+      );
       return {
-        url: decrypted.member.webhookUrl,
-        bearer: decrypted.secret,
-        signingSecret: decrypted.signingSecret,
+        url: row.webhook_url,
+        bearer: decryptHookBearer(row.webhook_secret_encrypted, this.hookSecret),
+        signingSecret: decryptHookBearer(row.webhook_signing_secret_encrypted ?? "", this.hookSecret),
+        previousSigningSecret: this.previousIfActive(row.webhook_signing_secret_previous_encrypted, row.webhook_signing_rotated_at),
+        spaceId: row.space_id || DEFAULT_SPACE_ID,
+        enabled: row.webhook_enabled !== false,
       };
     }
     if (delivery.targetType === "group" && delivery.targetId) {
       const group = await this.findGroup(delivery.targetId);
       if (!group?.webhook_url) return null;
       try {
+        await this.expirePreviousSecret(
+          "assignment_groups",
+          group.id,
+          "webhook_signing_secret_previous_enc",
+          "webhook_signing_rotated_at",
+          group.webhook_signing_rotated_at,
+        );
         return {
           url: group.webhook_url,
           bearer: decryptHookBearer(group.webhook_bearer_enc, this.hookSecret),
           signingSecret: decryptHookBearer(group.webhook_signing_secret_enc ?? "", this.hookSecret),
+          previousSigningSecret: this.previousIfActive(group.webhook_signing_secret_previous_enc, group.webhook_signing_rotated_at),
+          spaceId: group.space_id || DEFAULT_SPACE_ID,
+          enabled: group.webhook_enabled !== false,
         };
       } catch {
         return null;
       }
     }
     if (delivery.targetType === "global" && delivery.targetId && delivery.targetId !== "env") {
-      return this.getDecryptedHook(delivery.targetId);
+      const res = await this.db.query<HookRow>("select * from note_hooks where id = $1 limit 1", [delivery.targetId]);
+      const row = res.rows[0];
+      if (!row) return null;
+      await this.expirePreviousSecret(
+        "note_hooks",
+        row.id,
+        "signing_secret_previous_enc",
+        "signing_rotated_at",
+        row.signing_rotated_at,
+      );
+      return {
+        url: row.url,
+        bearer: decryptHookBearer(row.bearer_enc, this.hookSecret),
+        signingSecret: decryptHookBearer(row.signing_secret_enc ?? "", this.hookSecret),
+        previousSigningSecret: this.previousIfActive(row.signing_secret_previous_enc, row.signing_rotated_at),
+        spaceId: row.space_id || DEFAULT_SPACE_ID,
+        enabled: row.enabled !== false,
+      };
     }
     if (delivery.targetUrl) {
       return {
         url: delivery.targetUrl,
         bearer: "",
         signingSecret: process.env.OPEN_MCP_WEBHOOK_SIGNING_SECRET?.trim() || "",
+        previousSigningSecret: "",
+        spaceId: DEFAULT_SPACE_ID,
+        enabled: true,
       };
     }
     return null;
   }
 
-  private payloadForSend(delivery: WebhookDelivery): string {
+  private async payloadForSend(delivery: WebhookDelivery): Promise<string> {
     try {
       const parsed = JSON.parse(delivery.payloadJson || "{}") as Record<string, unknown>;
       parsed.delivery_id = delivery.id;
       parsed.event_id = delivery.eventId || parsed.event_id || delivery.id;
-      return JSON.stringify(parsed);
+      const space = await this.resolveSpace(delivery.spaceId);
+      const settings = await this.getSettings();
+      return JSON.stringify(enrichSpacePayload(parsed, space, settings.publicUrl, delivery.recordId));
     } catch {
       return JSON.stringify({ delivery_id: delivery.id, event_id: delivery.eventId || delivery.id });
     }
@@ -3469,9 +4136,10 @@ export class NotesStore {
     id: string,
     options: { immediateRetries?: boolean; force?: boolean } = {},
   ): Promise<void> {
-    const delivery = await this.getDelivery(id);
+    const loaded = await this.db.query<DeliveryRow>("select * from webhook_deliveries where id = $1 limit 1", [id]);
+    const delivery = loaded.rows[0] ? toDelivery(loaded.rows[0]) : null;
     if (!delivery) return;
-    if (!options.force && (delivery.status === "delivered" || delivery.status === "dead")) return;
+    if (!options.force && (delivery.status === "delivered" || delivery.status === "dead" || delivery.status === "held")) return;
     if (!options.force && delivery.nextAttemptAt && Date.parse(delivery.nextAttemptAt) > Date.now() + 25) return;
 
     if (!options.force) {
@@ -3498,13 +4166,33 @@ export class NotesStore {
       return;
     }
 
-    const resolved = await this.resolveDeliveryTarget(delivery);
-    if (!resolved) {
+    const destinationSpace = await this.destinationSpaceId(delivery);
+    if (destinationSpace && destinationSpace !== (delivery.spaceId || DEFAULT_SPACE_ID)) {
       await this.recordDeliveryAttempt(
         delivery.id,
-        { ok: false, latencyMs: 0, text: "Webhook target is no longer available." },
+        { ok: false, latencyMs: 0, text: "Delivery Space does not match the destination hook Space." },
         delivery.attemptCount,
-        { status: "dead", deadReason: "target_unavailable" },
+        { status: "dead", deadReason: "space_mismatch" },
+      );
+      return;
+    }
+
+    const resolved = await this.resolveDeliveryTarget(delivery);
+    if (!resolved || !resolved.enabled) {
+      await this.recordDeliveryAttempt(
+        delivery.id,
+        { ok: false, latencyMs: 0, text: "Webhook destination is missing or disabled." },
+        delivery.attemptCount,
+        { status: "dead", deadReason: "destination_unavailable" },
+      );
+      return;
+    }
+    if (resolved.spaceId !== (delivery.spaceId || DEFAULT_SPACE_ID)) {
+      await this.recordDeliveryAttempt(
+        delivery.id,
+        { ok: false, latencyMs: 0, text: "Delivery Space does not match the destination hook Space." },
+        delivery.attemptCount,
+        { status: "dead", deadReason: "space_mismatch" },
       );
       return;
     }
@@ -3524,9 +4212,10 @@ export class NotesStore {
       return;
     }
 
-    const body = this.payloadForSend(delivery);
+    const body = await this.payloadForSend(delivery);
     const result = await postWebhookJson(resolved.url, resolved.bearer, body, 8000, {
       signingSecret: resolved.signingSecret,
+      previousSigningSecret: resolved.previousSigningSecret,
       deliveryId: delivery.id,
       eventId: delivery.eventId || delivery.id,
       event: delivery.event,
@@ -3572,21 +4261,48 @@ export class NotesStore {
     if (this.closed || this.queueRunning) return;
     this.queueRunning = true;
     try {
-      const res = await this.db.query<DeliveryRow>(
-        `select * from webhook_deliveries
-         where status in ('pending', 'retrying')
-           and (next_attempt_at is null or next_attempt_at <= now())
-         order by created_at asc
-         limit 40`,
-      );
-      for (const row of res.rows) {
-        await this.processDelivery(row.id);
-      }
+      await runAcrossSpaces(() => this.processDueDeliveriesLocked());
     } catch {
       // Database may already be closed during shutdown.
     } finally {
       this.queueRunning = false;
     }
+  }
+
+  private async processDueDeliveriesLocked(): Promise<void> {
+      const spaces = await this.db.query<{ space_id: string }>(
+        `select distinct coalesce(space_id, 'spc_default') as space_id
+           from webhook_deliveries
+          where status in ('pending', 'retrying')
+            and (next_attempt_at is null or next_attempt_at <= now())
+          order by space_id asc`,
+      );
+      const queues = new Map<string, string[]>();
+      for (const space of spaces.rows) {
+        const due = await this.db.query<{ id: string }>(
+          `select id from webhook_deliveries
+            where status in ('pending', 'retrying')
+              and (next_attempt_at is null or next_attempt_at <= now())
+              and coalesce(space_id, 'spc_default') = $1
+            order by created_at asc
+            limit 40`,
+          [space.space_id],
+        );
+        queues.set(space.space_id, due.rows.map((row) => row.id));
+      }
+      let progressed = true;
+      let taken = 0;
+      while (progressed && taken < 40) {
+        progressed = false;
+        for (const ids of queues.values()) {
+          const nextId = ids.shift();
+          if (!nextId) continue;
+          progressed = true;
+          taken++;
+          await this.processDelivery(nextId);
+          if (taken >= 40) break;
+        }
+      }
   }
 
   async drainDueDeliveries(timeoutMs = 15_000): Promise<void> {
@@ -3723,6 +4439,7 @@ export class NotesStore {
       webhookMaxAgeMs: defaults.maxAgeMs,
       timezone: process.env.OPEN_MCP_TIMEZONE?.trim() || "",
       timezoneConfirmed: false,
+      publicUrl: resolvePublicUrl(this.publicUrlOption),
     };
     try {
       const res = await this.db.query<{ key: string; value: string }>("select key, value from board_settings");
@@ -3734,6 +4451,7 @@ export class NotesStore {
         if (row.key === "webhook_max_age_ms") settings.webhookMaxAgeMs = Number(row.value) || settings.webhookMaxAgeMs;
         if (row.key === "timezone" && row.value.trim()) settings.timezone = row.value.trim();
         if (row.key === "timezone_confirmed") settings.timezoneConfirmed = row.value === "true";
+        if (row.key === "public_url" && row.value.trim()) settings.publicUrl = resolvePublicUrl(row.value);
       }
     } catch {
       // Settings table may not exist on a partially migrated database.
@@ -3756,6 +4474,7 @@ export class NotesStore {
       webhookMaxAgeMs: patch.webhookMaxAgeMs ?? current.webhookMaxAgeMs,
       timezone: nextTimezone,
       timezoneConfirmed: patch.timezoneConfirmed ?? current.timezoneConfirmed ?? false,
+      publicUrl: patch.publicUrl ?? current.publicUrl,
     };
     const rows: [string, string][] = [
       ["allow_lan_http", next.allowLanHttp ? "true" : "false"],
@@ -3765,6 +4484,7 @@ export class NotesStore {
       ["webhook_max_age_ms", String(next.webhookMaxAgeMs)],
       ["timezone", next.timezone ?? ""],
       ["timezone_confirmed", next.timezoneConfirmed ? "true" : "false"],
+      ["public_url", next.publicUrl ?? ""],
     ];
     for (const [key, value] of rows) {
       await this.db.query(
@@ -3973,194 +4693,201 @@ export class NotesStore {
     skipped: number;
     conflicts: { id: string; current: BoardNote; incoming: Record<string, unknown> }[];
   }> {
-    try {
-      return await this.db.withTransaction(async () => {
-        const prepared: Array<{
-          raw: Record<string, unknown>;
-          id: string;
-          title: string;
-          body: string;
-          projectRaw: string;
-          folder: string;
-          source: string;
-          tags: string[];
-          audienceRaw: string;
-          groupId: string;
-          kind: NoteKind;
-          status: string;
-          priority: string;
-          claimedBy: string;
-          callerId: string;
-          assignedToId: string;
-          watchList: string;
-          pinned: boolean;
-          dailyOn: string | null;
-          trashedAt: string | null;
-          createdAt: string;
-          updatedAt: string;
-          version: number;
-        }> = [];
-        let skipped = 0;
+    const result = await this.suppressRecordWebhooks.run(true, () => this.db.withTransaction(() => this.importBoardInTx(notesInput)));
+    if (result.imported || result.updated) this.emitChange("board");
+    await this.emitSpaceCompletion("import.completed", this.spaceId(), {
+      imported: result.imported,
+      updated: result.updated,
+      skipped: result.skipped,
+    });
+    return result;
+  }
 
-        for (const raw of notesInput) {
-          if (!raw || typeof raw !== "object") {
+  private async importBoardInTx(notesInput: Record<string, unknown>[]): Promise<{
+    imported: number;
+    updated: number;
+    skipped: number;
+    conflicts: { id: string; current: BoardNote; incoming: Record<string, unknown> }[];
+  }> {
+    try {
+      const prepared: Array<{
+        raw: Record<string, unknown>;
+        id: string;
+        title: string;
+        body: string;
+        projectRaw: string;
+        folder: string;
+        source: string;
+        tags: string[];
+        audienceRaw: string;
+        groupId: string;
+        kind: NoteKind;
+        status: string;
+        priority: string;
+        claimedBy: string;
+        callerId: string;
+        assignedToId: string;
+        watchList: string;
+        pinned: boolean;
+        dailyOn: string | null;
+        trashedAt: string | null;
+        createdAt: string;
+        updatedAt: string;
+        version: number;
+      }> = [];
+      let skipped = 0;
+
+      for (const raw of notesInput) {
+        if (!raw || typeof raw !== "object") {
+          skipped++;
+          continue;
+        }
+        const id = String(raw.id ?? "").trim() || randomUUID();
+        const title = String(raw.title ?? "").trim().slice(0, 200) || "Untitled";
+        const body = String(raw.body ?? "").slice(0, 100_000);
+        const projectRaw = String(raw.project ?? "").trim();
+        const folder = String(raw.folder ?? "Notes").trim().slice(0, 80) || "Notes";
+        const source = String(raw.source ?? "").trim().slice(0, 80);
+        const tags = normalizeTags(raw.tags ?? []);
+        const audienceRaw = String(raw.for ?? raw.audience ?? "").trim();
+        const groupId = String(raw.groupId ?? raw.group_id ?? "");
+        const kindRaw = String(raw.kind ?? "note").trim();
+        const kind: NoteKind = kindRaw === "handoff" || kindRaw === "task" ? kindRaw : "note";
+        const status = normalizeStatus(raw.status);
+        const priority = normalizePriority(raw.priority);
+        const claimedBy = String(raw.claimedBy ?? raw.claimed_by ?? "").trim().slice(0, 80);
+        const callerId = String(raw.callerId ?? raw.caller_id ?? "").trim();
+        const assignedToId = String(raw.assignedToId ?? raw.assigned_to_id ?? "").trim();
+        const watchList = serializeWatchList(parseWatchList(raw.watchList ?? raw.watch_list ?? []));
+        const pinned = Boolean(raw.pinned);
+        const dailyOnRaw = String(raw.dailyOn ?? raw.daily_on ?? "").trim();
+        const dailyOn = /^\d{4}-\d{2}-\d{2}$/.test(dailyOnRaw) ? dailyOnRaw : null;
+        const trashedRaw = String(raw.trashedAt ?? raw.trashed_at ?? "").trim();
+        const trashedAt = trashedRaw && !Number.isNaN(Date.parse(trashedRaw)) ? new Date(trashedRaw).toISOString() : null;
+        const createdRaw = String(raw.createdAt ?? raw.created_at ?? "").trim();
+        const createdAt = createdRaw && !Number.isNaN(Date.parse(createdRaw)) ? new Date(createdRaw).toISOString() : new Date().toISOString();
+        const updatedRaw = String(raw.updatedAt ?? raw.updated_at ?? "").trim();
+        const updatedAt = updatedRaw && !Number.isNaN(Date.parse(updatedRaw)) ? new Date(updatedRaw).toISOString() : createdAt;
+        const incomingVersion = Number(raw.version ?? 1);
+        const version =
+          Number.isInteger(incomingVersion) && incomingVersion >= 1 && incomingVersion <= MAX_VERSION ? incomingVersion : 1;
+
+        if (callerId && !(await this.getMemberById(callerId))) throw new ImportValidationError("import_member_not_found", "Directory member not found");
+        if (assignedToId && !(await this.getMemberById(assignedToId))) throw new ImportValidationError("import_member_not_found", "Directory member not found");
+        for (const watcher of parseWatchList(watchList)) {
+          if (!(await this.getMemberById(watcher))) throw new ImportValidationError("import_member_not_found", "Directory member not found");
+        }
+        const foreign = await this.db.query<{ id: string }>(
+          "select id from board_notes where id = $1 and space_id <> $2 limit 1",
+          [id, this.spaceId()],
+        );
+        if (foreign.rows[0]) throw new ImportValidationError("import_id_exists", "record id already exists");
+        prepared.push({
+          raw,
+          id,
+          title,
+          body,
+          projectRaw,
+          folder,
+          source,
+          tags,
+          audienceRaw,
+          groupId,
+          kind,
+          status,
+          priority,
+          claimedBy,
+          callerId,
+          assignedToId,
+          watchList,
+          pinned,
+          dailyOn,
+          trashedAt,
+          createdAt,
+          updatedAt,
+          version,
+        });
+      }
+
+      let imported = 0;
+      let updated = 0;
+      const conflicts: { id: string; current: BoardNote; incoming: Record<string, unknown> }[] = [];
+      for (const row of prepared) {
+        const project = row.projectRaw ? await this.resolveProjectName(row.projectRaw) : this.defaultProject;
+        const projectRow = await this.findProject(project);
+        const group = row.audienceRaw || row.groupId
+          ? await this.resolveOptionalGroup(row.audienceRaw, row.groupId)
+          : { name: "", id: "" };
+        const existing = await this.getNoteById(row.id);
+        if (existing) {
+          const sameContent =
+            existing.title === row.title &&
+            existing.body === row.body &&
+            existing.project === project &&
+            existing.folder === row.folder &&
+            existing.source === row.source &&
+            existing.tags.join(",") === row.tags.join(",") &&
+            existing.kind === row.kind &&
+            existing.audience === group.name &&
+            existing.status === row.status &&
+            existing.priority === row.priority &&
+            existing.claimedBy === row.claimedBy &&
+            existing.callerId === row.callerId &&
+            existing.assignedToId === row.assignedToId &&
+            serializeWatchList(existing.watchList) === row.watchList &&
+            existing.groupId === group.id &&
+            existing.pinned === row.pinned &&
+            (existing.dailyOn || "") === (row.dailyOn || "") &&
+            (existing.trashedAt || "") === (row.trashedAt || "");
+          if (row.version < existing.version || (row.version === existing.version && sameContent)) {
             skipped++;
             continue;
           }
-          const id = String(raw.id ?? "").trim() || randomUUID();
-          const title = String(raw.title ?? "").trim().slice(0, 200) || "Untitled";
-          const body = String(raw.body ?? "").slice(0, 100_000);
-          const projectRaw = String(raw.project ?? "").trim();
-          const folder = String(raw.folder ?? "Notes").trim().slice(0, 80) || "Notes";
-          const source = String(raw.source ?? "").trim().slice(0, 80);
-          const tags = normalizeTags(raw.tags ?? []);
-          const audienceRaw = String(raw.for ?? raw.audience ?? "").trim();
-          const groupId = String(raw.groupId ?? raw.group_id ?? "");
-          const kindRaw = String(raw.kind ?? "note").trim();
-          const kind: NoteKind = kindRaw === "handoff" || kindRaw === "task" ? kindRaw : "note";
-          const status = normalizeStatus(raw.status);
-          const priority = normalizePriority(raw.priority);
-          const claimedBy = String(raw.claimedBy ?? raw.claimed_by ?? "").trim().slice(0, 80);
-          const callerId = String(raw.callerId ?? raw.caller_id ?? "").trim();
-          const assignedToId = String(raw.assignedToId ?? raw.assigned_to_id ?? "").trim();
-          const watchList = serializeWatchList(parseWatchList(raw.watchList ?? raw.watch_list ?? []));
-          const pinned = Boolean(raw.pinned);
-          const dailyOnRaw = String(raw.dailyOn ?? raw.daily_on ?? "").trim();
-          const dailyOn = /^\d{4}-\d{2}-\d{2}$/.test(dailyOnRaw) ? dailyOnRaw : null;
-          const trashedRaw = String(raw.trashedAt ?? raw.trashed_at ?? "").trim();
-          const trashedAt = trashedRaw && !Number.isNaN(Date.parse(trashedRaw)) ? new Date(trashedRaw).toISOString() : null;
-          const createdRaw = String(raw.createdAt ?? raw.created_at ?? "").trim();
-          const createdAt = createdRaw && !Number.isNaN(Date.parse(createdRaw)) ? new Date(createdRaw).toISOString() : new Date().toISOString();
-          const updatedRaw = String(raw.updatedAt ?? raw.updated_at ?? "").trim();
-          const updatedAt = updatedRaw && !Number.isNaN(Date.parse(updatedRaw)) ? new Date(updatedRaw).toISOString() : createdAt;
-          const incomingVersion = Number(raw.version ?? 1);
-          const version =
-            Number.isInteger(incomingVersion) && incomingVersion >= 1 && incomingVersion <= MAX_VERSION ? incomingVersion : 1;
-
-          if (callerId && !(await this.getMemberById(callerId))) throw notFoundError(`Directory member not found: ${callerId}`);
-          if (assignedToId && !(await this.getMemberById(assignedToId))) throw notFoundError(`Directory member not found: ${assignedToId}`);
-          for (const watcher of parseWatchList(watchList)) {
-            if (!(await this.getMemberById(watcher))) throw notFoundError(`Directory member not found: ${watcher}`);
+          if (row.version === existing.version && !sameContent) {
+            conflicts.push({ id: row.id, current: existing, incoming: row.raw });
+            skipped++;
+            continue;
           }
-          const foreign = await this.db.query<{ id: string }>(
-            "select id from board_notes where id = $1 and space_id <> $2 limit 1",
-            [id, this.spaceId()],
+          await this.db.query(
+            `update board_notes
+             set title = $2, body = $3, project = $4, folder = $5, source = $6, tags = $7,
+                 kind = $8, audience = $9, status = $10, priority = $11, claimed_by = $12, pinned = $13,
+                 daily_on = $14, trashed_at = $15, updated_at = $16, caller_id = $17, assigned_to_id = $18,
+                 watch_list = $19, group_id = $20, project_id = $21, version = $22
+             where id = $1 and space_id = $23`,
+            [row.id, row.title, row.body, project, row.folder, row.source, row.tags.join(","), row.kind, group.name, row.status, row.priority, row.claimedBy, row.pinned, row.dailyOn, row.trashedAt, row.updatedAt, row.callerId || null, row.assignedToId || null, row.watchList, group.id || null, projectRow?.id ?? null, row.version, this.spaceId()],
           );
-          if (foreign.rows[0]) {
-            const duplicate = new Error("record id already exists") as Error & { code: string };
-            duplicate.code = "record_exists";
-            throw duplicate;
-          }
-          prepared.push({
-            raw,
-            id,
-            title,
-            body,
-            projectRaw,
-            folder,
-            source,
-            tags,
-            audienceRaw,
-            groupId,
-            kind,
-            status,
-            priority,
-            claimedBy,
-            callerId,
-            assignedToId,
-            watchList,
-            pinned,
-            dailyOn,
-            trashedAt,
-            createdAt,
-            updatedAt,
-            version,
-          });
+          await this.syncRecordWatchers(row.id, parseWatchList(row.watchList));
+          updated++;
+        } else {
+          await this.db.query(
+            `insert into board_notes
+               (id, title, body, project, folder, source, tags, kind, audience, status, priority, claimed_by, pinned, daily_on, trashed_at, created_at, updated_at, caller_id, assigned_to_id, watch_list, group_id, space_id, project_id, version)
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)`,
+            [row.id, row.title, row.body, project, row.folder, row.source, row.tags.join(","), row.kind, group.name, row.status, row.priority, row.claimedBy, row.pinned, row.dailyOn, row.trashedAt, row.createdAt, row.updatedAt, row.callerId || null, row.assignedToId || null, row.watchList, group.id || null, this.spaceId(), projectRow?.id ?? null, row.version],
+          );
+          await this.syncRecordWatchers(row.id, parseWatchList(row.watchList));
+          imported++;
         }
+      }
 
-        let imported = 0;
-        let updated = 0;
-        const conflicts: { id: string; current: BoardNote; incoming: Record<string, unknown> }[] = [];
-        for (const row of prepared) {
-          const project = row.projectRaw ? await this.resolveProjectName(row.projectRaw) : this.defaultProject;
-          const projectRow = await this.findProject(project);
-          const group = row.audienceRaw || row.groupId
-            ? await this.resolveOptionalGroup(row.audienceRaw, row.groupId)
-            : { name: "", id: "" };
-          const existing = await this.getNoteById(row.id);
-          if (existing) {
-            const sameContent =
-              existing.title === row.title &&
-              existing.body === row.body &&
-              existing.project === project &&
-              existing.folder === row.folder &&
-              existing.source === row.source &&
-              existing.tags.join(",") === row.tags.join(",") &&
-              existing.kind === row.kind &&
-              existing.audience === group.name &&
-              existing.status === row.status &&
-              existing.priority === row.priority &&
-              existing.claimedBy === row.claimedBy &&
-              existing.callerId === row.callerId &&
-              existing.assignedToId === row.assignedToId &&
-              serializeWatchList(existing.watchList) === row.watchList &&
-              existing.groupId === group.id &&
-              existing.pinned === row.pinned &&
-              (existing.dailyOn || "") === (row.dailyOn || "") &&
-              (existing.trashedAt || "") === (row.trashedAt || "");
-            if (row.version < existing.version || (row.version === existing.version && sameContent)) {
-              skipped++;
-              continue;
-            }
-            if (row.version === existing.version && !sameContent) {
-              conflicts.push({ id: row.id, current: existing, incoming: row.raw });
-              skipped++;
-              continue;
-            }
-            await this.db.query(
-              `update board_notes
-               set title = $2, body = $3, project = $4, folder = $5, source = $6, tags = $7,
-                   kind = $8, audience = $9, status = $10, priority = $11, claimed_by = $12, pinned = $13,
-                   daily_on = $14, trashed_at = $15, updated_at = $16, caller_id = $17, assigned_to_id = $18,
-                   watch_list = $19, group_id = $20, project_id = $21, version = $22
-               where id = $1 and space_id = $23`,
-              [row.id, row.title, row.body, project, row.folder, row.source, row.tags.join(","), row.kind, group.name, row.status, row.priority, row.claimedBy, row.pinned, row.dailyOn, row.trashedAt, row.updatedAt, row.callerId || null, row.assignedToId || null, row.watchList, group.id || null, projectRow?.id ?? null, row.version, this.spaceId()],
-            );
-            await this.syncRecordWatchers(row.id, parseWatchList(row.watchList));
-            updated++;
-          } else {
-            await this.db.query(
-              `insert into board_notes
-                 (id, title, body, project, folder, source, tags, kind, audience, status, priority, claimed_by, pinned, daily_on, trashed_at, created_at, updated_at, caller_id, assigned_to_id, watch_list, group_id, space_id, project_id, version)
-               values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)`,
-              [row.id, row.title, row.body, project, row.folder, row.source, row.tags.join(","), row.kind, group.name, row.status, row.priority, row.claimedBy, row.pinned, row.dailyOn, row.trashedAt, row.createdAt, row.updatedAt, row.callerId || null, row.assignedToId || null, row.watchList, group.id || null, this.spaceId(), projectRow?.id ?? null, row.version],
-            );
-            await this.syncRecordWatchers(row.id, parseWatchList(row.watchList));
-            imported++;
-          }
-        }
-
-        if (imported || updated) this.emitChange("board");
-        return { imported, updated, skipped, conflicts };
-      });
+      return { imported, updated, skipped, conflicts };
     } catch (err) {
       this.importFailure(err);
     }
   }
 
   private importFailure(err: unknown): never {
+    if (err instanceof ImportValidationError) throw err;
     const code = err && typeof err === "object" && "code" in err ? String((err as { code?: unknown }).code ?? "") : "";
-    if (code === "23505" || code === "record_exists") {
-      const duplicate = new Error("record id already exists") as Error & { code: string };
-      duplicate.code = "record_exists";
-      throw duplicate;
+    if (code === "23505") {
+      throw new ImportValidationError("import_id_exists", "record id already exists");
     }
-    if (code === "23503" || (err instanceof Error && (err as Error & { code?: string }).code === "not_found")) {
-      throw notFoundError("not_found");
+    if (code === "23503") {
+      throw new ImportValidationError("import_member_not_found", "Directory member not found");
     }
-    const failed = new Error("Import failed") as Error & { code: string };
-    failed.code = "import_failed";
-    throw failed;
+    console.error("[open-mcp] Import failed:", err);
+    throw new ImportValidationError("import_failed", "import_failed");
   }
 
   async listSubtasks(parentId: string): Promise<BoardNote[]> {
@@ -4743,6 +5470,8 @@ export class NotesStore {
           audience: note.audience === current ? "" : note.audience,
         });
       }
+      const disabled = await this.disableHooksLosingLastLabelFilter(spaceId, current);
+      this.lastLabelDeleteWarning = disabled.warning;
     });
   }
 

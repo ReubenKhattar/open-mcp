@@ -349,9 +349,9 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> 
     }
     const payload = data as { error?: string; text?: string; code?: string };
     const message =
-      res.status === 409
+      res.status === 409 && data.code !== "restore_conflict"
         ? "This record changed while you were editing."
-        : payload.error || payload.text || `Request failed (${res.status})`;
+        : payload.code || payload.error || payload.text || `Request failed (${res.status})`;
     throw new ApiError(
       message,
       res.status,

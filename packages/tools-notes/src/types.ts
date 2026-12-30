@@ -46,9 +46,11 @@ export interface DirectoryMember {
   webhookUrl: string;
   hasWebhookSecret: boolean;
   hasWebhookSigningSecret: boolean;
+  webhookEnabled: boolean;
   webhookLabels: string[];
   webhookEvents: RoutingEvent[];
   lanHttpGrandfathered: boolean;
+  spaceId: string;
   version: number;
   createdAt: string;
   updatedAt: string;
@@ -184,8 +186,10 @@ export interface AssignmentGroup {
   webhookUrl: string;
   hasWebhookBearer: boolean;
   hasWebhookSigningSecret: boolean;
+  webhookEnabled: boolean;
   webhookLabels: string[];
   lanHttpGrandfathered: boolean;
+  spaceId: string;
   members: MemberSummary[];
   version: number;
   createdAt: string;
@@ -252,6 +256,7 @@ export interface WebhookDelivery {
   route: string;
   nextAttemptAt: string;
   lanHttpGrandfathered: boolean;
+  spaceId: string;
   createdAt: string;
   lastAttemptAt: string;
 }
@@ -278,6 +283,7 @@ export interface BoardSettings {
   webhookMaxAgeMs: number;
   timezone?: string;
   timezoneConfirmed?: boolean;
+  publicUrl: string;
 }
 
 export interface NoteHookRecord {
@@ -289,6 +295,8 @@ export interface NoteHookRecord {
   hasSigningSecret: boolean;
   webhookLabels: string[];
   lanHttpGrandfathered: boolean;
+  enabled: boolean;
+  spaceId: string;
   version: number;
   updatedAt: string;
 }

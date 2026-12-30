@@ -42,7 +42,14 @@ describe("cursor pagination", () => {
 
     const noteId = (first.body.notes as { id: string }[])[0]!.id;
     for (let i = 0; i < 3; i += 1) {
-      await json(`/api/board/${noteId}/comment`, { method: "POST", body: JSON.stringify({ comment: `c${i}` }) });
+      const current = await json(`/api/board/${noteId}`);
+      const version = (current.body.note as { version: number }).version;
+      const commented = await json(`/api/board/${noteId}/comment`, {
+        method: "POST",
+        headers: { "If-Match": `"${version}"` },
+        body: JSON.stringify({ comment: `c${i}` }),
+      });
+      expect(commented.res.status).toBe(200);
     }
     const activity = await json(`/api/board/${noteId}/activity?limit=2`);
     expect((activity.body.activity as unknown[]).length).toBe(2);

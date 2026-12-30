@@ -252,4 +252,63 @@ describe("POST /api/board/reset", () => {
     });
     expect(res.status).toBe(403);
   });
+
+  it("cancels pending deliveries in the reset Space and leaves the other Space", async () => {
+    const instance = await start();
+    const work = await addSpace(instance, "Work", "work");
+    await instance.db.query(
+      `insert into webhook_deliveries
+         (id, target_type, target_id, target_name, target_url, event, record_id, ok, attempt_count, space_id, status)
+       values
+         ('del-default', 'global', 'hook-default', 'Default hook', 'https://example.com/default', 'created', '', false, 0, 'spc_default', 'pending'),
+         ('del-work', 'global', 'hook-work', 'Work hook', 'https://example.com/work', 'created', '', false, 0, $1, 'pending')`,
+      [work.id],
+    );
+
+    const reset = await instance.app.request("http://127.0.0.1/api/board/reset", {
+      method: "POST",
+      headers: adminHeaders({ origin: "http://127.0.0.1", "x-open-mcp-space": "spc_default" }),
+      body: JSON.stringify({ scope: "space", confirm: "Default" }),
+    });
+    expect(reset.status).toBe(200);
+    const rows = await instance.db.query<{ id: string; status: string; dead_reason: string | null }>(
+      "select id, status, dead_reason from webhook_deliveries order by id",
+    );
+    expect(rows.rows.find((row) => row.id === "del-default")).toBeUndefined();
+    expect(rows.rows.find((row) => row.id === "del-work")).toMatchObject({ status: "pending" });
+  });
+
+  it("cancels every delivery and deletes hooks on a Board reset", async () => {
+    const instance = await start();
+    const work = await addSpace(instance, "Work", "work");
+    const hook = await instance.app.request("http://127.0.0.1/api/hooks", {
+      method: "POST",
+      headers: adminHeaders({ origin: "http://127.0.0.1", "x-open-mcp-space": work.id }),
+      body: JSON.stringify({ name: "Work hook", url: "https://example.com/work-hook" }),
+    });
+    expect(hook.status).toBe(201);
+    await instance.db.query(
+      `insert into webhook_deliveries
+         (id, target_type, target_id, target_name, target_url, event, record_id, ok, attempt_count, space_id, status)
+       values
+         ('del-board-default', 'global', 'hook-default', 'Default hook', 'https://example.com/default', 'created', '', false, 0, 'spc_default', 'retrying'),
+         ('del-board-work', 'global', 'hook-work', 'Work hook', 'https://example.com/work', 'created', '', false, 0, $1, 'pending')`,
+      [work.id],
+    );
+
+    const reset = await instance.app.request("http://127.0.0.1/api/board/reset", {
+      method: "POST",
+      headers: (() => {
+        const headers = adminHeaders({ origin: "http://127.0.0.1" });
+        delete headers["X-Open-MCP-Space"];
+        return headers;
+      })(),
+      body: JSON.stringify({ scope: "board", confirm: "RESET" }),
+    });
+    expect(reset.status).toBe(200);
+    const deliveries = await instance.db.query("select id from webhook_deliveries");
+    expect(deliveries.rows).toHaveLength(0);
+    const hooks = await instance.db.query("select id from note_hooks");
+    expect(hooks.rows).toHaveLength(0);
+  });
 });

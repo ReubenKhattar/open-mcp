@@ -44,7 +44,7 @@ describe("import errors do not echo driver text", () => {
       expect(result.text).not.toContain(KEYWORDS);
       expect(result.res.status).toBe(400);
       expect(result.body.code).toBe("import_failed");
-      expect(result.body.error).toBe("Import failed.");
+      expect(result.body.error).toBe("import_failed");
     }
   });
 });

@@ -156,6 +156,7 @@ function sleep(ms: number): Promise<void> {
 export interface WebhookSendOptions {
   bearer?: string;
   signingSecret?: string;
+  previousSigningSecret?: string;
   deliveryId?: string;
   eventId?: string;
   event?: string;
@@ -241,6 +242,7 @@ async function postJson(url: string, body: string, options: WebhookSendOptions =
       event: options.event || "",
       rawBody: body,
       signingSecret: options.signingSecret,
+      previousSigningSecret: options.previousSigningSecret,
     }),
   };
   if (options.bearer) headers.authorization = `Bearer ${options.bearer}`;

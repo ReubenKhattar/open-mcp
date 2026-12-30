@@ -322,7 +322,7 @@ describe("Alfred second isolation review for Spaces", () => {
       }),
     });
     expect(restImport.res.status).toBeGreaterThanOrEqual(400);
-    expect(restImport.text.toLowerCase()).toContain("record id already exists");
+    expect(restImport.text.toLowerCase()).toContain("import_id_exists");
     expect(restImport.text).not.toMatch(SQL_LEAK);
 
     const writeKeyImport = await mcp(workKeyToken, "import_board", {
@@ -348,7 +348,7 @@ describe("Alfred second isolation review for Spaces", () => {
       ],
     });
     const text = mcpText(mcpImport);
-    expect(text.toLowerCase()).toContain("record id already exists");
+    expect(text.toLowerCase()).toMatch(/record id already exists|import_id_exists/);
     expect(text).not.toMatch(SQL_LEAK);
 
     const original = await instance.db.query<{ title: string; space_id: string }>(

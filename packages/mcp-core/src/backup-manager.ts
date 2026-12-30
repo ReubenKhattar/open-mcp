@@ -9,6 +9,7 @@ import {
   decryptBackup,
   listBackupFiles,
   listBackupFilesAsync,
+  BackupError,
   parseBackupBytes,
   previewRestore,
   publicRestorePreview,
@@ -17,6 +18,7 @@ import {
   resolveBackupPath,
   resolveBackupTempPath,
   restoreBackup,
+  schemaRestoreError,
   withBackupTimeout,
   writeBackupDetailed,
   writeMirrorBackup,
@@ -25,7 +27,7 @@ import {
 } from "./backup.js";
 import type { DbClient } from "./db.js";
 import { durableWriteJson, usableHookKey } from "./denylist.js";
-import type { McpToolModule } from "./types.js";
+import type { McpToolModule, McpToolResult } from "./types.js";
 
 export const BACKUP_UPLOAD_MAX_BYTES = 20 * 1024 * 1024;
 export const AWAITING_RESTORE_TTL_MS = 24 * 60 * 60 * 1000;
@@ -150,10 +152,34 @@ export const DEFAULT_RESTORE_SPACE_ID = "spc_default";
 
 export class RestoreConflictError extends Error {
   readonly status = 409;
+  readonly code = "restore_conflict";
   constructor() {
     super("This restore was already confirmed.");
     this.name = "RestoreConflictError";
   }
+}
+
+export function backupToolFailure(err: unknown, fallbackCode: "restore_failed" | "backup_failed" | "import_failed"): McpToolResult {
+  if (err instanceof RestoreConflictError) {
+    return {
+      text: err.message,
+      isError: true,
+      rpcError: { code: -32009, message: err.message, data: { code: err.code } },
+    };
+  }
+  if (err instanceof BackupError) {
+    return {
+      text: err.message,
+      isError: true,
+      rpcError: { code: -32602, message: err.message, data: { code: err.code } },
+    };
+  }
+  console.error("[open-mcp] Backup tool failed:", err);
+  return {
+    text: fallbackCode,
+    isError: true,
+    rpcError: { code: -32000, message: fallbackCode, data: { code: fallbackCode } },
+  };
 }
 
 export async function restoredSpaceIds(db: DbClient): Promise<string[]> {
@@ -514,7 +540,15 @@ export class BackupManager {
         });
       } catch (err) {
         if (file.fromMirror) unavailable = true;
-        // Skip files that are not backups.
+        else {
+          const filename = basename(file.path);
+          try {
+            resolveBackupPath(dir, filename);
+            live.add(backupIdFromFilename(filename));
+          } catch {
+            // Skip unsafe names.
+          }
+        }
       }
     }
     this.mirrorUnavailable = unavailable;
@@ -666,7 +700,7 @@ export class BackupManager {
   private async filePathUnlocked(id: string): Promise<string> {
     const record = await this.findUnlocked(id);
     if (!record || record.status !== "ok" || !record.filename) {
-      throw new Error("Backup not found");
+      throw new BackupError("backup_not_found", "Backup not found");
     }
     const local = resolveBackupPath(this.options.backupDir, record.filename);
     if (existsSync(local)) return local;
@@ -680,11 +714,11 @@ export class BackupManager {
         return local;
       } catch (err) {
         if (err instanceof Error && err.message === "timeout") {
-          throw new Error("Backup mirror timed out.");
+          throw new BackupError("backup_mirror_timeout", "Backup mirror timed out.");
         }
       }
     }
-    throw new Error("Backup not found");
+    throw new BackupError("backup_not_found", "Backup not found");
   }
 
   async preview(id: string): Promise<Omit<RestorePreview, "revoked"> & { backupId: string }> {
@@ -717,16 +751,16 @@ export class BackupManager {
         return { preview, restored: false };
       }
       if (options.confirm !== true) {
-        throw new Error("Restore requires confirm=true.");
+        throw new BackupError("restore_confirm_required", "Restore requires confirm=true.");
       }
       if (this.consumedRestores.has(id)) {
         throw new RestoreConflictError();
       }
       if (!preview.schemaCompatible) {
-        throw new Error(preview.restoreBlocked);
+        throw schemaRestoreError(preview.restoreBlocked);
       }
       if (preview.inactiveKeys && !options.keepKeysInactive && !options.revokeAllRestoredKeys) {
-        throw new Error("Disaster restore needs keepKeysInactive or revokeAllRestoredKeys");
+        throw new BackupError("restore_keys_confirm_required", "Disaster restore needs keepKeysInactive or revokeAllRestoredKeys");
       }
       this.heldIds.add(id);
       await this.options.restoreHooks?.beginRestore?.();
@@ -769,7 +803,7 @@ export class BackupManager {
 
   private async deleteUnlocked(id: string, confirmProtected = false): Promise<void> {
     const record = await this.findUnlocked(id);
-    if (!record) throw new Error("Backup not found");
+    if (!record) throw new BackupError("backup_not_found", "Backup not found");
     if (record.protected && !confirmProtected) {
       throw new Error(`Delete protected backup from ${record.createdAt}? Restore will no longer be able to use this file.`);
     }
@@ -959,8 +993,12 @@ export function createBackupToolModule(manager: BackupManager): McpToolModule {
         inputSchema: { type: "object" as const, properties: {}, additionalProperties: false },
         async handler(_args: Record<string, unknown>, ctx: { identity: { kind: string } }) {
           requireAdminToken(ctx);
-          const listed = await manager.list();
-          return { text: JSON.stringify(listed, null, 2) };
+          try {
+            const listed = await manager.list();
+            return { text: JSON.stringify(listed, null, 2) };
+          } catch (err) {
+            return backupToolFailure(err, "backup_failed");
+          }
         },
       },
       {
@@ -969,8 +1007,12 @@ export function createBackupToolModule(manager: BackupManager): McpToolModule {
         inputSchema: { type: "object" as const, properties: {}, additionalProperties: false },
         async handler(_args: Record<string, unknown>, ctx: { identity: { kind: string } }) {
           requireAdminToken(ctx);
-          const backup = await manager.create("manual");
-          return { text: JSON.stringify(backup, null, 2), target: backup.id };
+          try {
+            const backup = await manager.create("manual");
+            return { text: JSON.stringify(backup, null, 2), target: backup.id };
+          } catch (err) {
+            return backupToolFailure(err, "backup_failed");
+          }
         },
       },
       {
@@ -990,15 +1032,19 @@ export function createBackupToolModule(manager: BackupManager): McpToolModule {
         },
         async handler(args: Record<string, unknown>, ctx: { identity: { kind: string } }) {
           requireAdminToken(ctx);
-          const id = String(args.id ?? "").trim();
-          if (!id) throw new Error("id is required");
-          const result = await manager.restore(id, {
-            dryRun: Boolean(args.dry_run),
-            confirm: args.confirm === true,
-            keepKeysInactive: Boolean(args.keep_keys_inactive),
-            revokeAllRestoredKeys: Boolean(args.revoke_all_restored_keys),
-          });
-          return { text: JSON.stringify(result, null, 2), target: id };
+          try {
+            const id = String(args.id ?? "").trim();
+            if (!id) throw new BackupError("backup_id_required", "id is required");
+            const result = await manager.restore(id, {
+              dryRun: Boolean(args.dry_run),
+              confirm: args.confirm === true,
+              keepKeysInactive: Boolean(args.keep_keys_inactive),
+              revokeAllRestoredKeys: Boolean(args.revoke_all_restored_keys),
+            });
+            return { text: JSON.stringify(result, null, 2), target: id };
+          } catch (err) {
+            return backupToolFailure(err, "restore_failed");
+          }
         },
       },
       {
@@ -1015,10 +1061,14 @@ export function createBackupToolModule(manager: BackupManager): McpToolModule {
         },
         async handler(args: Record<string, unknown>, ctx: { identity: { kind: string } }) {
           requireAdminToken(ctx);
-          const id = String(args.id ?? "").trim();
-          if (!id) throw new Error("id is required");
-          await manager.delete(id, args.confirm === true);
-          return { text: `Deleted backup ${id}.`, target: id };
+          try {
+            const id = String(args.id ?? "").trim();
+            if (!id) throw new BackupError("backup_id_required", "id is required");
+            await manager.delete(id, args.confirm === true);
+            return { text: `Deleted backup ${id}.`, target: id };
+          } catch (err) {
+            return backupToolFailure(err, "backup_failed");
+          }
         },
       },
     ],

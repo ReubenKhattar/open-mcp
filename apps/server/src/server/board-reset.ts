@@ -16,7 +16,7 @@ export const DEFAULT_SPACE_NAME = "Default";
 export const BOARD_RESET_CONFIRM = "RESET";
 
 type DeliveryStore = NotesStore & {
-  cancelSpaceDeliveries?: (spaceId: string, reason?: string) => Promise<number>;
+  cancelSpaceDeliveries: (spaceId: string, reason?: string) => Promise<number>;
 };
 
 const SPACE_TABLES = [
@@ -43,22 +43,7 @@ export async function cancelDeliveriesForReset(
   db: DbClient,
   spaceId: string,
 ): Promise<void> {
-  const cancel = (notesStore as DeliveryStore).cancelSpaceDeliveries;
-  if (typeof cancel === "function") {
-    await cancel.call(notesStore, spaceId, "space_reset");
-    return;
-  }
-  // PR 7's cancelSpaceDeliveries replaces this fallback after the rebase.
-  await db.query(
-    `update webhook_deliveries
-        set status = 'dead',
-            dead_reason = 'space_reset',
-            next_attempt_at = null,
-            ok = false
-      where space_id = $1
-        and status in ('pending', 'retrying')`,
-    [spaceId],
-  );
+  await (notesStore as DeliveryStore).cancelSpaceDeliveries(spaceId, "space_reset");
 }
 
 async function tableExists(db: DbClient, table: string): Promise<boolean> {
@@ -140,8 +125,8 @@ export async function resetBoardSpace(options: {
     reason: "pre_reset",
   });
   await denylistRevokedKeys(options.db, options.stateDir, options.hookKey, options.spaceId);
-  await cancelDeliveriesForReset(options.notesStore, options.db, options.spaceId);
   await options.db.withTransaction(async (tx) => {
+    await cancelDeliveriesForReset(options.notesStore, tx, options.spaceId);
     await deleteSpaceRows(tx, options.spaceId);
   });
   await reseedSpace(
@@ -172,10 +157,10 @@ export async function resetWholeBoard(options: {
   });
   await denylistRevokedKeys(options.db, options.stateDir, options.hookKey);
   const spaces = await listSpaces(options.db);
-  for (const space of spaces) {
-    await cancelDeliveriesForReset(options.notesStore, options.db, space.id);
-  }
   await options.db.withTransaction(async (tx) => {
+    for (const space of spaces) {
+      await cancelDeliveriesForReset(options.notesStore, tx, space.id);
+    }
     for (const space of spaces) {
       await deleteSpaceRows(tx, space.id);
     }

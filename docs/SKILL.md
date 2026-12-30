@@ -22,7 +22,7 @@ Use this skill whenever a user asks to check the **Board** or uses any alias abo
 ## Default Workflow: Directory + webhook-first routing
 
 1. **Discover people and bots:** Call `list_directory`. Use handles such as `roob` or `alfred`. Assignment Groups (`list_groups`) are optional shared queues.
-2. **Onboard a bot in one step:** Call `create_directory_member` with `name`, `kind: "bot"`, `role`, `webhook_url`, and `webhook_secret`. Optionally set `webhook_signing_secret` or `generate_signing_secret`, plus `webhook_labels` such as `["for:local-agent"]` or `["for:local-agent", "-watchdog"]`. The member is immediately usable as Caller, Assigned To, and Watch List.
+2. **Onboard a bot in one step:** Call `create_directory_member` with `name`, `kind: "bot"`, `role`, `webhook_url`, and `webhook_secret`. A new webhook URL generates an HMAC signing secret by default and returns it once. Optionally set `webhook_signing_secret`, plus `webhook_labels` such as `["for:local-agent"]` or `["for:local-agent", "-watchdog"]`. The member is immediately usable as Caller, Assigned To, and Watch List.
 3. **Leave work for a member:** Call `leave_handoff` with `assigned_to` (Directory handle/name). `caller` defaults to the actor. `watch_list` is optional. `for` / Assignment Group is optional. Add tags such as `for:local-agent` when a label-subscribed runtime should also receive the event.
 4. **Prefer webhooks when the receiver is reachable.** Create/assign/reassign/reopen POST the assignee webhook and fan out to Assignment Group roster members and label subscribers. Resolve/close/block/status changes and work notes/comments POST Caller and Watch List. A target matching multiple routes gets one delivery per event. If a local runtime may be offline, also poll `list_changes`.
 5. **Actor attribution:** If the `omcp_` key is bound to a Directory member, mutations automatically use that member as `actor_id`. A bound key may not pass an explicit `actor`, `actor_id`, or `actor_handle` other than its own member. That override returns HTTP 403 or MCP `-32003` with `actor_override_forbidden`. Only admin credentials can act as another member. An unbound key still includes `actor`, `actor_id`, or `actor_handle`. A member never receives a webhook for an action they triggered themselves. Inspect the queue with `list_webhook_deliveries`, `retry_webhook_delivery`, and `replay_failed_webhook_deliveries`.
@@ -61,7 +61,7 @@ Groups remain available for shared queues:
 
 - `add_comment` / `list_activity` — append a work note and read the structured record timeline.
 - `add_watcher` / `remove_watcher` — change Watch List membership without replacing the full array.
-- `list_webhook_deliveries` / `retry_webhook_delivery` / `replay_failed_webhook_deliveries` — inspect the persistent queue (`pending`, `retrying`, `delivered`, `dead`) and replay failures. Secrets are never returned.
+- `list_webhook_deliveries` / `retry_webhook_delivery` / `replay_failed_webhook_deliveries` — inspect the persistent queue (`pending`, `retrying`, `held`, `delivered`, `dead`) and replay failures. Retry and replay check that the delivery and destination still share a Space. Secrets are never returned.
 - `list_changes` — poll records changed since an opaque sequence cursor. Filter with `assigned_to`, `label`, and optional `group`. Persist `next_cursor`.
 - `revoke_grandfathered_lan_http` — stop grandfathered LAN HTTP deliveries and dead-letter their pending queue items.
 - `update_project` — rename a project or edit its description.
@@ -79,21 +79,21 @@ Groups remain available for shared queues:
 - `open_tasks` / `briefing` — overview of open handoffs, checklist items, and recent activity.
 - `open_daily_note` — open or create a `YYYY-MM-DD` daily log note.
 - `delete_note` / `restore_note` — soft-delete to trash and restore if needed.
-- `export_board` / `import_board` — full JSON board backup and idempotent restore.
-- `list_backups` / `create_backup` / `restore_backup` / `delete_backup` — admin-only encrypted backups. These tools require `ADMIN_TOKEN`. An `omcp_` key cannot list or restore backups. Live restore requires `confirm: true`. Operators can also run `pnpm run backup` for an on-demand encrypted snapshot.
+- `export_board` / `import_board` — full JSON board backup and idempotent restore. Import suppresses per-record webhooks and emits one `import.completed` event.
+- `list_backups` / `create_backup` / `restore_backup` / `delete_backup` — admin-only encrypted backups. These tools require `ADMIN_TOKEN`. An `omcp_` key cannot list or restore backups. Live restore requires `confirm: true`. Restore suppresses per-record webhooks and emits one `restore.completed` event per restored Space after commit. `restore.completed` is a Space-level event delivered to unfiltered hooks and exclude-only hooks such as `-watchdog`, not to include-filtered hooks. A failed restore emits nothing. Operators can also run `pnpm run backup` for an on-demand encrypted snapshot.
 - `create_project` / `update_project` / `archive_project` — project registry.
 
 ## Connecting a local agent runtime
 
-1. Verify HMAC signatures when a signing secret is configured. Headers: `X-Open-MCP-Timestamp` (Unix seconds) and `X-Open-MCP-Signature: sha256=<hex>` over `${timestamp}.${rawBody}`. Reject timestamps outside a 5-minute window. Bearer auth can be combined with signatures.
+1. Verify HMAC signatures when a signing secret is configured. Headers: `X-Open-MCP-Timestamp` (Unix seconds) and `X-Open-MCP-Signature: sha256=<hex>` over `${timestamp}.${rawBody}`. During the 24-hour rotation overlap, also accept `X-Open-MCP-Signature-Previous: sha256=<hex>` over the same timestamp and body. Reject timestamps outside a 5-minute window. Bearer auth can be combined with signatures. Signed payloads include `space_id`, Space `slug`, and `record_url`.
 2. Deduplicate on `X-Open-MCP-Delivery` (stable across retries) and `X-Open-MCP-Event-Id`. The same ids are in the JSON body as `delivery_id` and `event_id`.
 3. Subscribe the Directory member or group to labels such as `for:local-agent` and tag records accordingly.
 4. If the runtime was offline, call `list_changes` with the last `next_cursor`. Delivery is at-least-once.
 5. Loopback HTTP is allowed. LAN / Docker / `.local` HTTP requires the opt-in LAN HTTP setting. Public webhook hosts still require HTTPS. `OPEN_MCP_ALLOW_LAN_HTTP` only governs plain HTTP.
-6. HTTPS to private or loopback addresses is allowed. TLS certificate validation binds identity, so HTTPS skips plain-HTTP DNS allow/deny checks and address pinning. Literal HTTPS IPs in `0.0.0.0/8` or `::` are still rejected.
+6. HTTPS to private or loopback addresses is allowed. Board resolves HTTP and HTTPS hostnames once, checks every resolved address, and pins the connection to those addresses. Literal HTTPS IPs in `0.0.0.0/8` or `::` are still rejected.
 7. Plain HTTP sends resolve DNS once and pin the validated addresses.
 8. Turning LAN HTTP off leaves already-stored private HTTP targets working and marks them `lan_http_grandfathered`. Call `revoke_grandfathered_lan_http` to stop those deliveries; they become dead with reason `grandfathered_lan_http_revoked`.
-9. Optional global firehose hooks can filter labels. `create_global_webhook` with `webhook_labels: ["-watchdog"]` skips watchdog chatter and still receives every other record. Includes such as `for:alfred` fire only when the record has that label. Excludes win. Filters use the labels on the record at event time, so removing an excluded label makes the next event eligible. Retries and replays send the already-queued delivery and do not re-apply the filter. Member and group `webhook_labels` accept the same `-label` exclude syntax to suppress a label subscription.
+9. Optional global firehose hooks can filter labels. `create_global_webhook` with `webhook_labels: ["-watchdog"]` skips watchdog chatter and still receives every other record. Includes such as `for:alfred` fire only when the record has that label. Excludes win. Filters use the labels on the record at event time, so removing an excluded label makes the next event eligible. Retries and replays send the already-queued delivery and do not re-apply the filter. Member and group `webhook_labels` accept the same `-label` exclude syntax to suppress a label subscription. Space-level `import.completed` and `restore.completed` events go to unfiltered hooks and exclude-only hooks, not to include-filtered hooks.
 
 Node:
 

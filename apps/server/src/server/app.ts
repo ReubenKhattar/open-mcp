@@ -21,6 +21,7 @@ import {
   BackupManager,
   BACKUP_UPLOAD_MAX_BYTES,
   createBackupToolModule,
+  BackupError,
   RestoreConflictError,
   flushMirrorQueue,
   prepareDatabase,
@@ -49,6 +50,7 @@ import {
 import {
   createNotesToolModule,
   NOTES_MIGRATIONS,
+  ImportValidationError,
   NotesStore,
   parseVersionValue,
   applyCreateDefaults,
@@ -56,6 +58,7 @@ import {
   assertNoteVisible,
   noteVisible,
   redactConflictPayload,
+  redactDeliveryPayloadJson,
   redactNoteGraph,
   redactVisibleNotes,
   visibleNoteIds,
@@ -165,6 +168,7 @@ export async function createOpenMcpApp(
       mirrorDir: process.env.OPEN_MCP_BACKUP_MIRROR_DIR,
     },
     globalWebhookUrl: config.globalWebhookUrl,
+    publicUrl: config.publicUrl,
     allowLanHttp: config.allowLanHttp,
     revokeGrandfatheredLanHttp: config.revokeGrandfatheredLanHttp,
     onChange: (event) => bus.emit(event.type, event.recordId, event.spaceId, event.spaceSlug),
@@ -1111,6 +1115,21 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
     return storeError(c, err, fallback, status);
   }
 
+  async function redactDeliveriesForRequest(
+    c: { get: (key: string) => unknown },
+    deliveries: Awaited<ReturnType<NotesStore["listDeliveries"]>>,
+  ) {
+    const key = (c as unknown as { get: (k: string) => unknown }).get("apiKey") as Parameters<typeof keyScopeOf>[0];
+    if (!key) return deliveries;
+    const scope = keyScopeOf(key);
+    const projects = await notesStore.listProjects(true);
+    const all = await notesStore.listAllNotes(true);
+    return deliveries.map((delivery) => ({
+      ...delivery,
+      payloadJson: redactDeliveryPayloadJson(delivery.payloadJson, scope, projects, all),
+    }));
+  }
+
   async function scopedNote(c: { get: (key: string) => unknown }, note: Awaited<ReturnType<NotesStore["getNoteById"]>>) {
     if (!note) return note;
     const key = (c as unknown as { get: (k: string) => unknown }).get("apiKey") as Parameters<typeof keyScopeOf>[0];
@@ -1222,9 +1241,9 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
         hookKey: usableHookKey(config.hookSecret),
         reason: "pre_delete",
       });
-      await cancelDeliveriesForReset(notesStore, db, space.id);
       const tables = ["record_watchers", "record_links", "record_activities", "webhook_deliveries", "board_change_log", "board_notes", "group_members", "note_hooks", "assignment_groups", "projects", "directory_members", "mcp_key_events", "mcp_keys", "mcp_oauth_tokens", "mcp_oauth_codes"];
       await db.withTransaction(async (tx) => {
+        await cancelDeliveriesForReset(notesStore, tx, space.id);
         for (const table of tables) {
           await tx.query(`delete from ${table} where space_id = $1`, [space.id]);
         }
@@ -1717,7 +1736,7 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
     try {
       const body = (await c.req.json()) as { notes?: unknown };
       if (!Array.isArray(body.notes)) {
-        return c.json({ error: "Import failed.", code: "import_failed" }, 400);
+        return c.json({ error: "import_failed", code: "import_failed" }, 400);
       }
       const notes = body.notes as Record<string, unknown>[];
       if (c.req.query("dry_run") === "1") {
@@ -1752,13 +1771,17 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       const result = await notesStore.importBoard(notes);
       return c.json(await redactConflictForRequest(c, result));
     } catch (err) {
-      const code = err && typeof err === "object" && "code" in err ? String((err as { code?: unknown }).code ?? "") : "";
-      if (code === "record_exists" || code === "23505") {
-        return c.json({ error: "record id already exists", code: "record_exists" }, 409);
+      if (err instanceof ImportValidationError && err.code === "import_id_exists") {
+        return c.json({ error: err.code, code: err.code, message: err.message }, 409);
       }
-      if (code === "not_found" || code === "23503") return notFound(c);
-      console.error("Board import failed", err);
-      return c.json({ error: "Import failed.", code: "import_failed" }, 400);
+      if (err instanceof ImportValidationError && err.code === "import_member_not_found") {
+        return notFound(c);
+      }
+      if (err instanceof ImportValidationError && err.code !== "import_failed") {
+        return c.json({ error: err.code, code: err.code, message: err.message }, 400);
+      }
+      console.error("[open-mcp] Import failed:", err);
+      return c.json({ error: "import_failed", code: "import_failed" }, 400);
     }
   });
 
@@ -2072,6 +2095,9 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
           ? { webhookSigningSecret: String(body.webhookSigningSecret ?? body.webhook_signing_secret ?? "") }
           : {}),
         ...(body.generateSigningSecret === true || body.generate_signing_secret === true ? { generateSigningSecret: true } : {}),
+        ...(body.webhookEnabled !== undefined || body.webhook_enabled !== undefined
+          ? { webhookEnabled: body.webhookEnabled === true || body.webhook_enabled === true }
+          : {}),
         ...(body.webhookLabels !== undefined || body.webhook_labels !== undefined
           ? { webhookLabels: Array.isArray(body.webhookLabels) ? body.webhookLabels.map(String) : Array.isArray(body.webhook_labels) ? body.webhook_labels.map(String) : [] }
           : {}),
@@ -2205,8 +2231,13 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
         webhookBearer?: string | null;
         webhookSigningSecret?: string | null;
         generateSigningSecret?: boolean;
+        webhookEnabled?: boolean;
+        webhook_enabled?: boolean;
         webhookLabels?: string[];
       } & Record<string, unknown>;
+      if (body.webhookEnabled === undefined && body.webhook_enabled !== undefined) {
+        body.webhookEnabled = body.webhook_enabled === true;
+      }
       const expectedVersion = expectedVersionFrom(c, body);
       if (expectedVersion == null) return versionRequired(c);
       notesStore.lastGeneratedSigningSecret = "";
@@ -2525,6 +2556,9 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
         bearer?: string;
         signingSecret?: string;
         generateSigningSecret?: boolean;
+        enabled?: boolean;
+        webhookEnabled?: boolean;
+        webhook_enabled?: boolean;
         webhookLabels?: string[];
         webhook_labels?: string[];
         environment?: "preview" | "production" | "all";
@@ -2540,6 +2574,14 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
         bearer: body.bearer,
         signingSecret: body.signingSecret,
         generateSigningSecret: body.generateSigningSecret === true,
+        webhookEnabled:
+          body.webhookEnabled !== undefined
+            ? body.webhookEnabled === true
+            : body.webhook_enabled !== undefined
+              ? body.webhook_enabled === true
+              : body.enabled !== undefined
+                ? body.enabled === true
+                : undefined,
         webhookLabels: Array.isArray(body.webhookLabels)
           ? body.webhookLabels.map(String)
           : Array.isArray(body.webhook_labels)
@@ -2553,6 +2595,47 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       return c.json({ hook, ...(signingSecret ? { signingSecret } : {}) }, 201);
     } catch (err) {
       return scopedStoreError(c, err, "Failed to save webhook");
+    }
+  });
+
+  app.patch("/api/hooks/:id", async (c) => {
+    try {
+      const body = (await c.req.json()) as Record<string, unknown>;
+      const existing = (await notesStore.listHooks()).find((hook) => hook.id === c.req.param("id"));
+      if (!existing) return notFound(c);
+      const expectedVersion = expectedVersionFrom(c, body);
+      if (expectedVersion == null) return versionRequired(c);
+      notesStore.lastGeneratedSigningSecret = "";
+      const hook = await notesStore.saveHook({
+        id: existing.id,
+        name: body.name !== undefined ? String(body.name) : existing.name,
+        url: body.url !== undefined ? String(body.url) : existing.url,
+        bearer: body.bearer !== undefined ? String(body.bearer) : undefined,
+        signingSecret: body.signingSecret !== undefined ? String(body.signingSecret) : undefined,
+        generateSigningSecret: body.generateSigningSecret === true,
+        webhookEnabled:
+          body.webhookEnabled !== undefined
+            ? body.webhookEnabled === true
+            : body.webhook_enabled !== undefined
+              ? body.webhook_enabled === true
+              : body.enabled !== undefined
+                ? body.enabled === true
+                : undefined,
+        webhookLabels: Array.isArray(body.webhookLabels)
+          ? body.webhookLabels.map(String)
+          : Array.isArray(body.webhook_labels)
+            ? body.webhook_labels.map(String)
+            : undefined,
+        environment: body.environment === "preview" || body.environment === "production" || body.environment === "all"
+          ? body.environment
+          : existing.environment,
+        expectedVersion,
+      });
+      const signingSecret = notesStore.lastGeneratedSigningSecret || undefined;
+      notesStore.lastGeneratedSigningSecret = "";
+      return c.json({ hook, ...(signingSecret ? { signingSecret } : {}) });
+    } catch (err) {
+      return scopedStoreError(c, err, "Failed to update webhook");
     }
   });
 
@@ -2601,14 +2684,16 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       cursor,
       limit: cursor || limitRaw ? (limitRaw ? Number(limitRaw) : 50) : 100,
     });
-    return c.json({ deliveries: page.deliveries, nextCursor: page.nextCursor });
+    return c.json({ deliveries: await redactDeliveriesForRequest(c, page.deliveries), nextCursor: page.nextCursor });
   });
 
   app.post("/api/webhooks/deliveries/:id/retry", async (c) => {
     try {
       const delivery = await notesStore.retryDelivery(c.req.param("id"));
-      return c.json({ delivery });
+      const [redacted] = await redactDeliveriesForRequest(c, [delivery]);
+      return c.json({ delivery: redacted });
     } catch (err) {
+      if (isVersionConflictError(err)) return scopedStoreError(c, err, "Retry failed");
       return routeError(c, err, "Retry failed");
     }
   });
@@ -2617,8 +2702,9 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
     try {
       const body = (await c.req.json().catch(() => ({}))) as { targetId?: string; target_id?: string };
       const deliveries = await notesStore.replayFailedDeliveries(body.targetId || body.target_id || c.req.query("target_id") || undefined);
-      return c.json({ deliveries });
+      return c.json({ deliveries: await redactDeliveriesForRequest(c, deliveries) });
     } catch (err) {
+      if (isVersionConflictError(err)) return scopedStoreError(c, err, "Replay failed");
       return c.json({ error: err instanceof Error ? err.message : "Replay failed" }, 400);
     }
   });
@@ -2867,8 +2953,11 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       const uploaded = await backups.upload(bytes);
       return c.json(uploaded);
     } catch (err) {
+      if (err instanceof BackupError) {
+        return c.json({ error: err.code, code: err.code }, 400);
+      }
       console.error("Backup upload failed", err);
-      return c.json({ error: "Upload failed.", code: "upload_failed" }, 400);
+      return c.json({ error: "upload_failed", code: "upload_failed" }, 400);
     }
   });
 
@@ -2903,10 +2992,13 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       return c.json(result);
     } catch (err) {
       if (err instanceof RestoreConflictError) {
-        return c.json({ error: "This restore was already confirmed.", code: "restore_conflict" }, 409);
+        return c.json({ error: err.code, code: err.code, message: err.message }, 409);
       }
-      console.error("Backup restore failed", err);
-      return c.json({ error: "Restore failed.", code: "restore_failed" }, 400);
+      if (err instanceof BackupError) {
+        return c.json({ error: err.code, code: err.code, message: err.message }, 400);
+      }
+      console.error("[open-mcp] Backup restore failed:", err);
+      return c.json({ error: "restore_failed", code: "restore_failed" }, 400);
     }
   });
 
