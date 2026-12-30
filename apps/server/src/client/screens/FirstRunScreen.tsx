@@ -43,8 +43,7 @@ export function FirstRunScreen({
       void apiFetch("/api/first-run", {
         method: "PATCH",
         body: JSON.stringify({ status: "in_progress", step: "spaces" }),
-      }).catch(() => undefined);
-      setStep("spaces");
+      }).then(() => setStep("spaces")).catch(() => setStep("spaces"));
       return;
     }
     if (step === "spaces") {

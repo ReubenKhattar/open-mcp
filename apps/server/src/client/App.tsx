@@ -95,9 +95,11 @@ export function App() {
   const [spaceSheet, setSpaceSheet] = useState(false);
   const [passwordSheet, setPasswordSheet] = useState(false);
   const [firstRunIncomplete, setFirstRunIncomplete] = useState(false);
+  const [firstRunReady, setFirstRunReady] = useState(false);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const workspaceLoadId = useRef(0);
   const firstRunIncompleteRef = useRef(false);
+  const firstRunEpoch = useRef(0);
 
   const appTitle = config ? `${config.serverName} · ${config.appName}` : strings.appFallback;
   const currentSpace = spaces.find((space) => space.id === spaceId || space.slug === spaceId) ?? spaces[0];
@@ -154,18 +156,38 @@ export function App() {
   }
 
   async function loadFirstRun() {
+    const epoch = firstRunEpoch.current;
     try {
       const data = await apiFetch<{ status?: string; installKind?: string; install_kind?: string }>("/api/first-run");
+      if (epoch !== firstRunEpoch.current) return firstRunIncompleteRef.current;
       const status = data.status ?? "done";
       const incomplete = status !== "done" && status !== "skipped";
       firstRunIncompleteRef.current = incomplete;
       setFirstRunIncomplete(incomplete);
       return incomplete;
     } catch {
+      if (epoch !== firstRunEpoch.current) return firstRunIncompleteRef.current;
       firstRunIncompleteRef.current = false;
       setFirstRunIncomplete(false);
       return false;
     }
+  }
+
+  async function finishFirstRun(status: "skipped" | "done") {
+    firstRunEpoch.current += 1;
+    firstRunIncompleteRef.current = false;
+    setFirstRunIncomplete(false);
+    try {
+      await apiFetch("/api/first-run", {
+        method: "PATCH",
+        body: JSON.stringify({ status, step: "done" }),
+      });
+    } catch (err) {
+      firstRunIncompleteRef.current = true;
+      setFirstRunIncomplete(true);
+      throw err;
+    }
+    navigate({ ...DEFAULT_ROUTE, area: "work" }, "replace");
   }
 
   async function loadWorkspace(includeTrashed = true, silent = false) {
@@ -266,21 +288,26 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    if (!config || (config.authRequired && !config.authenticated)) return;
+    if (!config || (config.authRequired && !config.authenticated)) {
+      setFirstRunReady(false);
+      return;
+    }
     void (async () => {
-      const incomplete = await loadFirstRun();
+      await loadFirstRun();
       await loadSpaces();
       await loadWorkspace();
       const incoming = window.location.hash;
+      const incomplete = firstRunIncompleteRef.current;
       const applied = applyHashRedirect(incomplete);
       if (!incoming || incoming === "#" || incoming === "#/") {
         navigate(incomplete ? { ...DEFAULT_ROUTE, area: "first-run" } : { ...DEFAULT_ROUTE, spaceSlug: currentSpace?.slug ?? "default" }, "replace");
       } else {
         setRoute(applied.route);
       }
-      if (incomplete && (!incoming || incoming === "#" || incoming === "#/" || applied.route.area === "first-run")) {
+      if (firstRunIncompleteRef.current && (!incoming || incoming === "#" || incoming === "#/" || applied.route.area === "first-run")) {
         navigate({ ...DEFAULT_ROUTE, area: "first-run" }, "replace");
       }
+      setFirstRunReady(true);
     })();
   }, [config?.authenticated]);
 
@@ -439,6 +466,10 @@ export function App() {
     );
   }
 
+  if (!firstRunReady && !(config.authRequired && !config.authenticated)) {
+    return <div className="login-shell"><p className="muted">{strings.loading}</p></div>;
+  }
+
   if (config.authRequired && !config.authenticated) {
     return (
       <div className="login-shell">
@@ -476,18 +507,8 @@ export function App() {
         {config.insecureOpenAdmin && <InsecureBanner phone={phone} onSetPassword={() => navigate({ ...DEFAULT_ROUTE, area: "settings", settingsSection: "security" })} />}
         <FirstRunScreen
           passwordRequired={!config.authRequired || Boolean(config.insecureOpenAdmin)}
-          onSkip={() => {
-            void apiFetch("/api/first-run", { method: "PATCH", body: JSON.stringify({ status: "skipped", step: "done" }) }).catch(() => undefined);
-            setFirstRunIncomplete(false);
-            firstRunIncompleteRef.current = false;
-            navigate({ ...DEFAULT_ROUTE, area: "work" });
-          }}
-          onDone={() => {
-            void apiFetch("/api/first-run", { method: "PATCH", body: JSON.stringify({ status: "done", step: "done" }) }).catch(() => undefined);
-            setFirstRunIncomplete(false);
-            firstRunIncompleteRef.current = false;
-            navigate({ ...DEFAULT_ROUTE, area: "work" });
-          }}
+          onSkip={() => { void finishFirstRun("skipped").catch(() => undefined); }}
+          onDone={() => { void finishFirstRun("done").catch(() => undefined); }}
         />
         {passwordSheet && (
           <Sheet title={strings.setAdminPassword} onClose={() => setPasswordSheet(false)}>

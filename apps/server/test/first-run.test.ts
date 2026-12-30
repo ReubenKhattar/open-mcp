@@ -37,6 +37,24 @@ describe("first-run state", () => {
     expect(body.status).toBe("done");
   });
 
+  it("keeps a skipped first run skipped when a later step patch arrives", async () => {
+    const instance = await start({ insecure: true });
+    const skipped = await instance.app.request("http://127.0.0.1/api/first-run", {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ status: "skipped", step: "done" }),
+    });
+    expect(skipped.status).toBe(200);
+    const stale = await instance.app.request("http://127.0.0.1/api/first-run", {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ status: "in_progress", step: "spaces" }),
+    });
+    expect(stale.status).toBe(200);
+    const body = await stale.json() as { status: string };
+    expect(body.status).toBe("skipped");
+  });
+
   it("marks a fresh insecure boot as in progress", async () => {
     const instance = await start({ insecure: true });
     const res = await instance.app.request("http://127.0.0.1/api/first-run");

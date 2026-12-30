@@ -89,6 +89,11 @@ export async function updateFirstRunState(
   patch: Partial<Pick<FirstRunState, "status" | "step" | "memberId" | "keyId">>,
 ): Promise<FirstRunState> {
   const current = await readFirstRunState(db);
+  const finished = current.status === "skipped" || current.status === "done";
+  const restarting = patch.status === "in_progress" && patch.step === "restart";
+  if (finished && !restarting) {
+    return current;
+  }
   const next = {
     status: patch.status ?? current.status,
     step: patch.step ?? current.step,
