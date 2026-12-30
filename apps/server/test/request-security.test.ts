@@ -1,0 +1,119 @@
+import { describe, expect, it } from "vitest";
+import {
+  allowedOriginForHost,
+  buildAllowedOrigins,
+  cookieShouldBeSecure,
+  isLocalRequest,
+  originAllowed,
+  requestHostHeader,
+  stripHostPort,
+} from "../src/server/request-security.js";
+
+const PROXY_HEADERS = [
+  "forwarded",
+  "x-forwarded-for",
+  "x-forwarded-host",
+  "x-forwarded-proto",
+  "x-forwarded-port",
+  "tailscale-user-login",
+  "tailscale-user-name",
+  "tailscale-user-profile-pic",
+  "tailscale-headers-info",
+] as const;
+
+function headers(values: Record<string, string> = {}) {
+  return (name: string) => values[name.toLowerCase()];
+}
+
+describe("request security helpers", () => {
+  it("strips ports from Host values including IPv6 literals", () => {
+    expect(stripHostPort("127.0.0.1:3000")).toBe("127.0.0.1");
+    expect(stripHostPort("Board.Tailnet.Example:443")).toBe("board.tailnet.example");
+    expect(stripHostPort("[::1]:3000")).toBe("::1");
+  });
+
+  it("treats a request as local only with loopback socket, loopback Host, and no proxy headers", () => {
+    expect(isLocalRequest({
+      socketAddress: "127.0.0.1",
+      hostHeader: "127.0.0.1:3000",
+      header: headers(),
+    })).toBe(true);
+    expect(isLocalRequest({
+      socketAddress: "::1",
+      hostHeader: "localhost",
+      header: headers(),
+    })).toBe(true);
+  });
+
+  it("does not treat a non-loopback socket as local even with a loopback Host", () => {
+    expect(isLocalRequest({
+      socketAddress: "172.30.0.2",
+      hostHeader: "127.0.0.1",
+      header: headers(),
+    })).toBe(false);
+    expect(isLocalRequest({
+      socketAddress: "203.0.113.9",
+      hostHeader: "localhost",
+      header: headers(),
+    })).toBe(false);
+  });
+
+  it("does not treat a loopback Host alone as local", () => {
+    expect(isLocalRequest({
+      socketAddress: "unknown",
+      hostHeader: "127.0.0.1",
+      header: headers(),
+    })).toBe(false);
+  });
+
+  for (const name of PROXY_HEADERS) {
+    it(`does not treat a proxied request with ${name} as local`, () => {
+      expect(isLocalRequest({
+        socketAddress: "127.0.0.1",
+        hostHeader: "127.0.0.1",
+        header: headers({ [name]: "1" }),
+      })).toBe(false);
+    });
+  }
+
+  it("rejects a missing or mismatched Origin against the request Host", () => {
+    const allowed = buildAllowedOrigins({ publicUrl: "https://board.tailnet.example" });
+    expect(originAllowed(undefined, "127.0.0.1:3000", allowed)).toBe(false);
+    expect(originAllowed("", "127.0.0.1:3000", allowed)).toBe(false);
+    expect(originAllowed("null", "127.0.0.1:3000", allowed)).toBe(false);
+    expect(originAllowed("https://evil.example", "127.0.0.1:3000", allowed)).toBe(false);
+    expect(originAllowed("http://127.0.0.1:3000", "127.0.0.1:3000", allowed)).toBe(true);
+    expect(originAllowed("https://board.tailnet.example", "board.tailnet.example", allowed)).toBe(true);
+  });
+
+  it("builds the allowlist from loopback, docker, Public URL, and OPEN_MCP_ALLOWED_HOSTS", () => {
+    const allowed = buildAllowedOrigins({
+      publicUrl: "https://board.tailnet.example",
+      allowedHostsEnv: "lan.example, https://phone.example",
+    });
+    expect(allowedOriginForHost("127.0.0.1:3000", allowed)?.host).toBe("127.0.0.1");
+    expect(allowedOriginForHost("localhost", allowed)?.host).toBe("localhost");
+    expect(allowedOriginForHost("host.docker.internal:3000", allowed)?.host).toBe("host.docker.internal");
+    expect(allowedOriginForHost("board.tailnet.example", allowed)).toMatchObject({ https: true });
+    expect(allowedOriginForHost("lan.example", allowed)?.host).toBe("lan.example");
+    expect(allowedOriginForHost("phone.example", allowed)).toMatchObject({ https: true });
+    expect(allowedOriginForHost("evil.example", allowed)).toBeNull();
+  });
+
+  it("sets Secure only when the allowed origin for that Host is HTTPS", () => {
+    const allowed = buildAllowedOrigins({ publicUrl: "https://board.tailnet.example" });
+    expect(cookieShouldBeSecure("127.0.0.1:3000", allowed)).toBe(false);
+    expect(cookieShouldBeSecure("board.tailnet.example", allowed)).toBe(true);
+  });
+
+  it("ignores X-Forwarded-Host while trust proxy is off", () => {
+    expect(requestHostHeader(headers({
+      host: "127.0.0.1:3000",
+      "x-forwarded-host": "evil.example",
+    }), false)).toBe("127.0.0.1:3000");
+    expect(requestHostHeader(headers({
+      host: "127.0.0.1:3000",
+      "x-forwarded-host": "board.tailnet.example",
+    }), true)).toBe("board.tailnet.example");
+  });
+});
