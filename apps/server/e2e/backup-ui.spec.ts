@@ -16,3 +16,34 @@ test("Setup backups can create a backup and preview restore", async ({ page, bas
   await page.getByRole("button", { name: "Cancel" }).click();
   await expect(page.getByRole("heading", { name: "Restore preview" })).toHaveCount(0);
 });
+
+test("Backup retention stays a draft until Save and confirms a reduction", async ({ page, baseURL }) => {
+  await signInUi(page, baseURL!);
+  await page.getByRole("button", { name: "Setup" }).click();
+  await expect(page.getByRole("heading", { name: "Backups" })).toBeVisible();
+  const scheduled = page.getByLabel("Keep scheduled");
+  await expect(scheduled).toHaveValue("14");
+  await scheduled.fill("3");
+  await page.reload();
+  if (await page.getByRole("button", { name: "Sign In" }).count()) {
+    await signInUi(page, baseURL!);
+  }
+  await page.getByRole("button", { name: "Setup" }).click();
+  await expect(page.getByLabel("Keep scheduled")).toHaveValue("14");
+
+  await page.getByLabel("Keep scheduled").fill("2");
+  page.once("dialog", (dialog) => {
+    expect(dialog.message()).toMatch(/Reduce backup retention/);
+    void dialog.dismiss();
+  });
+  await page.getByRole("button", { name: "Save schedule" }).click();
+  await expect(page.getByLabel("Keep scheduled")).toHaveValue("2");
+
+  page.once("dialog", (dialog) => {
+    expect(dialog.message()).toMatch(/Reduce backup retention/);
+    void dialog.accept();
+  });
+  await page.getByRole("button", { name: "Save schedule" }).click();
+  await expect(page.getByText("Backup schedule saved.")).toBeVisible();
+  await expect(page.getByLabel("Keep scheduled")).toHaveValue("2");
+});

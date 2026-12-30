@@ -196,6 +196,26 @@ describe("backup upload, preview, and restore API", () => {
     expect(body.error).toContain("confirm=true");
   });
 
+  it("rejects restore confirm values other than boolean true", async () => {
+    const instance = await start(mkdtempSync(join(tmpdir(), "omcp-confirm-strict-")));
+    const created = await instance.app.request("http://127.0.0.1:3000/api/backups", {
+      method: "POST",
+      headers: adminHeaders(),
+      body: "{}",
+    });
+    const backup = await created.json() as { backup: { id: string } };
+    for (const confirm of ["false", "true", 1]) {
+      const restored = await instance.app.request(`http://127.0.0.1:3000/api/backups/${backup.backup.id}/restore`, {
+        method: "POST",
+        headers: adminHeaders(),
+        body: JSON.stringify({ confirm }),
+      });
+      expect(restored.status).toBe(400);
+      const body = await restored.json() as { error: string };
+      expect(body.error).toContain("confirm=true");
+    }
+  });
+
   it("rejects a chunked upload with no Content-Length once the stream exceeds the cap", async () => {
     const instance = await start(mkdtempSync(join(tmpdir(), "omcp-chunk-")));
     const server = serve({ fetch: instance.app.fetch, port: 0, hostname: "127.0.0.1" });
@@ -261,7 +281,16 @@ describe("backup upload, preview, and restore API", () => {
     if (process.platform !== "win32") {
       expect(statSync(dest).mode & 0o777).toBe(0o600);
     }
-    writeFileSync(dest, Buffer.concat([bytes, Buffer.from("\n")]));
+    const other = await instance.app.request("http://127.0.0.1:3000/api/backups", {
+      method: "POST",
+      headers: adminHeaders(),
+      body: "{}",
+    });
+    const otherBackup = await other.json() as { backup: { id: string } };
+    const otherDownload = await instance.app.request(`http://127.0.0.1:3000/api/backups/${otherBackup.backup.id}/download`, {
+      headers: adminHeaders(),
+    });
+    writeFileSync(dest, Buffer.from(await otherDownload.arrayBuffer()));
     const collided = await instance.app.request("http://127.0.0.1:3000/api/backups/upload", {
       method: "POST",
       headers: adminHeaders(),
@@ -270,5 +299,46 @@ describe("backup upload, preview, and restore API", () => {
     expect(collided.status).toBe(400);
     const body = await collided.json() as { error: string };
     expect(body.error).toContain("different backup");
+  });
+
+  it("re-uploads the original download after the stored copy was rewritten", async () => {
+    const instance = await start(mkdtempSync(join(tmpdir(), "omcp-reupload-")));
+    const created = await instance.app.request("http://127.0.0.1:3000/api/backups", {
+      method: "POST",
+      headers: adminHeaders(),
+      body: "{}",
+    });
+    const backup = await created.json() as { backup: { id: string } };
+    const download = await instance.app.request(`http://127.0.0.1:3000/api/backups/${backup.backup.id}/download`, {
+      headers: adminHeaders(),
+    });
+    const bytes = Buffer.from(await download.arrayBuffer());
+    const uploaded = await instance.app.request("http://127.0.0.1:3000/api/backups/upload", {
+      method: "POST",
+      headers: adminHeaders(),
+      body: bytes,
+    });
+    expect(uploaded.status).toBe(200);
+    const body = await uploaded.json() as { backup: { id: string; awaitingRestore: boolean } };
+    expect(body.backup.id).toBe(backup.backup.id);
+    expect(body.backup.awaitingRestore).toBe(true);
+  });
+
+  it("records one restore completion hook per restored Space after in-app restore", async () => {
+    const instance = await start(mkdtempSync(join(tmpdir(), "omcp-restore-hook-")));
+    const created = await instance.app.request("http://127.0.0.1:3000/api/backups", {
+      method: "POST",
+      headers: adminHeaders(),
+      body: "{}",
+    });
+    const backup = await created.json() as { backup: { id: string } };
+    instance.notesStore.lastRestoreCompletedSpaces = [];
+    const restored = await instance.app.request(`http://127.0.0.1:3000/api/backups/${backup.backup.id}/restore`, {
+      method: "POST",
+      headers: adminHeaders(),
+      body: JSON.stringify({ confirm: true }),
+    });
+    expect(restored.status).toBe(200);
+    expect(instance.notesStore.lastRestoreCompletedSpaces).toEqual(["spc_default"]);
   });
 });

@@ -8,11 +8,14 @@ import {
   createDbClient,
   ensureDenylist,
   prepareDatabase,
+  decryptBackup,
+  encryptBackup,
   previewRestore,
   readBackupFile,
   restoreBackup,
   runMigrations,
   writeBackup,
+  BACKUP_SKIP_TABLES,
   type DbClient,
 } from "../src/index.js";
 
@@ -236,6 +239,85 @@ describe("encrypted backups", () => {
     })).rejects.toThrow("freshness probe failed");
     const applied = await db.query<{ id: string }>("select id from open_mcp_migrations where id = 'core_freshness_probe'");
     expect(applied.rows).toHaveLength(0);
+  });
+
+  it("refuses live restore when the backup has an unknown migration", async () => {
+    const { db, stateDir, backupDir } = await openDb();
+    opened.push(db);
+    const file = await writeBackup({ db, stateDir, backupDir, hookKey: HOOK, reason: "manual" });
+    const header = readBackupFile(file);
+    const snapshot = decryptBackup(header, HOOK);
+    snapshot.tables.open_mcp_migrations = [
+      ...(snapshot.tables.open_mcp_migrations ?? []),
+      { id: "core_9999_future" },
+    ];
+    const future = encryptBackup(snapshot, HOOK, "manual");
+    const futurePath = join(backupDir, "future-migration.json");
+    writeFileSync(futurePath, `${JSON.stringify(future)}\n`);
+    const preview = await previewRestore({ db, stateDir, backupPath: futurePath, hookKey: HOOK });
+    expect(preview.schemaCompatible).toBe(false);
+    expect(preview.restoreBlocked).toMatch(/does not know|unknown|newer/i);
+    await expect(restoreBackup({
+      db,
+      stateDir,
+      backupPath: futurePath,
+      backupDir,
+      hookKey: HOOK,
+      live: true,
+    })).rejects.toThrow(/does not know|unknown|newer/i);
+    const applied = await db.query<{ id: string }>("select id from open_mcp_migrations where id = 'core_9999_future'");
+    expect(applied.rows).toHaveLength(0);
+  });
+
+  it("refuses live restore when the backup has an unknown table", async () => {
+    const { db, stateDir, backupDir } = await openDb();
+    opened.push(db);
+    const file = await writeBackup({ db, stateDir, backupDir, hookKey: HOOK, reason: "manual" });
+    const header = readBackupFile(file);
+    const snapshot = decryptBackup(header, HOOK);
+    snapshot.tables.future_table = [{ id: "x" }];
+    const future = encryptBackup(snapshot, HOOK, "manual");
+    const futurePath = join(backupDir, "future-table.json");
+    writeFileSync(futurePath, `${JSON.stringify(future)}\n`);
+    const preview = await previewRestore({ db, stateDir, backupPath: futurePath, hookKey: HOOK });
+    expect(preview.schemaCompatible).toBe(false);
+    expect(preview.restoreBlocked).toMatch(/does not know|unknown|newer/i);
+    await expect(restoreBackup({
+      db,
+      stateDir,
+      backupPath: futurePath,
+      backupDir,
+      hookKey: HOOK,
+      live: true,
+    })).rejects.toThrow(/does not know|unknown|newer/i);
+  });
+
+  it("skips admin tables in snapshots, schema checks, and restore", async () => {
+    const { db, stateDir, backupDir } = await openDb();
+    opened.push(db);
+    expect([...BACKUP_SKIP_TABLES]).toEqual([
+      "admin_password",
+      "admin_sessions",
+      "admin_setup_codes",
+      "admin_setup_grants",
+    ]);
+    await db.exec(`
+      create table admin_password (id text primary key, hash text not null);
+      create table admin_sessions (id text primary key);
+      create table admin_setup_codes (id text primary key);
+      create table admin_setup_grants (id text primary key);
+    `);
+    await db.query("insert into admin_password (id, hash) values ('1', 'live-hash')");
+    const file = await writeBackup({ db, stateDir, backupDir, hookKey: HOOK, reason: "manual" });
+    const snapshot = decryptBackup(readBackupFile(file), HOOK);
+    expect(snapshot.tables.admin_password).toBeUndefined();
+    expect(snapshot.tables.admin_sessions).toBeUndefined();
+    await db.query("update admin_password set hash = 'changed'");
+    const preview = await previewRestore({ db, stateDir, backupPath: file, hookKey: HOOK });
+    expect(preview.schemaCompatible).toBe(true);
+    await restoreBackup({ db, stateDir, backupPath: file, backupDir, hookKey: HOOK, live: true });
+    const row = await db.query<{ hash: string }>("select hash from admin_password where id = '1'");
+    expect(row.rows[0]?.hash).toBe("changed");
   });
 
   it("refuses to start when the denylist file is unreadable", async () => {

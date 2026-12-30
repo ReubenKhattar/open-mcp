@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -67,5 +67,46 @@ describe("scripts/backup.mjs", () => {
     const header = core.readBackupFile(join(dataDir, "backups", local[0]));
     expect(header.reason).toBe("manual");
     expect(header.ciphertext.length).toBeGreaterThan(20);
+  });
+
+  it("calls the backup API at PORT when OPEN_MCP_BASE_URL is unset", async () => {
+    const { createServer } = await import("node:http");
+    const core = await import(pathToFileURL(resolve(ROOT, "packages/mcp-core/dist/index.js")).href);
+    const dataDir = mkdtempSync(join(tmpdir(), "omcp-cli-port-"));
+    tempDirs.push(dataDir);
+    const db = await core.createDbClient({ pgliteDataDir: dataDir });
+    await core.prepareDatabase({
+      db,
+      migrations: core.CORE_MIGRATIONS,
+      stateDir: dataDir,
+      backupDir: join(dataDir, "backups"),
+      hookKey: HOOK,
+    });
+    await db.close();
+    writeFileSync(join(dataDir, "server.lock"), String(process.pid));
+    let hit = "";
+    const server = createServer((req, res) => {
+      hit = req.url ?? "";
+      res.writeHead(201, { "content-type": "application/json" });
+      res.end(JSON.stringify({ backup: { id: "from-port" } }));
+    });
+    await new Promise((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
+    const address = server.address();
+    const port = typeof address === "object" && address ? address.port : 0;
+    try {
+      const result = await runBackup({
+        PGLITE_DATA_DIR: dataDir,
+        OPEN_MCP_HOOK_KEY: HOOK,
+        ADMIN_PASSWORD: "cli-admin-password",
+        OPEN_MCP_BASE_URL: "",
+        PORT: String(port),
+        DATABASE_URL: "",
+      });
+      expect(result.code).toBe(0);
+      expect(hit).toBe("/api/backups");
+      expect(result.output).toContain("from-port");
+    } finally {
+      await new Promise((resolveClose, reject) => server.close((err) => err ? reject(err) : resolveClose()));
+    }
   });
 });

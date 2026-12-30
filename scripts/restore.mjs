@@ -112,7 +112,10 @@ try {
     mirrorDir: process.env.OPEN_MCP_BACKUP_MIRROR_DIR || envFile.OPEN_MCP_BACKUP_MIRROR_DIR,
   });
   console.log(JSON.stringify({ path: preview.path, warning: preview.warning, inactiveKeys: preview.inactiveKeys, revoked: preview.revoked.length }, null, 2));
-  if (!flag("--yes")) {
+  const yesIndex = process.argv.indexOf("--yes");
+  const yesValue = yesIndex === -1 ? "" : (process.argv[yesIndex + 1] ?? "");
+  const confirmed = yesIndex !== -1 && (yesValue === "" || yesValue.startsWith("--") || yesValue === "true");
+  if (!confirmed) {
     console.error("Preview only. Rerun with --yes to restore.");
     process.exit(2);
   }

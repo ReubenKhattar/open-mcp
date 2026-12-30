@@ -80,4 +80,47 @@ describe("scripts/restore.mjs", () => {
     }
     expect(readdirSync(join(dataDir, "backups")).some((name) => name.includes("pre_restore"))).toBe(true);
   }, 30000);
+
+  it("does not restore when --yes is false or missing", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "open-mcp-restore-confirm-"));
+    tempDirs.push(dir);
+    const dataDir = join(dir, "data");
+    const core = await import(pathToFileURL(resolve(ROOT, "packages/mcp-core/dist/index.js")).href);
+    const db = await core.createDbClient({ pgliteDataDir: dataDir });
+    await core.prepareDatabase({
+      db,
+      migrations: core.CORE_MIGRATIONS,
+      stateDir: dataDir,
+      backupDir: join(dataDir, "backups"),
+      hookKey: HOOK,
+    });
+    const keys = new core.ApiKeyStore(db, { stateDir: dataDir, hookKey: HOOK });
+    const created = await keys.createKey({ label: "cli-restore" });
+    const backupPath = await core.writeBackup({
+      db,
+      stateDir: dataDir,
+      backupDir: join(dataDir, "backups"),
+      hookKey: HOOK,
+      reason: "manual",
+    });
+    await db.query("update mcp_keys set label = 'changed' where id = $1", [created.key.id]);
+    await db.close();
+
+    for (const args of [["--file", backupPath], ["--file", backupPath, "--yes", "false"], ["--file", backupPath, "--yes", "1"]]) {
+      const result = await runRestore(args, {
+        OPEN_MCP_HOOK_KEY: HOOK,
+        PGLITE_DATA_DIR: dataDir,
+        DATABASE_URL: "",
+      });
+      expect(result.code).toBe(2);
+    }
+
+    const restored = await core.createDbClient({ pgliteDataDir: dataDir });
+    try {
+      const row = await restored.query("select label from mcp_keys where id = $1", [created.key.id]);
+      expect(row.rows[0]?.label).toBe("changed");
+    } finally {
+      await restored.close();
+    }
+  }, 30000);
 });

@@ -1,5 +1,6 @@
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import type { DbClient } from "./db.js";
 import {
@@ -47,7 +48,17 @@ export interface BackupSnapshot {
   tables: Record<string, Record<string, unknown>[]>;
 }
 
-const SKIP_TABLES = new Set<string>();
+export const BACKUP_MIRROR_TIMEOUT_MS = 1500;
+
+/** Admin auth tables stay on the live install. Snapshots, restore, and schema checks skip them. */
+export const BACKUP_SKIP_TABLES = new Set([
+  "admin_password",
+  "admin_sessions",
+  "admin_setup_codes",
+  "admin_setup_grants",
+]);
+
+const SKIP_TABLES = BACKUP_SKIP_TABLES;
 
 function deriveKey(hookKey: string): Buffer {
   return Buffer.from(hkdfSync("sha256", hookKey, Buffer.alloc(0), "open-mcp-backup-v1", 32));
@@ -193,6 +204,45 @@ export function resolveBackupPath(backupDir: string, filename: string): string {
   return resolved;
 }
 
+export function resolveBackupTempPath(backupDir: string, filename: string): string {
+  if (!filename || filename !== filename.trim()) throw new Error("Backup filename is unsafe.");
+  if (filename.includes("/") || filename.includes("\\") || filename.includes(":") || filename.includes("..")) {
+    throw new Error("Backup filename is unsafe.");
+  }
+  if (!/^[A-Za-z0-9._-]+\.tmp$/.test(filename)) throw new Error("Backup filename is unsafe.");
+  const root = resolve(backupDir);
+  const resolved = resolve(root, filename);
+  if (dirname(resolved) !== root) throw new Error("Backup path is outside the backup directory.");
+  return resolved;
+}
+
+export async function withBackupTimeout<T>(work: Promise<T>, timeoutMs = BACKUP_MIRROR_TIMEOUT_MS): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<T>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("timeout")), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export function canonicalBackupContent(header: BackupHeader, hookKey: string): string {
+  const snapshot = decryptBackup(header, hookKey);
+  return JSON.stringify({
+    installId: snapshot.installId,
+    createdAt: header.created_at,
+    reason: header.reason,
+    scope: header.scope ?? "board",
+    spaceId: header.space_id ?? "",
+    denylist: snapshot.denylist,
+    tables: snapshot.tables,
+  });
+}
+
 export async function writeBackupDetailed(options: {
   db: DbClient;
   stateDir: string;
@@ -219,8 +269,7 @@ export async function writeBackupDetailed(options: {
   let mirrorError = "";
   if (options.mirrorDir?.trim()) {
     try {
-      mkdirSync(options.mirrorDir, { recursive: true });
-      durableWriteJson(resolveBackupPath(options.mirrorDir, filename), header);
+      await writeMirrorBackup(options.mirrorDir, filename, header);
       mirrorCopied = true;
     } catch (err) {
       // Local backup stays. Mirror failure is reported by the caller.
@@ -277,6 +326,46 @@ export function readBackupFile(path: string): BackupHeader {
   return parseBackupHeader(JSON.parse(readFileSync(path, "utf8")));
 }
 
+export async function readBackupFileAsync(path: string, timeoutMs = BACKUP_MIRROR_TIMEOUT_MS): Promise<BackupHeader> {
+  const bytes = await withBackupTimeout(readFile(path), timeoutMs);
+  return parseBackupBytes(bytes);
+}
+
+export async function writeMirrorBackup(
+  mirrorDir: string,
+  filename: string,
+  header: BackupHeader,
+  timeoutMs = BACKUP_MIRROR_TIMEOUT_MS,
+): Promise<void> {
+  const dest = resolveBackupPath(mirrorDir, filename);
+  await withBackupTimeout((async () => {
+    await mkdir(mirrorDir, { recursive: true });
+    await writeFile(dest, `${JSON.stringify(header, null, 2)}\n`, { mode: 0o600 });
+  })(), timeoutMs);
+}
+
+export async function listBackupFilesAsync(
+  backupDir: string,
+  timeoutMs = BACKUP_MIRROR_TIMEOUT_MS,
+): Promise<string[]> {
+  try {
+    const info = await withBackupTimeout(stat(backupDir), timeoutMs);
+    if (!info.isDirectory()) return [];
+  } catch (err) {
+    if (err instanceof Error && err.message === "timeout") throw err;
+    return [];
+  }
+  const names = await withBackupTimeout(readdir(backupDir), timeoutMs);
+  const files: string[] = [];
+  for (const name of names) {
+    if (!name.endsWith(".json") || name === "backup-index.json") continue;
+    const path = join(backupDir, name);
+    const fileInfo = await withBackupTimeout(stat(path), timeoutMs);
+    if (fileInfo.isFile()) files.push(path);
+  }
+  return files;
+}
+
 export interface PreviewKey {
   id: string;
   label: string;
@@ -303,6 +392,8 @@ export function publicRestorePreview(preview: RestorePreview): Omit<RestorePrevi
 
 const LIVE_RESTORE_BLOCKED =
   "This backup does not match the current Board schema. Restore it with the CLI rollback path in the server log, not from the live UI.";
+const LIVE_RESTORE_UNKNOWN =
+  "This backup includes a migration or table that this Board does not know. Live restore is refused.";
 
 async function currentMigrationIds(db: DbClient): Promise<string[]> {
   try {
@@ -319,7 +410,12 @@ async function schemaCompatibility(db: DbClient, snapshot: BackupSnapshot): Prom
   const currentTables = await listTables(db);
   const backupTables = new Set(Object.keys(snapshot.tables));
   const missingMigration = currentMigrations.some((id) => !backupMigrations.includes(id));
-  const missingTable = currentTables.some((table) => table !== "backup_catalog" && !backupTables.has(table));
+  const missingTable = currentTables.some((table) => table !== "backup_catalog" && !SKIP_TABLES.has(table) && !backupTables.has(table));
+  const unknownMigration = backupMigrations.some((id) => !currentMigrations.includes(id));
+  const unknownTable = [...backupTables].some((table) => table !== "backup_catalog" && !SKIP_TABLES.has(table) && !currentTables.includes(table));
+  if (unknownMigration || unknownTable) {
+    return { schemaCompatible: false, restoreBlocked: LIVE_RESTORE_UNKNOWN };
+  }
   if (missingMigration || missingTable) {
     return { schemaCompatible: false, restoreBlocked: LIVE_RESTORE_BLOCKED };
   }
@@ -518,7 +614,7 @@ export async function restoreBackup(options: {
   const installId = local?.installId || snapshot.installId;
 
   await options.db.withTransaction(async (tx) => {
-    const tables = Object.keys(snapshot.tables);
+    const tables = Object.keys(snapshot.tables).filter((table) => !SKIP_TABLES.has(table));
     for (const table of tables) {
       await tx.query(`delete from ${quoteIdent(table)}`);
     }

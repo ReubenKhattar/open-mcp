@@ -580,6 +580,8 @@ export class NotesStore {
   private closed = false;
   private settingsCache: BoardSettings | null = null;
   lastGeneratedSigningSecret = "";
+  private suppressRecordWebhooks = false;
+  lastRestoreCompletedSpaces: string[] = [];
 
   constructor(
     private readonly db: DbClient,
@@ -1736,7 +1738,21 @@ export class NotesStore {
     };
   }
 
+  beginBackupRestore(): void {
+    this.suppressRecordWebhooks = true;
+  }
+
+  endBackupRestore(): void {
+    this.suppressRecordWebhooks = false;
+  }
+
+  async afterBackupRestore(spaceId = "spc_default"): Promise<void> {
+    this.lastRestoreCompletedSpaces.push(spaceId);
+    // PR 7 delivers one restore.completed webhook per Space. Until that lands, the hook records the Space id.
+  }
+
   async notifyNoteChange(notice: NoteNotice, eventId = randomUUID()): Promise<void> {
+    if (this.suppressRecordWebhooks) return;
     const seen = new Set<string>();
     const enqueue = async (input: {
       url: string;
@@ -1879,6 +1895,7 @@ export class NotesStore {
   }
 
   private fireNotice(notice: NoteNotice, eventId = randomUUID()): void {
+    if (this.suppressRecordWebhooks) return;
     this.enqueueNotify(() => this.notifyNoteChange(notice, eventId));
   }
 
@@ -1890,6 +1907,7 @@ export class NotesStore {
     changes?: Record<string, unknown>;
     eventId?: string;
   }): Promise<void> {
+    if (this.suppressRecordWebhooks) return;
     const recipientIds = new Set<string>();
     const routes = new Map<string, string>();
     const mark = (id: string, route: string) => {

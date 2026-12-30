@@ -26,7 +26,9 @@ const stateDir = core.resolveStateDir({ databaseUrl, pgliteDataDir: dataDir });
 const backupDirectory = core.backupDir(stateDir);
 
 if (core.serverHoldsDataDir(stateDir)) {
-  const baseUrl = (process.env.OPEN_MCP_BASE_URL || envFile.OPEN_MCP_BASE_URL || "http://127.0.0.1:3000").replace(/\/+$/, "");
+  const explicitBase = process.env.OPEN_MCP_BASE_URL || envFile.OPEN_MCP_BASE_URL || "";
+  const port = process.env.PORT || envFile.PORT || "3000";
+  const baseUrl = (explicitBase || `http://127.0.0.1:${port}`).replace(/\/+$/, "");
   const admin = process.env.ADMIN_TOKEN || envFile.ADMIN_TOKEN || process.env.ADMIN_PASSWORD || envFile.ADMIN_PASSWORD || "";
   if (!admin) {
     console.error("The server is running. Set ADMIN_PASSWORD or ADMIN_TOKEN so pnpm run backup can call the backup API.");

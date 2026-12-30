@@ -94,6 +94,7 @@ export const CORE_MIGRATIONS: DbMigration[] = [
       );
 
       alter table backup_catalog add column if not exists awaiting_restore boolean not null default false;
+      alter table backup_catalog add column if not exists awaiting_restore_at timestamptz;
 
       create index if not exists backup_catalog_created_idx on backup_catalog (created_at desc);
       create index if not exists backup_catalog_reason_idx on backup_catalog (reason, scope, space_id, created_at desc);

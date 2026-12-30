@@ -130,6 +130,18 @@ export async function createOpenMcpApp(
     backupDir: backupDir(stateDir),
     hookKey: config.hookSecret,
     mirrorDir: process.env.OPEN_MCP_BACKUP_MIRROR_DIR,
+    restoreHooks: {
+      beginRestore: () => notesStore.beginBackupRestore(),
+      endRestore: async (spaceIds) => {
+        try {
+          for (const spaceId of spaceIds) {
+            await notesStore.afterBackupRestore(spaceId);
+          }
+        } finally {
+          notesStore.endBackupRestore();
+        }
+      },
+    },
   });
 
   const registry = new McpToolRegistry();
@@ -1314,7 +1326,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
       const result = await backups.restore(c.req.param("id"), {
         dryRun,
-        confirm: Boolean(body.confirm),
+        confirm: body.confirm === true,
         keepKeysInactive: Boolean(body.keepKeysInactive ?? body.keep_keys_inactive),
         revokeAllRestoredKeys: Boolean(body.revokeAllRestoredKeys ?? body.revoke_all_restored_keys),
       });
