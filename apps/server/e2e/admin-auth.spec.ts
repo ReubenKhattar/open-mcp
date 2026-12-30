@@ -65,7 +65,10 @@ test("locked page, login, and insecure admin banner", async ({ page, baseURL }) 
     await page.locator(".login-card").screenshot({ path: "/opt/cursor/artifacts/admin-login-dark.png" });
     await page.getByLabel("Admin Password / Token").fill(E2E_ADMIN_PASSWORD);
     await page.getByRole("button", { name: "Sign In" }).click();
-    await expect(page.getByRole("button", { name: /sign out/i })).toBeVisible();
+    await expect(page.locator(".app-frame")).toBeVisible();
+    if (test.info().project.name === "desktop") {
+      await expect(page.getByRole("button", { name: /sign out/i })).toBeVisible();
+    }
 
     await page.goto("http://127.0.0.1:3462/");
     await expect(page.locator(".insecure-admin-banner")).toBeVisible();

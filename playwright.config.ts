@@ -2,6 +2,13 @@ import { defineConfig, devices } from "@playwright/test";
 
 const port = Number(process.env.E2E_PORT || 3460);
 
+const phoneUse = {
+  browserName: "chromium" as const,
+  defaultBrowserType: "chromium" as const,
+  isMobile: true,
+  hasTouch: true,
+};
+
 export default defineConfig({
   testDir: "./apps/server/e2e",
   timeout: 60000,
@@ -16,16 +23,27 @@ export default defineConfig({
   projects: [
     {
       name: "desktop",
-      testIgnore: /mobile-nav\.spec\.ts/,
+      testIgnore: /(mobile-nav|mobile-standards)\.spec\.ts/,
       use: { viewport: { width: 1440, height: 900 } },
     },
     {
-      name: "iphone",
-      testMatch: /(mobile-nav|directory-remove)\.spec\.ts/,
+      name: "iphone-se",
+      testMatch: /(mobile-nav|mobile-standards|journeys-v2|pwa-logout|directory-remove|admin-auth)\.spec\.ts/,
       use: {
-        ...devices["iPhone 13"],
-        browserName: "chromium",
-        defaultBrowserType: "chromium",
+        ...devices["iPhone SE"],
+        ...phoneUse,
+        viewport: { width: 375, height: 667 },
+        deviceScaleFactor: 2,
+      },
+    },
+    {
+      name: "iphone-15-pro-max",
+      testMatch: /(mobile-nav|mobile-standards|journeys-v2|pwa-logout|directory-remove|admin-auth)\.spec\.ts/,
+      use: {
+        ...devices["iPhone 14 Pro Max"],
+        ...phoneUse,
+        viewport: { width: 430, height: 932 },
+        deviceScaleFactor: 3,
       },
     },
   ],

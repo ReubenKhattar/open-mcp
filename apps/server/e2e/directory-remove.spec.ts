@@ -46,7 +46,7 @@ test("create a Directory member then Remove it through the confirm dialog", asyn
     ? page.getByRole("button", { name: "Remove" }).first()
     : card.getByRole("button", { name: "Remove" });
   await expect(remove).toBeVisible();
-  if (testInfo.project.name === "iphone") await remove.tap();
+  if (testInfo.project.name !== "desktop") await remove.tap();
   else await remove.click();
 
   const dialog = testInfo.project.name === "desktop"
@@ -70,7 +70,7 @@ test("create a Directory member then Remove it through the confirm dialog", asyn
   const confirm = testInfo.project.name === "desktop"
     ? page.getByRole("button", { name: "Confirm remove" })
     : dialog.getByRole("button", { name: `Remove Temp ${handle}` });
-  if (testInfo.project.name === "iphone") await confirm.tap();
+  if (testInfo.project.name !== "desktop") await confirm.tap();
   else await confirm.click();
   await expect(page.locator(".member-card").filter({ hasText: `Temp ${handle}` })).toHaveCount(0);
   const listed = await json(origin, "/api/directory");
