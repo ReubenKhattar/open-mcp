@@ -103,7 +103,7 @@ describe("backup upload, preview, and restore API", () => {
     const restored = await fresh.app.request(`http://127.0.0.1:3000/api/backups/${uploaded.backup.id}/restore`, {
       method: "POST",
       headers: adminHeaders(),
-      body: JSON.stringify({ keepKeysInactive: true }),
+      body: JSON.stringify({ confirm: true, keepKeysInactive: true }),
     });
     expect(restored.status).toBe(200);
     const board = await fresh.app.request("http://127.0.0.1:3000/api/board", { headers: adminHeaders() });
@@ -112,5 +112,85 @@ describe("backup upload, preview, and restore API", () => {
     const listed = await fresh.app.request("http://127.0.0.1:3000/api/backups", { headers: adminHeaders() });
     const listBody = await listed.json() as { backups: { reason: string }[] };
     expect(listBody.backups.some((row) => row.reason === "pre_restore")).toBe(true);
+  });
+
+  it("accepts a multipart phone upload and omits key hashes from the preview", async () => {
+    const source = await start(mkdtempSync(join(tmpdir(), "omcp-multi-src-")));
+    await source.app.request("http://127.0.0.1:3000/api/keys", {
+      method: "POST",
+      headers: adminHeaders(),
+      body: JSON.stringify({ label: "phone-bot" }),
+    });
+    const created = await source.app.request("http://127.0.0.1:3000/api/backups", {
+      method: "POST",
+      headers: adminHeaders(),
+      body: "{}",
+    });
+    const backupBody = await created.json() as { backup: { id: string } };
+    const download = await source.app.request(`http://127.0.0.1:3000/api/backups/${backupBody.backup.id}/download`, {
+      headers: adminHeaders(),
+    });
+    const bytes = Buffer.from(await download.arrayBuffer());
+    const form = new FormData();
+    form.append("file", new Blob([bytes], { type: "application/json" }), "backup.json");
+    const fresh = await start(mkdtempSync(join(tmpdir(), "omcp-multi-fresh-")));
+    const upload = await fresh.app.request("http://127.0.0.1:3000/api/backups/upload", {
+      method: "POST",
+      headers: { authorization: `Bearer ${TEST_ADMIN_PASSWORD}` },
+      body: form,
+    });
+    expect(upload.status).toBe(200);
+    const uploaded = await upload.json() as { preview: Record<string, unknown> };
+    const text = JSON.stringify(uploaded.preview);
+    expect(text).not.toContain("tokenHash");
+    expect(text).not.toContain("token_hash");
+    expect(uploaded.preview).toHaveProperty("stayRevoked");
+    expect(uploaded.preview).toHaveProperty("becomeActive");
+    expect(uploaded.preview).toHaveProperty("heldDeliveries");
+    expect(uploaded.preview).toHaveProperty("counts");
+  });
+
+  it("rejects tampered and malformed backup uploads", async () => {
+    const instance = await start(mkdtempSync(join(tmpdir(), "omcp-bad-up-")));
+    const malformed = await instance.app.request("http://127.0.0.1:3000/api/backups/upload", {
+      method: "POST",
+      headers: adminHeaders(),
+      body: "[]",
+    });
+    expect(malformed.status).toBe(400);
+    const tampered = await instance.app.request("http://127.0.0.1:3000/api/backups/upload", {
+      method: "POST",
+      headers: adminHeaders(),
+      body: JSON.stringify({
+        format: "open-mcp-backup",
+        version: 1,
+        key_id: "deadbeef",
+        install_id: "ffffffffffffffffffffffffffffffff",
+        created_at: "2026-01-01T00:00:00.000Z",
+        reason: "../escape",
+        nonce: "aa",
+        tag: "bb",
+        ciphertext: "cc",
+      }),
+    });
+    expect(tampered.status).toBe(400);
+  });
+
+  it("rejects restore without an explicit confirm flag", async () => {
+    const instance = await start(mkdtempSync(join(tmpdir(), "omcp-noconfirm-")));
+    const created = await instance.app.request("http://127.0.0.1:3000/api/backups", {
+      method: "POST",
+      headers: adminHeaders(),
+      body: "{}",
+    });
+    const backup = await created.json() as { backup: { id: string } };
+    const restored = await instance.app.request(`http://127.0.0.1:3000/api/backups/${backup.backup.id}/restore`, {
+      method: "POST",
+      headers: adminHeaders(),
+      body: "{}",
+    });
+    expect(restored.status).toBe(400);
+    const body = await restored.json() as { error: string };
+    expect(body.error).toContain("confirm=true");
   });
 });

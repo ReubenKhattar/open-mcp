@@ -246,7 +246,7 @@ async function main() {
       createdEnv = true;
       console.log(`[open-mcp setup] Created ${envPath} with generated 64-char OPEN_MCP_HOOK_KEY and ADMIN_PASSWORD.`);
       console.log("[open-mcp setup] Store OPEN_MCP_HOOK_KEY separately from backups, for example in a password manager. Backups cannot be decrypted without it.");
-      console.log("[open-mcp setup] Scheduled encrypted backups default to daily. Set OPEN_MCP_BACKUP_MIRROR_DIR to copy them to a second directory.");
+      console.log("[open-mcp setup] Scheduled encrypted backups default to daily. Run pnpm run backup for an on-demand snapshot. Set OPEN_MCP_BACKUP_MIRROR_DIR to copy them to a second directory.");
       console.log(`[open-mcp setup] Admin password (shown once): ${adminPassword}`);
       console.log(`[open-mcp setup] Stored in ${envPath}. Use it to sign in to the Board UI. Agents use the omcp_ API key, not this password.`);
     } else {
@@ -259,7 +259,7 @@ async function main() {
         try { chmodSync(envPath, 0o600); } catch { /* Windows may ignore POSIX modes. */ }
         console.log(`[open-mcp setup] Added OPEN_MCP_HOOK_KEY to ${envPath}.`);
         console.log("[open-mcp setup] Store OPEN_MCP_HOOK_KEY separately from backups, for example in a password manager. Backups cannot be decrypted without it.");
-      console.log("[open-mcp setup] Scheduled encrypted backups default to daily. Set OPEN_MCP_BACKUP_MIRROR_DIR to copy them to a second directory.");
+      console.log("[open-mcp setup] Scheduled encrypted backups default to daily. Run pnpm run backup for an on-demand snapshot. Set OPEN_MCP_BACKUP_MIRROR_DIR to copy them to a second directory.");
       }
       const afterHook = readEnvFile(envPath);
       if (!afterHook.ADMIN_PASSWORD && !afterHook.ADMIN_TOKEN) {

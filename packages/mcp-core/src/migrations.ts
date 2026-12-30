@@ -88,9 +88,12 @@ export const CORE_MIGRATIONS: DbMigration[] = [
         status text not null default 'ok',
         byte_size integer not null default 0,
         protected boolean not null default false,
+        awaiting_restore boolean not null default false,
         created_at timestamptz not null default now(),
         error text not null default ''
       );
+
+      alter table backup_catalog add column if not exists awaiting_restore boolean not null default false;
 
       create index if not exists backup_catalog_created_idx on backup_catalog (created_at desc);
       create index if not exists backup_catalog_reason_idx on backup_catalog (reason, scope, space_id, created_at desc);

@@ -2,6 +2,7 @@ import { existsSync, mkdtempSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { extname, join, resolve } from "node:path";
 import { Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import { getCookie, setCookie, deleteCookie } from "hono/cookie";
 import {
   ApiKeyStore,
@@ -1263,12 +1264,11 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
     }
   });
 
-  app.post("/api/backups/upload", async (c) => {
+  app.post("/api/backups/upload", bodyLimit({
+    maxSize: BACKUP_UPLOAD_MAX_BYTES,
+    onError: (c) => c.json({ error: `Backup upload exceeds the ${BACKUP_UPLOAD_MAX_BYTES} byte limit.` }, 413),
+  }), async (c) => {
     try {
-      const contentLength = Number(c.req.header("content-length") || 0);
-      if (contentLength > BACKUP_UPLOAD_MAX_BYTES) {
-        return c.json({ error: `Backup upload exceeds the ${BACKUP_UPLOAD_MAX_BYTES} byte limit.` }, 413);
-      }
       const contentType = c.req.header("content-type") || "";
       let bytes: Buffer;
       if (contentType.includes("multipart/form-data")) {
@@ -1314,12 +1314,22 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
       const result = await backups.restore(c.req.param("id"), {
         dryRun,
+        confirm: Boolean(body.confirm),
         keepKeysInactive: Boolean(body.keepKeysInactive ?? body.keep_keys_inactive),
         revokeAllRestoredKeys: Boolean(body.revokeAllRestoredKeys ?? body.revoke_all_restored_keys),
       });
       return c.json(result);
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : "Restore failed" }, 400);
+    }
+  });
+
+  app.post("/api/backups/:id/restore-cancel", async (c) => {
+    try {
+      await backups.cancelPreview(c.req.param("id"));
+      return c.json({ ok: true });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Cancel failed" }, 400);
     }
   });
 
@@ -1372,6 +1382,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
               manual: Number(retention.manual),
               pre_restore: Number(retention.pre_restore ?? retention.preRestore),
             } } : {}),
+            confirmRetention: Boolean(body.confirmRetention ?? body.confirm_retention),
           })
         : await backups.readSchedule();
       return c.json({ settings: { ...settings, backupSchedule } });

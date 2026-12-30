@@ -203,6 +203,7 @@ export function writeMirror(ctx: RevocationContext, file: DenylistFile, mirrorDi
   mkdirSync(mirrorDir, { recursive: true });
   const encrypted = encryptMirrorPayload(file, hookKey, file.installId);
   durableWriteJson(join(mirrorDir, "revoked-keys.json.enc"), encrypted);
+  mirrorFlushErrors.delete(ctx.stateDir);
 }
 
 function encryptMirrorPayload(value: unknown, hookKey: string, installId: string): unknown {

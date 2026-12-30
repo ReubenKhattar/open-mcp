@@ -25,10 +25,29 @@ interface BackupList {
   hookKeyNotice: string;
 }
 
+interface PreviewKey {
+  id: string;
+  label: string;
+  prefix: string;
+}
+
 interface RestorePreview {
   path: string;
   warning: string;
   inactiveKeys: boolean;
+  stayRevoked?: PreviewKey[];
+  becomeActive?: PreviewKey[];
+  heldDeliveries?: number;
+  counts?: Record<string, number>;
+  schemaCompatible?: boolean;
+  restoreBlocked?: string;
+}
+
+function parseKeep(value: string): number | null {
+  if (!/^\d+$/.test(value.trim())) return null;
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 3650) return null;
+  return parsed;
 }
 
 export function BackupsPanel() {
@@ -37,10 +56,18 @@ export function BackupsPanel() {
   const [notice, setNotice] = useState("");
   const [preview, setPreview] = useState<{ id: string; preview: RestorePreview } | null>(null);
   const [keepKeysInactive, setKeepKeysInactive] = useState(true);
+  const [intervalDraft, setIntervalDraft] = useState<BackupList["schedule"]["interval"]>("daily");
+  const [scheduledDraft, setScheduledDraft] = useState("14");
+  const [manualDraft, setManualDraft] = useState("14");
+  const [preRestoreDraft, setPreRestoreDraft] = useState("7");
 
   async function load() {
     const listed = await apiFetch<BackupList>("/api/backups");
     setData(listed);
+    setIntervalDraft(listed.schedule.interval);
+    setScheduledDraft(String(listed.schedule.retention.scheduled));
+    setManualDraft(String(listed.schedule.retention.manual));
+    setPreRestoreDraft(String(listed.schedule.retention.pre_restore));
   }
 
   useEffect(() => {
@@ -57,16 +84,48 @@ export function BackupsPanel() {
     const link = document.createElement("a");
     link.href = url;
     link.download = filename || `${id}.json`;
+    document.body.appendChild(link);
     link.click();
-    URL.revokeObjectURL(url);
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  async function saveSchedule() {
+    if (!data) return;
+    const scheduled = parseKeep(scheduledDraft);
+    const manual = parseKeep(manualDraft);
+    const pre_restore = parseKeep(preRestoreDraft);
+    if (scheduled == null || manual == null || pre_restore == null) {
+      setError("Retention must be an integer from 1 to 3650.");
+      return;
+    }
+    const reduced =
+      scheduled < data.schedule.retention.scheduled
+      || manual < data.schedule.retention.manual
+      || pre_restore < data.schedule.retention.pre_restore;
+    if (reduced && !window.confirm("Reduce backup retention? Older backups beyond the new counts will be deleted.")) {
+      return;
+    }
+    setError("");
+    await apiFetch("/api/settings", {
+      method: "PATCH",
+      body: JSON.stringify({
+        backupInterval: intervalDraft,
+        backupRetention: { scheduled, manual, pre_restore },
+        confirmRetention: reduced,
+      }),
+    });
+    await load();
+    setNotice("Backup schedule saved.");
   }
 
   return (
-    <div className="card">
+    <div className="card backups-panel">
       <h2>Backups</h2>
       <p className="muted">
         Encrypted full snapshots. Store <code>OPEN_MCP_HOOK_KEY</code> separately from the backups, for example in a password manager.
         Scheduled and manual backups keep the newest retention count. Pre-reset, pre-delete, and pre-migration backups stay until you delete them.
+        Take an on-demand backup with <code>pnpm run backup</code> or Back up now.
       </p>
       {error && <div className="error-banner">{error}</div>}
       {notice && <div className="success-banner">{notice}</div>}
@@ -77,21 +136,10 @@ export function BackupsPanel() {
       {data?.mirror.warning && <div className="error-banner">{data.mirror.warning}</div>}
       {data && (
         <>
-          <div className="row">
+          <div className="row backups-schedule">
             <label>
               Interval
-              <select
-                value={data.schedule.interval}
-                onChange={(e) => {
-                  const interval = e.target.value as BackupList["schedule"]["interval"];
-                  void apiFetch("/api/settings", {
-                    method: "PATCH",
-                    body: JSON.stringify({ backupInterval: interval }),
-                  })
-                    .then(() => load())
-                    .catch((err) => setError(err instanceof Error ? err.message : "Failed to save interval"));
-                }}
-              >
+              <select value={intervalDraft} onChange={(e) => setIntervalDraft(e.target.value as BackupList["schedule"]["interval"])}>
                 <option value="off">Off</option>
                 <option value="hourly">Hourly</option>
                 <option value="daily">Daily</option>
@@ -99,49 +147,19 @@ export function BackupsPanel() {
             </label>
             <label>
               Keep scheduled
-              <input
-                type="number"
-                min={1}
-                value={data.schedule.retention.scheduled}
-                onChange={(e) => {
-                  const scheduled = Number(e.target.value);
-                  void apiFetch("/api/settings", {
-                    method: "PATCH",
-                    body: JSON.stringify({ backupRetention: { ...data.schedule.retention, scheduled } }),
-                  }).then(() => load());
-                }}
-              />
+              <input inputMode="numeric" value={scheduledDraft} onChange={(e) => setScheduledDraft(e.target.value)} />
             </label>
             <label>
               Keep manual
-              <input
-                type="number"
-                min={1}
-                value={data.schedule.retention.manual}
-                onChange={(e) => {
-                  const manual = Number(e.target.value);
-                  void apiFetch("/api/settings", {
-                    method: "PATCH",
-                    body: JSON.stringify({ backupRetention: { ...data.schedule.retention, manual } }),
-                  }).then(() => load());
-                }}
-              />
+              <input inputMode="numeric" value={manualDraft} onChange={(e) => setManualDraft(e.target.value)} />
             </label>
             <label>
               Keep pre-restore
-              <input
-                type="number"
-                min={1}
-                value={data.schedule.retention.pre_restore}
-                onChange={(e) => {
-                  const pre_restore = Number(e.target.value);
-                  void apiFetch("/api/settings", {
-                    method: "PATCH",
-                    body: JSON.stringify({ backupRetention: { ...data.schedule.retention, pre_restore } }),
-                  }).then(() => load());
-                }}
-              />
+              <input inputMode="numeric" value={preRestoreDraft} onChange={(e) => setPreRestoreDraft(e.target.value)} />
             </label>
+            <button type="button" onClick={() => void saveSchedule().catch((err) => setError(err instanceof Error ? err.message : "Failed to save schedule"))}>
+              Save schedule
+            </button>
           </div>
           <div className="row" style={{ marginTop: 12 }}>
             <button
@@ -179,62 +197,64 @@ export function BackupsPanel() {
               />
             </label>
           </div>
-          <table>
-            <thead>
-              <tr>
-                <th>Time</th>
-                <th>Scope</th>
-                <th>Reason</th>
-                <th>Size</th>
-                <th>Protected</th>
-                <th></th>
-              </tr>
-            </thead>
-            <tbody>
-              {data.backups.map((backup) => (
-                <tr key={backup.id}>
-                  <td>{backup.createdAt}</td>
-                  <td>{backup.scope}</td>
-                  <td>{backup.status === "failed" ? `failed: ${backup.error}` : backup.reason}</td>
-                  <td>{backup.size}</td>
-                  <td>{backup.protected ? "yes" : "no"}</td>
-                  <td>
-                    {backup.status === "ok" && (
-                      <>
-                        <button type="button" className="secondary sm" onClick={() => void download(backup.id, `${backup.id}.json`).catch((err) => setError(err instanceof Error ? err.message : "Download failed"))}>Download</button>
-                        <button
-                          type="button"
-                          className="secondary sm"
-                          onClick={() => {
-                            void apiFetch<{ preview: RestorePreview }>(`/api/backups/${backup.id}/restore?dry_run=1`, { method: "POST", body: "{}" })
-                              .then((result) => setPreview({ id: backup.id, preview: result.preview }))
-                              .catch((err) => setError(err instanceof Error ? err.message : "Preview failed"));
-                          }}
-                        >
-                          Restore
-                        </button>
-                        <button
-                          type="button"
-                          className="secondary sm"
-                          onClick={() => {
-                            const message = backup.protected
-                              ? `Delete protected backup from ${backup.createdAt}? Restore will no longer be able to use this file.`
-                              : `Delete backup from ${backup.createdAt}?`;
-                            if (!window.confirm(message)) return;
-                            void apiFetch(`/api/backups/${backup.id}?confirm=1`, { method: "DELETE" })
-                              .then(() => load())
-                              .catch((err) => setError(err instanceof Error ? err.message : "Delete failed"));
-                          }}
-                        >
-                          Delete
-                        </button>
-                      </>
-                    )}
-                  </td>
+          <div className="backups-table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Time</th>
+                  <th>Scope</th>
+                  <th>Reason</th>
+                  <th>Size</th>
+                  <th>Protected</th>
+                  <th></th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {data.backups.map((backup) => (
+                  <tr key={backup.id}>
+                    <td>{backup.createdAt}</td>
+                    <td>{backup.scope}</td>
+                    <td>{backup.status === "failed" ? `failed: ${backup.error}` : backup.reason}</td>
+                    <td>{backup.size}</td>
+                    <td>{backup.protected ? "yes" : "no"}</td>
+                    <td>
+                      {backup.status === "ok" && (
+                        <>
+                          <button type="button" className="secondary sm" onClick={() => void download(backup.id, `${backup.id}.json`).catch((err) => setError(err instanceof Error ? err.message : "Download failed"))}>Download</button>
+                          <button
+                            type="button"
+                            className="secondary sm"
+                            onClick={() => {
+                              void apiFetch<{ preview: RestorePreview }>(`/api/backups/${backup.id}/restore?dry_run=1`, { method: "POST", body: "{}" })
+                                .then((result) => setPreview({ id: backup.id, preview: result.preview }))
+                                .catch((err) => setError(err instanceof Error ? err.message : "Preview failed"));
+                            }}
+                          >
+                            Restore
+                          </button>
+                          <button
+                            type="button"
+                            className="secondary sm"
+                            onClick={() => {
+                              const message = backup.protected
+                                ? `Delete protected backup from ${backup.createdAt}? Restore will no longer be able to use this file.`
+                                : `Delete backup from ${backup.createdAt}?`;
+                              if (!window.confirm(message)) return;
+                              void apiFetch(`/api/backups/${backup.id}?confirm=1`, { method: "DELETE" })
+                                .then(() => load())
+                                .catch((err) => setError(err instanceof Error ? err.message : "Delete failed"));
+                            }}
+                          >
+                            Delete
+                          </button>
+                        </>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </>
       )}
       {preview && (
@@ -242,6 +262,11 @@ export function BackupsPanel() {
           <h3>Restore preview</h3>
           <p>Path: {preview.preview.path}</p>
           {preview.preview.warning && <p className="muted">{preview.preview.warning}</p>}
+          {preview.preview.restoreBlocked && <p className="error-banner">{preview.preview.restoreBlocked}</p>}
+          <p>Held deliveries: {preview.preview.heldDeliveries ?? 0}</p>
+          <p>Records: {preview.preview.counts?.board_notes ?? 0}</p>
+          <p>Stay revoked: {(preview.preview.stayRevoked ?? []).map((key) => `${key.label || key.id} (${key.prefix})`).join(", ") || "none"}</p>
+          <p>Become active: {(preview.preview.becomeActive ?? []).map((key) => `${key.label || key.id} (${key.prefix})`).join(", ") || "none"}</p>
           {preview.preview.inactiveKeys && (
             <label className="row">
               <input type="checkbox" checked={keepKeysInactive} onChange={(e) => setKeepKeysInactive(e.target.checked)} />
@@ -251,10 +276,11 @@ export function BackupsPanel() {
           <div className="row">
             <button
               type="button"
+              disabled={preview.preview.schemaCompatible === false}
               onClick={() => {
                 void apiFetch(`/api/backups/${preview.id}/restore`, {
                   method: "POST",
-                  body: JSON.stringify({ keepKeysInactive }),
+                  body: JSON.stringify({ confirm: true, keepKeysInactive }),
                 })
                   .then(() => {
                     setPreview(null);
@@ -266,7 +292,17 @@ export function BackupsPanel() {
             >
               Confirm restore
             </button>
-            <button type="button" className="secondary" onClick={() => setPreview(null)}>Cancel</button>
+            <button
+              type="button"
+              className="secondary"
+              onClick={() => {
+                const id = preview.id;
+                setPreview(null);
+                void apiFetch(`/api/backups/${id}/restore-cancel`, { method: "POST", body: "{}" }).catch(() => undefined);
+              }}
+            >
+              Cancel
+            </button>
           </div>
         </div>
       )}

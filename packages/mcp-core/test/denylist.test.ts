@@ -78,6 +78,27 @@ describe("revoked key denylist", () => {
     expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ retried: true });
   });
 
+  it("clears a stale mirror warning after a later successful sync", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omcp-deny-"));
+    const blocked = join(dir, "not-a-mirror-dir");
+    writeFileSync(blocked, "nope");
+    ensureDenylist(dir, [], true);
+    writeFileSync(join(dir, "denylist-mirror-queue.json"), `${JSON.stringify({ pending: true })}\n`);
+    flushMirrorQueue({
+      stateDir: dir,
+      hookKey: "unit-test-secret-encryption-key-2026",
+      mirrorDir: blocked,
+    });
+    expect(denylistMirrorWarning(dir)).toBeTruthy();
+    const mirrorDir = mkdtempSync(join(tmpdir(), "omcp-mirror-ok-"));
+    appendRevocations({
+      stateDir: dir,
+      hookKey: "unit-test-secret-encryption-key-2026",
+      mirrorDir,
+    }, [{ id: "k1", tokenHash: "aaa" }]);
+    expect(denylistMirrorWarning(dir)).toBeNull();
+  });
+
   it("keeps running when a corrupt denylist blocks the mirror flush", () => {
     const dir = mkdtempSync(join(tmpdir(), "omcp-deny-"));
     ensureDenylist(dir, [], true);

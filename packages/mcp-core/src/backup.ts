@@ -1,6 +1,6 @@
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import type { DbClient } from "./db.js";
 import {
   denylistHas,
@@ -16,6 +16,17 @@ import {
   type DenylistFile,
 } from "./denylist.js";
 
+export const BACKUP_REASONS = [
+  "scheduled",
+  "manual",
+  "pre_reset",
+  "pre_delete",
+  "pre_migration",
+  "pre_restore",
+] as const;
+
+export type BackupReasonName = (typeof BACKUP_REASONS)[number];
+
 export interface BackupHeader {
   format: "open-mcp-backup";
   version: 1;
@@ -23,6 +34,8 @@ export interface BackupHeader {
   install_id: string;
   created_at: string;
   reason: string;
+  scope?: "board" | "space";
+  space_id?: string;
   nonce: string;
   tag: string;
   ciphertext: string;
@@ -40,18 +53,27 @@ function deriveKey(hookKey: string): Buffer {
   return Buffer.from(hkdfSync("sha256", hookKey, Buffer.alloc(0), "open-mcp-backup-v1", 32));
 }
 
-function backupAad(header: Pick<BackupHeader, "format" | "version" | "key_id" | "install_id" | "created_at" | "reason">): Buffer {
-  return Buffer.from(JSON.stringify({
+function backupAad(header: Pick<BackupHeader, "format" | "version" | "key_id" | "install_id" | "created_at" | "reason" | "scope" | "space_id">): Buffer {
+  const payload: Record<string, unknown> = {
     format: header.format,
     version: header.version,
     key_id: header.key_id,
     install_id: header.install_id,
     created_at: header.created_at,
     reason: header.reason,
-  }), "utf8");
+  };
+  if (header.scope) payload.scope = header.scope;
+  if (header.space_id) payload.space_id = header.space_id;
+  return Buffer.from(JSON.stringify(payload), "utf8");
 }
 
-export function encryptBackup(snapshot: BackupSnapshot, hookKey: string, reason: string): BackupHeader {
+export function encryptBackup(
+  snapshot: BackupSnapshot,
+  hookKey: string,
+  reason: string,
+  scope: "board" | "space" = "board",
+  spaceId = "",
+): BackupHeader {
   const key = usableHookKey(hookKey);
   const nonce = randomBytes(12);
   const headerBase = {
@@ -61,6 +83,8 @@ export function encryptBackup(snapshot: BackupSnapshot, hookKey: string, reason:
     install_id: snapshot.installId,
     created_at: new Date().toISOString(),
     reason,
+    scope,
+    space_id: spaceId,
   };
   const cipher = createCipheriv("aes-256-gcm", deriveKey(key), nonce);
   cipher.setAAD(backupAad(headerBase));
@@ -112,6 +136,9 @@ async function listTables(db: DbClient): Promise<string[]> {
 
 export async function snapshotDatabase(db: DbClient, stateDir: string): Promise<BackupSnapshot> {
   return db.withTransaction(async (tx) => {
+    if (tx.driver === "postgres") {
+      await tx.query("set transaction isolation level repeatable read");
+    }
     const denylist = readDenylist(stateDir);
     if (!denylist) throw new Error("Revoked-key denylist is missing or unreadable");
     const tables: Record<string, Record<string, unknown>[]> = {};
@@ -135,8 +162,33 @@ export interface WriteBackupResult {
   mirrorError: string;
 }
 
+export function isBackupReason(reason: string): reason is BackupReasonName {
+  return (BACKUP_REASONS as readonly string[]).includes(reason);
+}
+
+export function isIsoTimestamp(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(value)) return false;
+  return Number.isFinite(Date.parse(value));
+}
+
 export function backupFilename(createdAt: string, reason: string): string {
-  return `${createdAt.replace(/[:.]/g, "-")}-${reason}.json`;
+  if (!isIsoTimestamp(createdAt)) throw new Error("Backup created_at must be a valid ISO timestamp.");
+  if (!isBackupReason(reason)) throw new Error("Backup reason is not recognized.");
+  const stamp = createdAt.replace(/[:.]/g, "-");
+  if (!/^[0-9TZ-]+$/.test(stamp)) throw new Error("Backup filename is unsafe.");
+  return `${stamp}-${reason}.json`;
+}
+
+export function resolveBackupPath(backupDir: string, filename: string): string {
+  if (!filename || filename !== filename.trim()) throw new Error("Backup filename is unsafe.");
+  if (filename.includes("/") || filename.includes("\\") || filename.includes(":") || filename.includes("..")) {
+    throw new Error("Backup filename is unsafe.");
+  }
+  if (!/^[A-Za-z0-9._-]+\.json$/.test(filename)) throw new Error("Backup filename is unsafe.");
+  const root = resolve(backupDir);
+  const resolved = resolve(root, filename);
+  if (dirname(resolved) !== root) throw new Error("Backup path is outside the backup directory.");
+  return resolved;
 }
 
 export async function writeBackupDetailed(options: {
@@ -146,19 +198,27 @@ export async function writeBackupDetailed(options: {
   hookKey: string;
   reason: string;
   mirrorDir?: string;
+  scope?: "board" | "space";
+  spaceId?: string;
 }): Promise<WriteBackupResult> {
   const snapshot = await snapshotDatabase(options.db, options.stateDir);
-  const header = encryptBackup(snapshot, options.hookKey, options.reason);
+  const header = encryptBackup(
+    snapshot,
+    options.hookKey,
+    options.reason,
+    options.scope ?? "board",
+    options.spaceId ?? "",
+  );
   mkdirSync(options.backupDir, { recursive: true });
   const filename = backupFilename(header.created_at, options.reason);
-  const file = join(options.backupDir, filename);
+  const file = resolveBackupPath(options.backupDir, filename);
   durableWriteJson(file, header);
   let mirrorCopied = false;
   let mirrorError = "";
   if (options.mirrorDir?.trim()) {
     try {
       mkdirSync(options.mirrorDir, { recursive: true });
-      durableWriteJson(join(options.mirrorDir, filename), header);
+      durableWriteJson(resolveBackupPath(options.mirrorDir, filename), header);
       mirrorCopied = true;
     } catch (err) {
       // Local backup stays. Mirror failure is reported by the caller.
@@ -175,16 +235,50 @@ export async function writeBackup(options: {
   hookKey: string;
   reason: string;
   mirrorDir?: string;
+  scope?: "board" | "space";
+  spaceId?: string;
 }): Promise<string> {
   return (await writeBackupDetailed(options)).path;
 }
 
-export function readBackupFile(path: string): BackupHeader {
-  const parsed = JSON.parse(readFileSync(path, "utf8")) as BackupHeader;
+export function parseBackupHeader(value: unknown): BackupHeader {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("Backup body must be an object.");
+  }
+  const parsed = value as BackupHeader;
   if (parsed.format !== "open-mcp-backup" || parsed.version !== 1) {
     throw new Error("Not an open-mcp backup");
   }
+  if (!isIsoTimestamp(String(parsed.created_at ?? ""))) {
+    throw new Error("Backup created_at must be a valid ISO timestamp.");
+  }
+  if (!isBackupReason(String(parsed.reason ?? ""))) {
+    throw new Error("Backup reason is not recognized.");
+  }
+  if (parsed.scope && parsed.scope !== "board" && parsed.scope !== "space") {
+    throw new Error("Backup scope is not recognized.");
+  }
   return parsed;
+}
+
+export function parseBackupBytes(bytes: Buffer): BackupHeader {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(bytes.toString("utf8"));
+  } catch {
+    throw new Error("Uploaded file is not valid JSON.");
+  }
+  return parseBackupHeader(parsed);
+}
+
+export function readBackupFile(path: string): BackupHeader {
+  return parseBackupHeader(JSON.parse(readFileSync(path, "utf8")));
+}
+
+export interface PreviewKey {
+  id: string;
+  label: string;
+  prefix: string;
 }
 
 export interface RestorePreview {
@@ -192,6 +286,73 @@ export interface RestorePreview {
   warning: string;
   inactiveKeys: boolean;
   revoked: DenylistEntry[];
+  stayRevoked: PreviewKey[];
+  becomeActive: PreviewKey[];
+  heldDeliveries: number;
+  counts: Record<string, number>;
+  schemaCompatible: boolean;
+  restoreBlocked: string;
+}
+
+export function publicRestorePreview(preview: RestorePreview): Omit<RestorePreview, "revoked"> {
+  const { revoked: _revoked, ...safe } = preview;
+  return safe;
+}
+
+const LIVE_RESTORE_BLOCKED =
+  "This backup does not match the current Board schema. Restore it with the CLI rollback path in the server log, not from the live UI.";
+
+async function currentMigrationIds(db: DbClient): Promise<string[]> {
+  try {
+    const res = await db.query<{ id: string }>("select id from open_mcp_migrations order by id");
+    return res.rows.map((row) => row.id);
+  } catch {
+    return [];
+  }
+}
+
+async function schemaCompatibility(db: DbClient, snapshot: BackupSnapshot): Promise<{ schemaCompatible: boolean; restoreBlocked: string }> {
+  const currentMigrations = await currentMigrationIds(db);
+  const backupMigrations = (snapshot.tables.open_mcp_migrations ?? []).map((row) => String(row.id ?? "")).filter(Boolean);
+  const currentTables = await listTables(db);
+  const backupTables = new Set(Object.keys(snapshot.tables));
+  const missingMigration = currentMigrations.some((id) => !backupMigrations.includes(id));
+  const missingTable = currentTables.some((table) => table !== "backup_catalog" && !backupTables.has(table));
+  if (missingMigration || missingTable) {
+    return { schemaCompatible: false, restoreBlocked: LIVE_RESTORE_BLOCKED };
+  }
+  return { schemaCompatible: true, restoreBlocked: "" };
+}
+
+function previewKeys(snapshot: BackupSnapshot, revoked: DenylistEntry[], inactiveKeys: boolean): {
+  stayRevoked: PreviewKey[];
+  becomeActive: PreviewKey[];
+} {
+  const stayRevoked: PreviewKey[] = [];
+  const becomeActive: PreviewKey[] = [];
+  for (const row of snapshot.tables.mcp_keys ?? []) {
+    const key: PreviewKey = {
+      id: String(row.id ?? ""),
+      label: String(row.label ?? ""),
+      prefix: String(row.token_prefix ?? ""),
+    };
+    const listed = revoked.some((entry) => entry.id === key.id || entry.tokenHash === String(row.token_hash ?? ""));
+    if (inactiveKeys || listed || row.status === "revoked") stayRevoked.push(key);
+    else becomeActive.push(key);
+  }
+  return { stayRevoked, becomeActive };
+}
+
+function snapshotCounts(snapshot: BackupSnapshot): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const [table, rows] of Object.entries(snapshot.tables)) {
+    counts[table] = rows.length;
+  }
+  return counts;
+}
+
+function heldDeliveryCount(snapshot: BackupSnapshot): number {
+  return (snapshot.tables.webhook_deliveries ?? []).filter((row) => row.status === "pending" || row.status === "retrying").length;
 }
 
 export async function previewRestore(options: {
@@ -206,13 +367,24 @@ export async function previewRestore(options: {
   const local = readDenylist(options.stateDir);
   const sameInstall = Boolean(local && snapshot.installId && local.installId === snapshot.installId);
   const dbRevoked = await currentRevocations(options.db);
+  const schema = await schemaCompatibility(options.db, snapshot);
   if (sameInstall && local) {
     const revoked = unionDenylist([...local.entries, ...snapshot.denylist.entries, ...dbRevoked]);
     const mirrorDir = options.mirrorDir?.trim() || process.env.OPEN_MCP_BACKUP_MIRROR_DIR?.trim();
     const warning = mirrorDir && !readMirror(mirrorDir, options.hookKey)
       ? "Revocation mirror unavailable. Restore used the local list."
       : "";
-    return { path: "same-install", warning, inactiveKeys: false, revoked };
+    const keys = previewKeys(snapshot, revoked, false);
+    return {
+      path: "same-install",
+      warning,
+      inactiveKeys: false,
+      revoked,
+      ...keys,
+      heldDeliveries: heldDeliveryCount(snapshot),
+      counts: snapshotCounts(snapshot),
+      ...schema,
+    };
   }
   const mirrorDir = options.mirrorDir?.trim() || process.env.OPEN_MCP_BACKUP_MIRROR_DIR?.trim();
   const mirror = mirrorDir ? readMirror(mirrorDir, options.hookKey) : null;
@@ -224,11 +396,17 @@ export async function previewRestore(options: {
     ...backupEntries,
   ]);
   const trusted = Boolean(mirrorDir && mirror);
+  const inactiveKeys = !trusted;
+  const keys = previewKeys(snapshot, revoked, inactiveKeys);
   return {
     path: "disaster",
     warning: trusted ? "" : "No trusted revocation list. Restored keys stay inactive unless confirmed.",
-    inactiveKeys: !trusted,
+    inactiveKeys,
     revoked,
+    ...keys,
+    heldDeliveries: heldDeliveryCount(snapshot),
+    counts: snapshotCounts(snapshot),
+    ...schema,
   };
 }
 
@@ -305,8 +483,12 @@ export async function restoreBackup(options: {
   keepKeysInactive?: boolean;
   revokeAllRestoredKeys?: boolean;
   rollbackPreV2?: boolean;
+  live?: boolean;
 }): Promise<RestorePreview> {
   const preview = await previewRestore(options);
+  if (options.live && !preview.schemaCompatible) {
+    throw new Error(preview.restoreBlocked);
+  }
   if (preview.inactiveKeys && !options.keepKeysInactive && !options.revokeAllRestoredKeys) {
     throw new Error("Disaster restore needs --keep-keys-inactive or --revoke-all-restored-keys");
   }
@@ -445,10 +627,15 @@ export async function prepareDatabase(options: {
 
 export function listBackupFiles(backupDir: string): string[] {
   if (!existsSync(backupDir)) return [];
-  return readdirSync(backupDir)
-    .filter((name) => name.endsWith(".json") && name !== "backup-index.json")
-    .map((name) => join(backupDir, name))
-    .filter((path) => statSync(path).isFile());
+  try {
+    if (!statSync(backupDir).isDirectory()) return [];
+    return readdirSync(backupDir)
+      .filter((name) => name.endsWith(".json") && name !== "backup-index.json")
+      .map((name) => join(backupDir, name))
+      .filter((path) => statSync(path).isFile());
+  } catch {
+    return [];
+  }
 }
 
 export function serverLockPath(stateDir: string): string {

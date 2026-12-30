@@ -11,6 +11,8 @@ test("Setup backups can create a backup and preview restore", async ({ page, bas
   await page.getByRole("button", { name: "Restore" }).first().click();
   await expect(page.getByRole("heading", { name: "Restore preview" })).toBeVisible();
   await expect(page.getByText(/Path:/)).toBeVisible();
+  await expect(page.getByText(/Held deliveries:/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "Save schedule" })).toBeVisible();
   await page.getByRole("button", { name: "Cancel" }).click();
   await expect(page.getByRole("heading", { name: "Restore preview" })).toHaveCount(0);
 });

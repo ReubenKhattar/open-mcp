@@ -65,6 +65,7 @@ describe("backup scheduler and retention", () => {
     await manager.updateSchedule({
       interval: "off",
       retention: { scheduled: 2, manual: 2, pre_restore: 1 },
+      confirmRetention: true,
     });
     for (let i = 0; i < 3; i++) {
       await manager.create("manual");
@@ -94,6 +95,43 @@ describe("backup scheduler and retention", () => {
     expect(ok.some((row) => row.id === protectedMigration.id)).toBe(true);
     await expect(manager.delete(protectedReset.id, false)).rejects.toThrow("Delete protected backup");
     expect((await manager.find(protectedReset.id))?.id).toBe(protectedReset.id);
+  });
+
+  it("does not prune when only the backup interval changes", async () => {
+    const { db, manager } = await openManager();
+    opened.push(db);
+    await manager.updateSchedule({
+      interval: "off",
+      retention: { scheduled: 2, manual: 2, pre_restore: 1 },
+      confirmRetention: true,
+    });
+    await manager.create("manual");
+    await pause();
+    await manager.create("manual");
+    await manager.updateSchedule({ interval: "hourly" });
+    const listed = await manager.list();
+    expect(listed.backups.filter((row) => row.reason === "manual" && row.status === "ok")).toHaveLength(2);
+  });
+
+  it("retries a failed mirror copy after the mirror becomes writable", async () => {
+    const blocked = join(mkdtempSync(join(tmpdir(), "omcp-mirror-retry-")), "not-a-dir");
+    writeFileSync(blocked, "nope");
+    const { db, manager, stateDir } = await openManager(blocked);
+    opened.push(db);
+    const created = await manager.create("manual");
+    expect(created.mirrorWarning.length).toBeGreaterThan(0);
+    const mirrorDir = mkdtempSync(join(tmpdir(), "omcp-mirror-ready-"));
+    const retry = new BackupManager({
+      db,
+      stateDir,
+      backupDir: join(stateDir, "backups"),
+      hookKey: HOOK,
+      mirrorDir,
+    });
+    await retry.retryMirrorCopies();
+    const listed = await retry.list();
+    expect(listed.backups.find((row) => row.id === created.id)?.mirrored).toBe(true);
+    expect(listed.backups.find((row) => row.id === created.id)?.mirrorWarning).toBe("");
   });
 
   it("keeps the local backup and records a mirror warning when the mirror write fails", async () => {

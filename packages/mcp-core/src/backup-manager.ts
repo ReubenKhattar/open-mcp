@@ -1,11 +1,16 @@
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
+import { stat } from "node:fs/promises";
 import {
   backupFilename,
+  decryptBackup,
   listBackupFiles,
+  parseBackupBytes,
   previewRestore,
+  publicRestorePreview,
   readBackupFile,
+  resolveBackupPath,
   restoreBackup,
   writeBackupDetailed,
   type RestorePreview,
@@ -16,16 +21,9 @@ import type { McpToolModule } from "./types.js";
 
 export const BACKUP_UPLOAD_MAX_BYTES = 20 * 1024 * 1024;
 export const PROTECTED_BACKUP_REASONS = ["pre_reset", "pre_delete", "pre_migration"] as const;
-export const BACKUP_REASONS = [
-  "scheduled",
-  "manual",
-  "pre_reset",
-  "pre_delete",
-  "pre_migration",
-  "pre_restore",
-] as const;
+export { BACKUP_REASONS } from "./backup.js";
 
-export type BackupReason = (typeof BACKUP_REASONS)[number];
+export type BackupReason = "scheduled" | "manual" | "pre_reset" | "pre_delete" | "pre_migration" | "pre_restore";
 export type BackupInterval = "off" | "hourly" | "daily";
 
 export interface BackupRetention {
@@ -47,10 +45,12 @@ export interface BackupRecord {
   spaceId: string;
   size: number;
   protected: boolean;
+  awaitingRestore: boolean;
   status: "ok" | "failed";
   error: string;
   mirrorWarning: string;
   filename: string;
+  mirrored: boolean;
 }
 
 export interface BackupListPayload {
@@ -71,6 +71,7 @@ interface CatalogRow {
   status: string;
   byte_size: number | string;
   protected: boolean | string | number;
+  awaiting_restore?: boolean | string | number;
   created_at: string | Date;
   error: string;
 }
@@ -85,6 +86,8 @@ const INTERVAL_MS: Record<Exclude<BackupInterval, "off">, number> = {
   daily: 24 * 60 * 60 * 1000,
 };
 
+const MIRROR_TIMEOUT_MS = 1500;
+
 export function isProtectedReason(reason: string): boolean {
   return (PROTECTED_BACKUP_REASONS as readonly string[]).includes(reason);
 }
@@ -93,10 +96,12 @@ export function backupIdFromFilename(filename: string): string {
   return filename.replace(/\.json$/i, "");
 }
 
-function clampKeep(value: unknown, fallback: number): number {
-  const parsed = Number(value);
-  if (!Number.isFinite(parsed)) return fallback;
-  return Math.min(3650, Math.max(1, Math.floor(parsed)));
+function parseKeep(value: unknown): number {
+  const parsed = typeof value === "number" ? value : Number(String(value ?? "").trim());
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 3650) {
+    throw new Error("Retention must be an integer from 1 to 3650.");
+  }
+  return parsed;
 }
 
 function asIso(value: string | Date): string {
@@ -105,12 +110,32 @@ function asIso(value: string | Date): string {
   return Number.isFinite(parsed) ? new Date(parsed).toISOString() : String(value);
 }
 
-function asBool(value: boolean | string | number): boolean {
+function asBool(value: boolean | string | number | undefined): boolean {
   return value === true || value === "t" || value === "true" || value === 1 || value === "1";
+}
+
+async function pathExists(path: string, timeoutMs = MIRROR_TIMEOUT_MS): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      stat(path),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("timeout")), timeoutMs);
+      }),
+    ]);
+    return true;
+  } catch (err) {
+    if (err instanceof Error && err.message === "timeout") throw err;
+    return false;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 export class BackupManager {
   private running = false;
+  private chain: Promise<unknown> = Promise.resolve();
+  private heldIds = new Set<string>();
 
   constructor(
     private readonly options: {
@@ -121,6 +146,12 @@ export class BackupManager {
       mirrorDir?: string;
     },
   ) {}
+
+  private withLock<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.chain.then(fn, fn);
+    this.chain = run.then(() => undefined, () => undefined);
+    return run;
+  }
 
   private hookKeyReady(): boolean {
     try {
@@ -133,6 +164,43 @@ export class BackupManager {
 
   private mirrorDir(): string {
     return this.options.mirrorDir?.trim() || "";
+  }
+
+  private mirrorQueuePath(): string {
+    return join(this.options.stateDir, "backup-mirror-queue.json");
+  }
+
+  private readMirrorQueue(): string[] {
+    const path = this.mirrorQueuePath();
+    if (!existsSync(path)) return [];
+    try {
+      const parsed = JSON.parse(readFileSync(path, "utf8")) as { files?: string[] };
+      return Array.isArray(parsed.files) ? parsed.files : [];
+    } catch {
+      return [];
+    }
+  }
+
+  private writeMirrorQueue(files: string[]): void {
+    durableWriteJson(this.mirrorQueuePath(), { files, at: new Date().toISOString() });
+  }
+
+  async retryMirrorCopies(): Promise<void> {
+    const mirrorDir = this.mirrorDir();
+    if (!mirrorDir) return;
+    const pending = this.readMirrorQueue();
+    const left: string[] = [];
+    for (const filename of pending) {
+      try {
+        const source = resolveBackupPath(this.options.backupDir, filename);
+        if (!existsSync(source)) continue;
+        mkdirSync(mirrorDir, { recursive: true });
+        durableWriteJson(resolveBackupPath(mirrorDir, filename), JSON.parse(readFileSync(source, "utf8")));
+      } catch {
+        left.push(filename);
+      }
+    }
+    this.writeMirrorQueue(left);
   }
 
   async readSchedule(): Promise<BackupSchedule> {
@@ -151,9 +219,9 @@ export class BackupManager {
         if (row.key === "backup_retention") {
           try {
             const parsed = JSON.parse(row.value) as Partial<BackupRetention>;
-            schedule.retention.scheduled = clampKeep(parsed.scheduled, 14);
-            schedule.retention.manual = clampKeep(parsed.manual, 14);
-            schedule.retention.pre_restore = clampKeep(parsed.pre_restore, 7);
+            if (parsed.scheduled !== undefined) schedule.retention.scheduled = parseKeep(parsed.scheduled);
+            if (parsed.manual !== undefined) schedule.retention.manual = parseKeep(parsed.manual);
+            if (parsed.pre_restore !== undefined) schedule.retention.pre_restore = parseKeep(parsed.pre_restore);
           } catch {
             // Keep defaults when the stored JSON is unreadable.
           }
@@ -165,18 +233,29 @@ export class BackupManager {
     return schedule;
   }
 
-  async updateSchedule(patch: Partial<BackupSchedule> & { retention?: Partial<BackupRetention> }): Promise<BackupSchedule> {
+  async updateSchedule(patch: Partial<BackupSchedule> & { retention?: Partial<BackupRetention>; confirmRetention?: boolean }): Promise<BackupSchedule> {
     const current = await this.readSchedule();
     const next: BackupSchedule = {
       interval: patch.interval ?? current.interval,
       retention: {
-        scheduled: clampKeep(patch.retention?.scheduled ?? current.retention.scheduled, current.retention.scheduled),
-        manual: clampKeep(patch.retention?.manual ?? current.retention.manual, current.retention.manual),
-        pre_restore: clampKeep(patch.retention?.pre_restore ?? current.retention.pre_restore, current.retention.pre_restore),
+        scheduled: patch.retention?.scheduled !== undefined ? parseKeep(patch.retention.scheduled) : current.retention.scheduled,
+        manual: patch.retention?.manual !== undefined ? parseKeep(patch.retention.manual) : current.retention.manual,
+        pre_restore: patch.retention?.pre_restore !== undefined ? parseKeep(patch.retention.pre_restore) : current.retention.pre_restore,
       },
     };
     if (next.interval !== "off" && next.interval !== "hourly" && next.interval !== "daily") {
       throw new Error("Backup interval must be off, hourly, or daily.");
+    }
+    const retentionChanged =
+      next.retention.scheduled !== current.retention.scheduled
+      || next.retention.manual !== current.retention.manual
+      || next.retention.pre_restore !== current.retention.pre_restore;
+    const retentionReduced =
+      next.retention.scheduled < current.retention.scheduled
+      || next.retention.manual < current.retention.manual
+      || next.retention.pre_restore < current.retention.pre_restore;
+    if (retentionReduced && !patch.confirmRetention) {
+      throw new Error("Confirm before reducing backup retention.");
     }
     const rows: [string, string][] = [
       ["backup_interval", next.interval],
@@ -190,12 +269,13 @@ export class BackupManager {
         [key, value],
       );
     }
-    await this.applyRetention();
+    if (retentionChanged) await this.applyRetention();
     return next;
   }
 
-  private rowToRecord(row: CatalogRow): BackupRecord {
+  private async rowToRecord(row: CatalogRow): Promise<BackupRecord> {
     const filename = row.file_name;
+    const mirror = await this.mirrorState(filename, row.status);
     return {
       id: row.id,
       createdAt: asIso(row.created_at),
@@ -204,18 +284,26 @@ export class BackupManager {
       spaceId: row.space_id,
       size: Number(row.byte_size) || 0,
       protected: asBool(row.protected) || isProtectedReason(row.reason),
+      awaitingRestore: asBool(row.awaiting_restore),
       status: row.status === "failed" ? "failed" : "ok",
       error: row.error ?? "",
-      mirrorWarning: this.mirrorWarningFor(filename, row.status),
+      mirrorWarning: mirror.warning,
       filename,
+      mirrored: mirror.mirrored,
     };
   }
 
-  private mirrorWarningFor(filename: string, status: string): string {
+  private async mirrorState(filename: string, status: string): Promise<{ warning: string; mirrored: boolean }> {
     const mirrorDir = this.mirrorDir();
-    if (!mirrorDir || status === "failed" || !filename) return "";
-    if (existsSync(join(mirrorDir, filename))) return "";
-    return "Backup mirror copy is missing.";
+    if (!mirrorDir || status === "failed" || !filename) return { warning: "", mirrored: false };
+    try {
+      const mirrored = await pathExists(resolveBackupPath(mirrorDir, filename));
+      return mirrored
+        ? { warning: "", mirrored: true }
+        : { warning: "Backup mirror copy is missing.", mirrored: false };
+    } catch {
+      return { warning: "Backup mirror timed out.", mirrored: false };
+    }
   }
 
   private async upsertCatalog(record: {
@@ -228,11 +316,12 @@ export class BackupManager {
     size: number;
     createdAt: string;
     error: string;
+    awaitingRestore?: boolean;
   }): Promise<void> {
     await this.options.db.query(
       `insert into backup_catalog
-        (id, file_name, scope, space_id, reason, status, byte_size, protected, created_at, error)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+        (id, file_name, scope, space_id, reason, status, byte_size, protected, awaiting_restore, created_at, error)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
        on conflict (id) do update set
          file_name = excluded.file_name,
          scope = excluded.scope,
@@ -241,6 +330,7 @@ export class BackupManager {
          status = excluded.status,
          byte_size = excluded.byte_size,
          protected = excluded.protected,
+         awaiting_restore = excluded.awaiting_restore,
          created_at = excluded.created_at,
          error = excluded.error`,
       [
@@ -252,34 +342,47 @@ export class BackupManager {
         record.status,
         record.size,
         isProtectedReason(record.reason),
+        Boolean(record.awaitingRestore),
         record.createdAt,
         record.error,
       ],
     );
   }
 
+  private async existingCatalog(id: string): Promise<CatalogRow | undefined> {
+    const rows = await this.options.db.query<CatalogRow>("select * from backup_catalog where id = $1", [id]);
+    return rows.rows[0];
+  }
+
   private async syncFromDisk(): Promise<void> {
     mkdirSync(this.options.backupDir, { recursive: true });
+    await this.retryMirrorCopies();
     const live = new Set<string>();
-    for (const path of listBackupFiles(this.options.backupDir)) {
-      try {
-        const header = readBackupFile(path);
-        const filename = basename(path);
-        const id = backupIdFromFilename(filename);
-        live.add(id);
-        await this.upsertCatalog({
-          id,
-          filename,
-          scope: "board",
-          spaceId: "",
-          reason: header.reason,
-          status: "ok",
-          size: statSync(path).size,
-          createdAt: header.created_at,
-          error: "",
-        });
-      } catch {
-        // Skip files that are not backups.
+    const dirs = [this.options.backupDir, this.mirrorDir()].filter(Boolean);
+    for (const dir of dirs) {
+      for (const path of listBackupFiles(dir)) {
+        try {
+          const header = readBackupFile(path);
+          const filename = basename(path);
+          resolveBackupPath(dir, filename);
+          const id = backupIdFromFilename(filename);
+          live.add(id);
+          const existing = await this.existingCatalog(id);
+          await this.upsertCatalog({
+            id,
+            filename,
+            scope: header.scope === "space" ? "space" : (existing?.scope === "space" ? "space" : "board"),
+            spaceId: header.space_id || existing?.space_id || "",
+            reason: header.reason,
+            status: "ok",
+            size: statSync(path).size,
+            createdAt: header.created_at,
+            error: "",
+            awaitingRestore: asBool(existing?.awaiting_restore),
+          });
+        } catch {
+          // Skip files that are not backups.
+        }
       }
     }
     const rows = await this.options.db.query<CatalogRow>("select * from backup_catalog");
@@ -296,14 +399,17 @@ export class BackupManager {
     const rows = await this.options.db.query<CatalogRow>(
       "select * from backup_catalog order by created_at desc",
     );
-    const backups = rows.rows.map((row) => this.rowToRecord(row));
+    const backups = [];
+    for (const row of rows.rows) backups.push(await this.rowToRecord(row));
+    const latestOk = backups.find((row) => row.status === "ok");
     const failed = backups.find((row) => row.status === "failed");
+    const showFailure = Boolean(failed && (!latestOk || failed.createdAt > latestOk.createdAt));
     const schedule = await this.readSchedule();
     const mirrorWarning = backups.find((row) => row.mirrorWarning)?.mirrorWarning || "";
     return {
       backups,
       schedule,
-      lastFailure: failed ? { at: failed.createdAt, error: failed.error } : null,
+      lastFailure: showFailure && failed ? { at: failed.createdAt, error: failed.error } : null,
       mirror: {
         configured: Boolean(this.mirrorDir()),
         warning: mirrorWarning,
@@ -327,6 +433,11 @@ export class BackupManager {
       createdAt,
       error,
     });
+    await this.options.db.query(
+      `insert into board_settings (key, value, updated_at) values ('backup_last_scheduled_attempt', $1, now())
+       on conflict (key) do update set value = excluded.value, updated_at = now()`,
+      [createdAt],
+    );
     return {
       id,
       createdAt,
@@ -335,54 +446,68 @@ export class BackupManager {
       spaceId: "",
       size: 0,
       protected: isProtectedReason(reason),
+      awaitingRestore: false,
       status: "failed",
       error,
       mirrorWarning: "",
       filename: "",
+      mirrored: false,
     };
   }
 
+  private async clearFailures(): Promise<void> {
+    await this.options.db.query("delete from backup_catalog where status = 'failed'");
+  }
+
   async create(reason: BackupReason = "manual", scope: "board" | "space" = "board", spaceId = ""): Promise<BackupRecord> {
-    try {
-      const written = await writeBackupDetailed({
-        db: this.options.db,
-        stateDir: this.options.stateDir,
-        backupDir: this.options.backupDir,
-        hookKey: usableHookKey(this.options.hookKey),
-        reason,
-        mirrorDir: this.mirrorDir() || undefined,
-      });
-      const header = readBackupFile(written.path);
-      await this.upsertCatalog({
-        id: backupIdFromFilename(written.filename),
-        filename: written.filename,
-        scope,
-        spaceId,
-        reason,
-        status: "ok",
-        size: statSync(written.path).size,
-        createdAt: header.created_at,
-        error: "",
-      });
-      await this.applyRetention();
-      const listed = await this.list();
-      const record = listed.backups.find((row) => row.id === backupIdFromFilename(written.filename));
-      if (!record) throw new Error("Backup was written but is missing from the catalog.");
-      if (written.mirrorError) {
-        record.mirrorWarning = `Backup mirror failed: ${written.mirrorError}`;
+    return this.withLock(async () => {
+      try {
+        const written = await writeBackupDetailed({
+          db: this.options.db,
+          stateDir: this.options.stateDir,
+          backupDir: this.options.backupDir,
+          hookKey: usableHookKey(this.options.hookKey),
+          reason,
+          mirrorDir: this.mirrorDir() || undefined,
+          scope,
+          spaceId,
+        });
+        if (written.mirrorError) {
+          this.writeMirrorQueue([...new Set([...this.readMirrorQueue(), written.filename])]);
+        }
+        const header = readBackupFile(written.path);
+        await this.upsertCatalog({
+          id: backupIdFromFilename(written.filename),
+          filename: written.filename,
+          scope,
+          spaceId,
+          reason,
+          status: "ok",
+          size: statSync(written.path).size,
+          createdAt: header.created_at,
+          error: "",
+        });
+        await this.clearFailures();
+        await this.applyRetentionUnlocked();
+        const listed = await this.list();
+        const record = listed.backups.find((row) => row.id === backupIdFromFilename(written.filename));
+        if (!record) throw new Error("Backup was written but is missing from the catalog.");
+        if (written.mirrorError) {
+          record.mirrorWarning = `Backup mirror failed: ${written.mirrorError}`;
+        }
+        return record;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        await this.recordFailure(reason, message);
+        throw err;
       }
-      return record;
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      await this.recordFailure(reason, message);
-      throw err;
-    }
+    });
   }
 
   async find(id: string): Promise<BackupRecord | undefined> {
     await this.syncFromDisk();
-    const rows = await this.options.db.query<CatalogRow>("select * from backup_catalog where id = $1", [id]);
-    return rows.rows[0] ? this.rowToRecord(rows.rows[0]) : undefined;
+    const row = await this.existingCatalog(id);
+    return row ? this.rowToRecord(row) : undefined;
   }
 
   async filePath(id: string): Promise<string> {
@@ -390,12 +515,21 @@ export class BackupManager {
     if (!record || record.status !== "ok" || !record.filename) {
       throw new Error("Backup not found");
     }
-    const path = join(this.options.backupDir, record.filename);
-    if (!existsSync(path)) throw new Error("Backup not found");
-    return path;
+    const local = resolveBackupPath(this.options.backupDir, record.filename);
+    if (existsSync(local)) return local;
+    const mirrorDir = this.mirrorDir();
+    if (mirrorDir) {
+      const mirrored = resolveBackupPath(mirrorDir, record.filename);
+      if (existsSync(mirrored)) {
+        mkdirSync(this.options.backupDir, { recursive: true });
+        durableWriteJson(local, JSON.parse(readFileSync(mirrored, "utf8")));
+        return local;
+      }
+    }
+    throw new Error("Backup not found");
   }
 
-  async preview(id: string): Promise<RestorePreview & { backupId: string }> {
+  async preview(id: string): Promise<Omit<RestorePreview, "revoked"> & { backupId: string }> {
     const preview = await previewRestore({
       db: this.options.db,
       stateDir: this.options.stateDir,
@@ -403,104 +537,151 @@ export class BackupManager {
       hookKey: usableHookKey(this.options.hookKey),
       mirrorDir: this.mirrorDir() || undefined,
     });
-    return { ...preview, backupId: id };
+    return { ...publicRestorePreview(preview), backupId: id };
   }
 
   async restore(id: string, options: {
     dryRun?: boolean;
+    confirm?: boolean;
     keepKeysInactive?: boolean;
     revokeAllRestoredKeys?: boolean;
-  } = {}): Promise<{ preview: RestorePreview & { backupId: string }; restored: boolean }> {
-    const preview = await this.preview(id);
-    if (options.dryRun) return { preview, restored: false };
-    if (preview.inactiveKeys && !options.keepKeysInactive && !options.revokeAllRestoredKeys) {
-      throw new Error("Disaster restore needs keepKeysInactive or revokeAllRestoredKeys");
-    }
-    await restoreBackup({
-      db: this.options.db,
-      stateDir: this.options.stateDir,
-      backupPath: await this.filePath(id),
-      backupDir: this.options.backupDir,
-      hookKey: usableHookKey(this.options.hookKey),
-      mirrorDir: this.mirrorDir() || undefined,
-      keepKeysInactive: options.keepKeysInactive,
-      revokeAllRestoredKeys: options.revokeAllRestoredKeys,
+  } = {}): Promise<{ preview: Omit<RestorePreview, "revoked"> & { backupId: string }; restored: boolean }> {
+    return this.withLock(async () => {
+      const preview = await this.preview(id);
+      if (options.dryRun) {
+        this.heldIds.add(id);
+        await this.options.db.query("update backup_catalog set awaiting_restore = true where id = $1", [id]);
+        return { preview, restored: false };
+      }
+      if (!options.confirm) {
+        throw new Error("Restore requires confirm=true.");
+      }
+      if (!preview.schemaCompatible) {
+        throw new Error(preview.restoreBlocked);
+      }
+      if (preview.inactiveKeys && !options.keepKeysInactive && !options.revokeAllRestoredKeys) {
+        throw new Error("Disaster restore needs keepKeysInactive or revokeAllRestoredKeys");
+      }
+      this.heldIds.add(id);
+      try {
+        await restoreBackup({
+          db: this.options.db,
+          stateDir: this.options.stateDir,
+          backupPath: await this.filePath(id),
+          backupDir: this.options.backupDir,
+          hookKey: usableHookKey(this.options.hookKey),
+          mirrorDir: this.mirrorDir() || undefined,
+          keepKeysInactive: options.keepKeysInactive,
+          revokeAllRestoredKeys: options.revokeAllRestoredKeys,
+          live: true,
+        });
+      } finally {
+        this.heldIds.delete(id);
+        await this.options.db.query("update backup_catalog set awaiting_restore = false where id = $1", [id]).catch(() => undefined);
+      }
+      await this.list();
+      await this.applyRetentionUnlocked(id);
+      return { preview, restored: true };
     });
-    await this.list();
-    await this.applyRetention();
-    return { preview, restored: true };
+  }
+
+  async cancelPreview(id: string): Promise<void> {
+    this.heldIds.delete(id);
+    await this.options.db.query("update backup_catalog set awaiting_restore = false where id = $1", [id]);
   }
 
   async delete(id: string, confirmProtected = false): Promise<void> {
+    return this.withLock(() => this.deleteUnlocked(id, confirmProtected));
+  }
+
+  private async deleteUnlocked(id: string, confirmProtected = false): Promise<void> {
     const record = await this.find(id);
     if (!record) throw new Error("Backup not found");
     if (record.protected && !confirmProtected) {
       throw new Error(`Delete protected backup from ${record.createdAt}? Restore will no longer be able to use this file.`);
     }
     if (record.filename) {
-      const path = join(this.options.backupDir, record.filename);
+      const path = resolveBackupPath(this.options.backupDir, record.filename);
       if (existsSync(path)) unlinkSync(path);
       const mirrorDir = this.mirrorDir();
       if (mirrorDir) {
-        const mirrored = join(mirrorDir, record.filename);
-        if (existsSync(mirrored)) {
-          try {
-            unlinkSync(mirrored);
-          } catch {
-            // Local delete still succeeds if the mirror copy cannot be removed.
-          }
+        try {
+          const mirrored = resolveBackupPath(mirrorDir, record.filename);
+          if (existsSync(mirrored)) unlinkSync(mirrored);
+        } catch {
+          // Local delete still succeeds if the mirror copy cannot be removed.
         }
       }
     }
     await this.options.db.query("delete from backup_catalog where id = $1", [id]);
   }
 
-  async upload(bytes: Buffer): Promise<{ backup: BackupRecord; preview: RestorePreview & { backupId: string; previewId: string } }> {
-    if (bytes.length > BACKUP_UPLOAD_MAX_BYTES) {
-      throw new Error(`Backup upload exceeds the ${BACKUP_UPLOAD_MAX_BYTES} byte limit.`);
-    }
-    try {
-      JSON.parse(bytes.toString("utf8"));
-    } catch {
-      throw new Error("Uploaded file is not valid JSON.");
-    }
-    mkdirSync(this.options.backupDir, { recursive: true });
-    const tempName = `upload-${Date.now()}-${randomBytes(3).toString("hex")}.json`;
-    const tempPath = join(this.options.backupDir, tempName);
-    writeFileSync(tempPath, bytes);
-    try {
-      const header = readBackupFile(tempPath);
-      const filename = backupFilename(header.created_at, header.reason || "manual");
-      const dest = join(this.options.backupDir, filename);
-      const createdHere = !existsSync(dest);
-      if (createdHere) durableWriteJson(dest, header);
-      unlinkSync(tempPath);
+  async upload(bytes: Buffer): Promise<{ backup: BackupRecord; preview: Omit<RestorePreview, "revoked"> & { backupId: string; previewId: string } }> {
+    return this.withLock(async () => {
+      if (bytes.length > BACKUP_UPLOAD_MAX_BYTES) {
+        throw new Error(`Backup upload exceeds the ${BACKUP_UPLOAD_MAX_BYTES} byte limit.`);
+      }
+      const header = parseBackupBytes(bytes);
+      decryptBackup(header, usableHookKey(this.options.hookKey));
+      const filename = backupFilename(header.created_at, header.reason);
+      mkdirSync(this.options.backupDir, { recursive: true });
+      const dest = resolveBackupPath(this.options.backupDir, filename);
+      const tempName = `upload-${Date.now()}-${randomBytes(3).toString("hex")}.json`;
+      const tempPath = resolveBackupPath(this.options.backupDir, tempName);
+      writeFileSync(tempPath, bytes, { mode: 0o600 });
       try {
-        await previewRestore({
+        chmodSync(tempPath, 0o600);
+      } catch {
+        // Windows may ignore POSIX modes.
+      }
+      try {
+        if (existsSync(dest)) {
+          const existing = readFileSync(dest);
+          if (!existing.equals(bytes) && existing.toString("utf8").trim() !== bytes.toString("utf8").trim()) {
+            throw new Error("A different backup already uses this filename.");
+          }
+        } else {
+          durableWriteJson(dest, header);
+        }
+        const preview = await previewRestore({
           db: this.options.db,
           stateDir: this.options.stateDir,
           backupPath: dest,
           hookKey: usableHookKey(this.options.hookKey),
           mirrorDir: this.mirrorDir() || undefined,
         });
-      } catch (err) {
-        if (createdHere && existsSync(dest)) unlinkSync(dest);
-        throw err;
+        const id = backupIdFromFilename(filename);
+        await this.upsertCatalog({
+          id,
+          filename,
+          scope: header.scope === "space" ? "space" : "board",
+          spaceId: header.space_id || "",
+          reason: header.reason,
+          status: "ok",
+          size: statSync(dest).size,
+          createdAt: header.created_at,
+          error: "",
+          awaitingRestore: true,
+        });
+        this.heldIds.add(id);
+        const listed = await this.list();
+        const backup = listed.backups.find((row) => row.id === id);
+        if (!backup) throw new Error("Uploaded backup could not be stored.");
+        return { backup, preview: { ...publicRestorePreview(preview), backupId: id, previewId: id } };
+      } finally {
+        if (existsSync(tempPath)) unlinkSync(tempPath);
       }
-      const listed = await this.list();
-      const backup = listed.backups.find((row) => row.filename === filename);
-      if (!backup) throw new Error("Uploaded backup could not be stored.");
-      const preview = await this.preview(backup.id);
-      return { backup, preview: { ...preview, previewId: backup.id } };
-    } catch (err) {
-      if (existsSync(tempPath)) unlinkSync(tempPath);
-      throw err;
-    }
+    });
   }
 
   async applyRetention(): Promise<string[]> {
+    return this.withLock(() => this.applyRetentionUnlocked());
+  }
+
+  private async applyRetentionUnlocked(keepId?: string): Promise<string[]> {
     const schedule = await this.readSchedule();
     await this.syncFromDisk();
+    await this.options.db.query("delete from backup_catalog where status = 'failed' and created_at < now() - interval '7 days'");
     const rows = await this.options.db.query<CatalogRow>("select * from backup_catalog");
     const removed: string[] = [];
     const keepByReason: Record<string, number | "protected"> = {
@@ -514,6 +695,7 @@ export class BackupManager {
     const groups = new Map<string, CatalogRow[]>();
     for (const row of rows.rows) {
       if (row.status !== "ok") continue;
+      if (asBool(row.awaiting_restore) || this.heldIds.has(row.id) || row.id === keepId) continue;
       const key = `${row.scope}\0${row.space_id}\0${row.reason}`;
       const list = groups.get(key) ?? [];
       list.push(row);
@@ -525,23 +707,42 @@ export class BackupManager {
       if (keep === "protected" || keep === undefined) continue;
       const ordered = [...group].sort((a, b) => asIso(b.created_at).localeCompare(asIso(a.created_at)));
       for (const extra of ordered.slice(keep)) {
-        await this.delete(extra.id, true);
+        await this.deleteUnlocked(extra.id, true);
         removed.push(extra.id);
       }
     }
     return removed;
   }
 
+  private async lastScheduledAttempt(): Promise<number> {
+    try {
+      const res = await this.options.db.query<{ value: string }>(
+        "select value from board_settings where key = 'backup_last_scheduled_attempt'",
+      );
+      const parsed = Date.parse(res.rows[0]?.value ?? "");
+      return Number.isFinite(parsed) ? parsed : 0;
+    } catch {
+      return 0;
+    }
+  }
+
   async runScheduledIfDue(now = Date.now()): Promise<BackupRecord | null> {
     if (this.running) return null;
     const schedule = await this.readSchedule();
     if (schedule.interval === "off") return null;
+    const dueAfter = INTERVAL_MS[schedule.interval];
+    const lastAttempt = await this.lastScheduledAttempt();
+    if (lastAttempt && now - lastAttempt < dueAfter) return null;
     const listed = await this.list();
     const last = listed.backups.find((row) => row.reason === "scheduled" && row.status === "ok");
-    const dueAfter = INTERVAL_MS[schedule.interval];
-    if (last && now - Date.parse(last.createdAt) < dueAfter) return null;
+    if (!lastAttempt && last && now - Date.parse(last.createdAt) < dueAfter) return null;
     this.running = true;
     try {
+      await this.options.db.query(
+        `insert into board_settings (key, value, updated_at) values ('backup_last_scheduled_attempt', $1, now())
+         on conflict (key) do update set value = excluded.value, updated_at = now()`,
+        [new Date(now).toISOString()],
+      );
       return await this.create("scheduled");
     } catch {
       return null;
@@ -579,12 +780,13 @@ export function createBackupToolModule(manager: BackupManager): McpToolModule {
       },
       {
         name: "restore_backup",
-        description: "Restore an encrypted Board backup. Destructive. Admin token only. Pass dry_run to preview.",
+        description: "Restore an encrypted Board backup. Destructive. Admin token only. Pass dry_run to preview. Live restore refuses older schemas; use CLI rollback for those files.",
         inputSchema: {
           type: "object" as const,
           properties: {
             id: { type: "string" },
             dry_run: { type: "boolean" },
+            confirm: { type: "boolean" },
             keep_keys_inactive: { type: "boolean" },
             revoke_all_restored_keys: { type: "boolean" },
           },
@@ -597,6 +799,7 @@ export function createBackupToolModule(manager: BackupManager): McpToolModule {
           if (!id) throw new Error("id is required");
           const result = await manager.restore(id, {
             dryRun: Boolean(args.dry_run),
+            confirm: Boolean(args.confirm),
             keepKeysInactive: Boolean(args.keep_keys_inactive),
             revokeAllRestoredKeys: Boolean(args.revoke_all_restored_keys),
           });

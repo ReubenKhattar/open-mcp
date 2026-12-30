@@ -75,7 +75,7 @@ Groups remain available for shared queues:
 - `open_daily_note` — open or create a `YYYY-MM-DD` daily log note.
 - `delete_note` / `restore_note` — soft-delete to trash and restore if needed.
 - `export_board` / `import_board` — full JSON board backup and idempotent restore.
-- `list_backups` / `create_backup` / `restore_backup` / `delete_backup` — admin-only encrypted backups. These tools require `ADMIN_TOKEN`. An `omcp_` key cannot list or restore backups.
+- `list_backups` / `create_backup` / `restore_backup` / `delete_backup` — admin-only encrypted backups. These tools require `ADMIN_TOKEN`. An `omcp_` key cannot list or restore backups. Operators can also run `pnpm run backup` for an on-demand encrypted snapshot.
 - `create_project` / `update_project` / `archive_project` — project registry.
 
 ## Connecting a local agent runtime

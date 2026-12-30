@@ -15,6 +15,7 @@
   "scripts": {
     "setup": "node scripts/setup.mjs",
     "restore": "node scripts/restore.mjs",
+    "backup": "node scripts/backup.mjs",
     "dev": "pnpm --filter @open-mcp/server dev",
     "build": "pnpm -r --workspace-concurrency=1 build",
     "typecheck": "pnpm -r typecheck",
