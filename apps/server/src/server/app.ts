@@ -37,6 +37,7 @@ import {
 import { AdminAuthLimiter, adminClientIp, socketRemoteAddress } from "./admin-rate-limit.js";
 import { loadConfig, type ServerConfig } from "./config.js";
 import { ChangeBus } from "./events.js";
+import { DEFAULT_SPACE_ID, DEFAULT_SPACE_NAME, resetBoardSpace } from "./board-reset.js";
 import { ensureFirstRunState, readFirstRunState, updateFirstRunState } from "./first-run.js";
 import {
   allowedOriginForHost,
@@ -907,6 +908,55 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       notesStore.listMembers(),
     ]);
     return c.json({ notes, projects, groups, members });
+  });
+
+  app.post("/api/board/reset", async (c) => {
+    try {
+      const body = (await c.req.json().catch(() => ({}))) as { scope?: string; confirm?: string };
+      const scope = body.scope === "board" ? "board" : "space";
+      const spaceHeader = c.req.header("x-open-mcp-space")?.trim() ?? "";
+      if (scope === "space" && !spaceHeader) {
+        return c.json({ error: "Space required.", code: "space_required" }, 400);
+      }
+      const spaceId = spaceHeader || DEFAULT_SPACE_ID;
+      if (scope === "space" && spaceId !== DEFAULT_SPACE_ID && spaceId !== "default") {
+        return c.json({ error: "Unknown Space.", code: "space_not_found" }, 404);
+      }
+      const expected = scope === "board" ? "RESET" : DEFAULT_SPACE_NAME;
+      if (String(body.confirm ?? "") !== expected) {
+        return c.json({ error: `Type ${expected} to confirm the reset.`, code: "confirm_required" }, 400);
+      }
+      const result = await resetBoardSpace({
+        db,
+        notesStore,
+        stateDir,
+        hookKey: config.hookSecret,
+        spaceId: DEFAULT_SPACE_ID,
+        ownerName: process.env.OPEN_MCP_OWNER_NAME?.trim() || "Owner",
+        ownerHandle: process.env.OPEN_MCP_OWNER_HANDLE?.trim() || undefined,
+      });
+      if (scope === "board") {
+        await adminStore.setSetting("first_run", JSON.stringify({
+          status: "in_progress",
+          step: "password",
+          memberId: null,
+          keyId: null,
+          updatedAt: new Date().toISOString(),
+        }));
+      }
+      await adminStore.recordAudit({
+        spaceId: "board",
+        actorType: "admin_session",
+        actorLabel: "admin",
+        action: scope === "board" ? "board_reset" : "space_reset",
+        entityType: "space",
+        entityId: scope === "board" ? "board" : DEFAULT_SPACE_ID,
+        summary: scope === "board" ? "Board reset completed." : `Space ${DEFAULT_SPACE_NAME} reset completed.`,
+      });
+      return c.json({ ok: true, scope, spaceId: DEFAULT_SPACE_ID, backupPath: result.backupPath });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Reset failed" }, 400);
+    }
   });
 
   app.post("/api/board", async (c) => {

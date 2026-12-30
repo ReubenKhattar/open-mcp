@@ -656,6 +656,8 @@ function BackupsSection() {
 function DangerSection({ spaces }: { spaces: SpaceRecord[] }) {
   const [scope, setScope] = useState<"space" | "board">("space");
   const [typed, setTyped] = useState("");
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
   const current = spaces[0];
   const expected = scope === "board" ? strings.typedReset : (current?.name ?? "");
   return (
@@ -679,6 +681,8 @@ function DangerSection({ spaces }: { spaces: SpaceRecord[] }) {
           <option value="board">Whole Board</option>
         </select>
       </div>
+      {error && <div className="error-banner">{error}</div>}
+      {notice && <div className="success-banner">{notice}</div>}
       <p>{scope === "board"
         ? "Reset Board? Type RESET to confirm. Board saves an encrypted backup first, then deletes every Space's records, members, groups, projects, labels, hooks, and API keys."
         : `Reset Space ${current?.name ?? ""}? Type ${current?.name ?? ""} to confirm.`}</p>
@@ -691,8 +695,14 @@ function DangerSection({ spaces }: { spaces: SpaceRecord[] }) {
         className="danger"
         disabled={typed !== expected}
         onClick={() => {
+          setError("");
           void apiFetch("/api/board/reset", { method: "POST", body: JSON.stringify({ scope, confirm: typed }) })
-            .catch(() => undefined);
+            .then(() => {
+              setNotice(scope === "board" ? "Board reset complete." : "Space reset complete.");
+              window.location.hash = scope === "board" ? "#/first-run" : "#/work";
+              window.location.reload();
+            })
+            .catch((err) => setError(err instanceof Error ? err.message : "Reset failed"));
         }}
       >
         {strings.reset}
