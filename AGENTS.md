@@ -12,7 +12,7 @@ If a user handed you this repository URL and asked you to set up and host `open-
 
 ## What `open-mcp` Is
 A standalone, self-hostable Model Context Protocol (MCP) platform:
-- Exposes Board MCP tools (currently **60**) over Streamable HTTP JSON-RPC at `/mcp` (protocol `2025-03-26` and `2024-11-05`, optional SSE, CORS).
+- Exposes Board MCP tools (currently **64**) over Streamable HTTP JSON-RPC at `/mcp` (protocol `2025-03-26` and `2024-11-05`, optional SSE, CORS).
 - Supports **labeled `omcp_` Bearer API keys** (recommended for agent-to-agent & automated setups) and **OAuth 2.1 + PKCE** discovery.
 - Rotating a key creates a replacement with the same label, Space, and scopes. The rotate response includes `oldKeyStillActive: true`, the old key id and prefix, and the message "old key still active, revoke it when clients are switched". The old secret is never returned. Revoking the old key denylists it immediately.
 - Runs with **zero external database** locally via embedded PGlite, or switches to PostgreSQL automatically when `DATABASE_URL` is set.
@@ -52,7 +52,7 @@ The Node server binds `127.0.0.1` by default and prints the actual bound host an
 Useful `pnpm run setup` flags: `--owner <name>`, `--owner-handle <handle>`, `--bot <name>`, `--bot-handle <handle>`, `--bot-role <role>`, `--bot-webhook <url>`, `--bot-secret <value>`, `--label <name>`, `--group <name>` (optional), `--port <port>`, `--base-url <url>`, `--data-dir <path>`, `--env-file <path>`, `--non-interactive`.
 
 What `pnpm run setup` does automatically:
-1. Creates `.env` from `.env.example` with a fresh 64-hex-character `OPEN_MCP_HOOK_KEY` (never overwrites an existing secret). If an existing `.env` has no hook key, setup reuses `OPEN_MCP_HOOK_KEY` from the process environment, then legacy `NOTE_HOOK_KEY`, and generates a key only when none of those exist. Setup never writes `ADMIN_PASSWORD`. Set a UI password from a local Board request, or use `pnpm run admin:setup-code`. `OPEN_MCP_HOOK_KEY` is required. Store it separately from backups, for example in a password manager. Setup also creates the install id and `revoked-keys.json`. Setup writes `install_kind=fresh` only when the database was empty, and `upgrade` when the marker is missing and the database already had data. When `OPEN_MCP_INSECURE_OPEN_ADMIN=1`, setup does not mint an API key unless `--label` is passed. A pre-migration backup is skipped when the database is empty.
+1. Creates `.env` from `.env.example` with a fresh 64-hex-character `OPEN_MCP_HOOK_KEY` (never overwrites an existing secret). If an existing `.env` has no hook key, setup reuses `OPEN_MCP_HOOK_KEY` from the process environment, then legacy `NOTE_HOOK_KEY`, and generates a key only when none of those exist. Setup never writes `ADMIN_PASSWORD`. Set a UI password from a local Board request, or use `pnpm run admin:setup-code`. `OPEN_MCP_HOOK_KEY` is required. Store it separately from backups, for example in a password manager. Setup also creates the install id and `revoked-keys.json`. Setup writes `install_kind=fresh` only when the database was empty, and `upgrade` when the marker is missing and the database already had data. When `OPEN_MCP_INSECURE_OPEN_ADMIN=1`, setup does not mint an API key unless `--label` is passed. A pre-migration backup is skipped when the database is empty. After start, Board keeps scheduled encrypted backups. Take an on-demand backup with `pnpm run backup`, and restore one from Setup or `pnpm run restore`. When the server is running, `pnpm run backup` uses `OPEN_MCP_BASE_URL`, then `PORT`, then port 3000.
 2. Builds all workspace packages (`pnpm build`).
 3. Runs database migrations on PGlite (or `DATABASE_URL` if set).
 4. Seeds the human Directory owner (`kind: user`) and optionally onboards a bot with webhook URL/secret in one step.
@@ -121,7 +121,7 @@ curl -sf -X POST http://localhost:3000/mcp \
   -H "authorization: Bearer <YOUR_OMCP_KEY>" \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}'
 
-# 3. Authenticated tools/list (should return 60 tools)
+# 3. Authenticated tools/list (should return 71 tools)
 curl -sf -X POST http://localhost:3000/mcp \
   -H "content-type: application/json" \
   -H "authorization: Bearer <YOUR_OMCP_KEY>" \
@@ -138,7 +138,7 @@ Invoke-RestMethod -Method Post -Uri "http://localhost:3000/mcp" `
   -Headers @{ "Content-Type" = "application/json"; "Authorization" = "Bearer <YOUR_OMCP_KEY>" } `
   -Body '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}'
 
-# 3. Authenticated tools/list (should return 60 tools)
+# 3. Authenticated tools/list (should return 71 tools)
 $res = Invoke-RestMethod -Method Post -Uri "http://localhost:3000/mcp" `
   -Headers @{ "Content-Type" = "application/json"; "Authorization" = "Bearer <YOUR_OMCP_KEY>" } `
   -Body '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'

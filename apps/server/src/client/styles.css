@@ -1368,3 +1368,33 @@ pre.code-block code,
   color: var(--muted);
   font-size: 0.74rem;
 }
+
+.backups-panel input,
+.backups-panel select,
+.backups-panel button {
+  font-size: 16px;
+  min-height: 44px;
+}
+
+.backups-table-wrap {
+  overflow-x: auto;
+  margin-top: 12px;
+}
+
+@media (max-width: 720px) {
+  .backups-panel table,
+  .backups-panel thead,
+  .backups-panel tbody,
+  .backups-panel tr,
+  .backups-panel td,
+  .backups-panel th {
+    display: block;
+    width: 100%;
+  }
+  .backups-panel tr {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 0.6rem;
+    margin-bottom: 0.6rem;
+  }
+}

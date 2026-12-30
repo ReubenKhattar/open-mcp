@@ -167,6 +167,7 @@ const REST_SCOPES: Record<string, RequiredScope> = {
   "POST /api/backups": "admin",
   "GET /api/backups/:id/download": "admin",
   "POST /api/backups/:id/restore": "admin",
+  "POST /api/backups/:id/restore-cancel": "admin",
   "DELETE /api/backups/:id": "admin",
   "POST /api/backups/upload": "admin",
   "POST /api/board/:id/copy": "admin",

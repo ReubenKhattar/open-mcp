@@ -632,6 +632,8 @@ export class NotesStore {
   private readonly publicUrlOption?: string;
   lastGeneratedSigningSecret = "";
   lastLabelDeleteWarning = "";
+  private restoreWebhooksSuppressed = false;
+  lastRestoreCompletedSpaces: string[] = [];
 
   constructor(
     private readonly db: DbClient,
@@ -789,7 +791,7 @@ export class NotesStore {
   }
 
   private recordWebhooksSuppressed(): boolean {
-    return this.suppressRecordWebhooks.getStore() === true;
+    return this.restoreWebhooksSuppressed || this.suppressRecordWebhooks.getStore() === true;
   }
 
   private async confineHookPayload(
@@ -1028,6 +1030,8 @@ export class NotesStore {
 
   async afterBackupRestore(spaceId?: string): Promise<void> {
     if (spaceId?.trim()) {
+      if (this.lastRestoreCompletedSpaces.includes(spaceId)) return;
+      this.lastRestoreCompletedSpaces.push(spaceId);
       await this.emitSpaceCompletion("restore.completed", spaceId);
       return;
     }
@@ -1039,10 +1043,15 @@ export class NotesStore {
       spaces = [];
     }
     if (spaces.length === 0) {
-      await this.emitSpaceCompletion("restore.completed", DEFAULT_SPACE_ID);
+      if (!this.lastRestoreCompletedSpaces.includes(DEFAULT_SPACE_ID)) {
+        this.lastRestoreCompletedSpaces.push(DEFAULT_SPACE_ID);
+        await this.emitSpaceCompletion("restore.completed", DEFAULT_SPACE_ID);
+      }
       return;
     }
     for (const space of spaces) {
+      if (this.lastRestoreCompletedSpaces.includes(space.id)) continue;
+      this.lastRestoreCompletedSpaces.push(space.id);
       await this.emitSpaceCompletion("restore.completed", space.id);
     }
   }
@@ -2655,6 +2664,15 @@ export class NotesStore {
       bearer: decryptHookBearer(row.bearer_enc, this.hookSecret),
       signingSecret: decryptHookBearer(row.signing_secret_enc ?? "", this.hookSecret),
     };
+  }
+
+  beginBackupRestore(): void {
+    this.restoreWebhooksSuppressed = true;
+    this.lastRestoreCompletedSpaces = [];
+  }
+
+  endBackupRestore(): void {
+    this.restoreWebhooksSuppressed = false;
   }
 
   async notifyNoteChange(notice: NoteNotice, eventId = randomUUID()): Promise<void> {
@@ -4493,116 +4511,168 @@ export class NotesStore {
     conflicts: { id: string; current: BoardNote; incoming: Record<string, unknown> }[];
   }> {
     try {
-    let imported = 0;
-    let updated = 0;
-    let skipped = 0;
-    const conflicts: { id: string; current: BoardNote; incoming: Record<string, unknown> }[] = [];
+      const prepared: Array<{
+        raw: Record<string, unknown>;
+        id: string;
+        title: string;
+        body: string;
+        projectRaw: string;
+        folder: string;
+        source: string;
+        tags: string[];
+        audienceRaw: string;
+        groupId: string;
+        kind: NoteKind;
+        status: string;
+        priority: string;
+        claimedBy: string;
+        callerId: string;
+        assignedToId: string;
+        watchList: string;
+        pinned: boolean;
+        dailyOn: string | null;
+        trashedAt: string | null;
+        createdAt: string;
+        updatedAt: string;
+        version: number;
+      }> = [];
+      let skipped = 0;
 
-    for (const raw of notesInput) {
-      if (!raw || typeof raw !== "object") {
-        skipped++;
-        continue;
-      }
-      const id = String(raw.id ?? "").trim() || randomUUID();
-      const title = String(raw.title ?? "").trim().slice(0, 200) || "Untitled";
-      const body = String(raw.body ?? "").slice(0, 100_000);
-      const projectRaw = String(raw.project ?? "").trim();
-      const project = projectRaw ? await this.resolveProjectName(projectRaw) : this.defaultProject;
-      const projectRow = await this.findProject(project);
-      const folder = String(raw.folder ?? "Notes").trim().slice(0, 80) || "Notes";
-      const source = String(raw.source ?? "").trim().slice(0, 80);
-      const tags = normalizeTags(raw.tags ?? []);
-      const audienceRaw = String(raw.for ?? raw.audience ?? "").trim();
-      const group = audienceRaw || raw.groupId || raw.group_id
-        ? await this.resolveOptionalGroup(audienceRaw, String(raw.groupId ?? raw.group_id ?? ""))
-        : { name: "", id: "" };
-      const audience = group.name;
-      const kindRaw = String(raw.kind ?? "note").trim();
-      const kind: NoteKind = kindRaw === "handoff" || kindRaw === "task" ? kindRaw : "note";
-      const status = normalizeStatus(raw.status);
-      const priority = normalizePriority(raw.priority);
-      const claimedBy = String(raw.claimedBy ?? raw.claimed_by ?? "").trim().slice(0, 80);
-      const callerId = String(raw.callerId ?? raw.caller_id ?? "").trim();
-      const assignedToId = String(raw.assignedToId ?? raw.assigned_to_id ?? "").trim();
-      const watchList = serializeWatchList(parseWatchList(raw.watchList ?? raw.watch_list ?? []));
-      const pinned = Boolean(raw.pinned);
-      const dailyOnRaw = String(raw.dailyOn ?? raw.daily_on ?? "").trim();
-      const dailyOn = /^\d{4}-\d{2}-\d{2}$/.test(dailyOnRaw) ? dailyOnRaw : null;
-      const trashedRaw = String(raw.trashedAt ?? raw.trashed_at ?? "").trim();
-      const trashedAt = trashedRaw && !Number.isNaN(Date.parse(trashedRaw)) ? new Date(trashedRaw).toISOString() : null;
-      const createdRaw = String(raw.createdAt ?? raw.created_at ?? "").trim();
-      const createdAt = createdRaw && !Number.isNaN(Date.parse(createdRaw)) ? new Date(createdRaw).toISOString() : new Date().toISOString();
-      const updatedRaw = String(raw.updatedAt ?? raw.updated_at ?? "").trim();
-      const updatedAt = updatedRaw && !Number.isNaN(Date.parse(updatedRaw)) ? new Date(updatedRaw).toISOString() : createdAt;
-
-      const incomingVersion = Number(raw.version ?? 1);
-      const version =
-        Number.isInteger(incomingVersion) && incomingVersion >= 1 && incomingVersion <= MAX_VERSION ? incomingVersion : 1;
-      if (callerId && !(await this.getMemberById(callerId))) throw new Error(`Directory member not found: ${callerId}`);
-      if (assignedToId && !(await this.getMemberById(assignedToId))) throw new Error(`Directory member not found: ${assignedToId}`);
-      for (const watcher of parseWatchList(watchList)) {
-        if (!(await this.getMemberById(watcher))) throw new Error(`Directory member not found: ${watcher}`);
-      }
-
-      const foreign = await this.db.query<{ id: string }>(
-        "select id from board_notes where id = $1 and space_id <> $2 limit 1",
-        [id, this.spaceId()],
-      );
-      if (foreign.rows[0]) throw new Error("record id already exists");
-      const existing = await this.getNoteById(id);
-      if (existing) {
-        const sameContent =
-          existing.title === title &&
-          existing.body === body &&
-          existing.project === project &&
-          existing.folder === folder &&
-          existing.source === source &&
-          existing.tags.join(",") === tags.join(",") &&
-          existing.kind === kind &&
-          existing.audience === audience &&
-          existing.status === status &&
-          existing.priority === priority &&
-          existing.claimedBy === claimedBy &&
-          existing.callerId === callerId &&
-          existing.assignedToId === assignedToId &&
-          serializeWatchList(existing.watchList) === watchList &&
-          existing.groupId === group.id &&
-          existing.pinned === pinned &&
-          (existing.dailyOn || "") === (dailyOn || "") &&
-          (existing.trashedAt || "") === (trashedAt || "");
-        if (version < existing.version || (version === existing.version && sameContent)) {
+      for (const raw of notesInput) {
+        if (!raw || typeof raw !== "object") {
           skipped++;
           continue;
         }
-        if (version === existing.version && !sameContent) {
-          conflicts.push({ id, current: existing, incoming: raw });
-          skipped++;
-          continue;
-        }
-        await this.db.query(
-          `update board_notes
-           set title = $2, body = $3, project = $4, folder = $5, source = $6, tags = $7,
-               kind = $8, audience = $9, status = $10, priority = $11, claimed_by = $12, pinned = $13,
-               daily_on = $14, trashed_at = $15, updated_at = $16, caller_id = $17, assigned_to_id = $18,
-               watch_list = $19, group_id = $20, project_id = $21, version = $22
-           where id = $1 and space_id = $23`,
-          [id, title, body, project, folder, source, tags.join(","), kind, audience, status, priority, claimedBy, pinned, dailyOn, trashedAt, updatedAt, callerId || null, assignedToId || null, watchList, group.id || null, projectRow?.id ?? null, version, this.spaceId()],
-        );
-        await this.syncRecordWatchers(id, parseWatchList(watchList));
-        updated++;
-      } else {
-        await this.db.query(
-          `insert into board_notes
-             (id, title, body, project, folder, source, tags, kind, audience, status, priority, claimed_by, pinned, daily_on, trashed_at, created_at, updated_at, caller_id, assigned_to_id, watch_list, group_id, space_id, project_id, version)
-           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)`,
-          [id, title, body, project, folder, source, tags.join(","), kind, audience, status, priority, claimedBy, pinned, dailyOn, trashedAt, createdAt, updatedAt, callerId || null, assignedToId || null, watchList, group.id || null, this.spaceId(), projectRow?.id ?? null, version],
-        );
-        await this.syncRecordWatchers(id, parseWatchList(watchList));
-        imported++;
-      }
-    }
+        const id = String(raw.id ?? "").trim() || randomUUID();
+        const title = String(raw.title ?? "").trim().slice(0, 200) || "Untitled";
+        const body = String(raw.body ?? "").slice(0, 100_000);
+        const projectRaw = String(raw.project ?? "").trim();
+        const folder = String(raw.folder ?? "Notes").trim().slice(0, 80) || "Notes";
+        const source = String(raw.source ?? "").trim().slice(0, 80);
+        const tags = normalizeTags(raw.tags ?? []);
+        const audienceRaw = String(raw.for ?? raw.audience ?? "").trim();
+        const groupId = String(raw.groupId ?? raw.group_id ?? "");
+        const kindRaw = String(raw.kind ?? "note").trim();
+        const kind: NoteKind = kindRaw === "handoff" || kindRaw === "task" ? kindRaw : "note";
+        const status = normalizeStatus(raw.status);
+        const priority = normalizePriority(raw.priority);
+        const claimedBy = String(raw.claimedBy ?? raw.claimed_by ?? "").trim().slice(0, 80);
+        const callerId = String(raw.callerId ?? raw.caller_id ?? "").trim();
+        const assignedToId = String(raw.assignedToId ?? raw.assigned_to_id ?? "").trim();
+        const watchList = serializeWatchList(parseWatchList(raw.watchList ?? raw.watch_list ?? []));
+        const pinned = Boolean(raw.pinned);
+        const dailyOnRaw = String(raw.dailyOn ?? raw.daily_on ?? "").trim();
+        const dailyOn = /^\d{4}-\d{2}-\d{2}$/.test(dailyOnRaw) ? dailyOnRaw : null;
+        const trashedRaw = String(raw.trashedAt ?? raw.trashed_at ?? "").trim();
+        const trashedAt = trashedRaw && !Number.isNaN(Date.parse(trashedRaw)) ? new Date(trashedRaw).toISOString() : null;
+        const createdRaw = String(raw.createdAt ?? raw.created_at ?? "").trim();
+        const createdAt = createdRaw && !Number.isNaN(Date.parse(createdRaw)) ? new Date(createdRaw).toISOString() : new Date().toISOString();
+        const updatedRaw = String(raw.updatedAt ?? raw.updated_at ?? "").trim();
+        const updatedAt = updatedRaw && !Number.isNaN(Date.parse(updatedRaw)) ? new Date(updatedRaw).toISOString() : createdAt;
+        const incomingVersion = Number(raw.version ?? 1);
+        const version =
+          Number.isInteger(incomingVersion) && incomingVersion >= 1 && incomingVersion <= MAX_VERSION ? incomingVersion : 1;
 
-    return { imported, updated, skipped, conflicts };
+        if (callerId && !(await this.getMemberById(callerId))) throw new Error(`Directory member not found: ${callerId}`);
+        if (assignedToId && !(await this.getMemberById(assignedToId))) throw new Error(`Directory member not found: ${assignedToId}`);
+        for (const watcher of parseWatchList(watchList)) {
+          if (!(await this.getMemberById(watcher))) throw new Error(`Directory member not found: ${watcher}`);
+        }
+        const foreign = await this.db.query<{ id: string }>(
+          "select id from board_notes where id = $1 and space_id <> $2 limit 1",
+          [id, this.spaceId()],
+        );
+        if (foreign.rows[0]) throw new Error("record id already exists");
+        prepared.push({
+          raw,
+          id,
+          title,
+          body,
+          projectRaw,
+          folder,
+          source,
+          tags,
+          audienceRaw,
+          groupId,
+          kind,
+          status,
+          priority,
+          claimedBy,
+          callerId,
+          assignedToId,
+          watchList,
+          pinned,
+          dailyOn,
+          trashedAt,
+          createdAt,
+          updatedAt,
+          version,
+        });
+      }
+
+      let imported = 0;
+      let updated = 0;
+      const conflicts: { id: string; current: BoardNote; incoming: Record<string, unknown> }[] = [];
+      for (const row of prepared) {
+        const project = row.projectRaw ? await this.resolveProjectName(row.projectRaw) : this.defaultProject;
+        const projectRow = await this.findProject(project);
+        const group = row.audienceRaw || row.groupId
+          ? await this.resolveOptionalGroup(row.audienceRaw, row.groupId)
+          : { name: "", id: "" };
+        const existing = await this.getNoteById(row.id);
+        if (existing) {
+          const sameContent =
+            existing.title === row.title &&
+            existing.body === row.body &&
+            existing.project === project &&
+            existing.folder === row.folder &&
+            existing.source === row.source &&
+            existing.tags.join(",") === row.tags.join(",") &&
+            existing.kind === row.kind &&
+            existing.audience === group.name &&
+            existing.status === row.status &&
+            existing.priority === row.priority &&
+            existing.claimedBy === row.claimedBy &&
+            existing.callerId === row.callerId &&
+            existing.assignedToId === row.assignedToId &&
+            serializeWatchList(existing.watchList) === row.watchList &&
+            existing.groupId === group.id &&
+            existing.pinned === row.pinned &&
+            (existing.dailyOn || "") === (row.dailyOn || "") &&
+            (existing.trashedAt || "") === (row.trashedAt || "");
+          if (row.version < existing.version || (row.version === existing.version && sameContent)) {
+            skipped++;
+            continue;
+          }
+          if (row.version === existing.version && !sameContent) {
+            conflicts.push({ id: row.id, current: existing, incoming: row.raw });
+            skipped++;
+            continue;
+          }
+          await this.db.query(
+            `update board_notes
+             set title = $2, body = $3, project = $4, folder = $5, source = $6, tags = $7,
+                 kind = $8, audience = $9, status = $10, priority = $11, claimed_by = $12, pinned = $13,
+                 daily_on = $14, trashed_at = $15, updated_at = $16, caller_id = $17, assigned_to_id = $18,
+                 watch_list = $19, group_id = $20, project_id = $21, version = $22
+             where id = $1 and space_id = $23`,
+            [row.id, row.title, row.body, project, row.folder, row.source, row.tags.join(","), row.kind, group.name, row.status, row.priority, row.claimedBy, row.pinned, row.dailyOn, row.trashedAt, row.updatedAt, row.callerId || null, row.assignedToId || null, row.watchList, group.id || null, projectRow?.id ?? null, row.version, this.spaceId()],
+          );
+          await this.syncRecordWatchers(row.id, parseWatchList(row.watchList));
+          updated++;
+        } else {
+          await this.db.query(
+            `insert into board_notes
+               (id, title, body, project, folder, source, tags, kind, audience, status, priority, claimed_by, pinned, daily_on, trashed_at, created_at, updated_at, caller_id, assigned_to_id, watch_list, group_id, space_id, project_id, version)
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)`,
+            [row.id, row.title, row.body, project, row.folder, row.source, row.tags.join(","), row.kind, group.name, row.status, row.priority, row.claimedBy, row.pinned, row.dailyOn, row.trashedAt, row.createdAt, row.updatedAt, row.callerId || null, row.assignedToId || null, row.watchList, group.id || null, this.spaceId(), projectRow?.id ?? null, row.version],
+          );
+          await this.syncRecordWatchers(row.id, parseWatchList(row.watchList));
+          imported++;
+        }
+      }
+
+      return { imported, updated, skipped, conflicts };
     } catch (err) {
       this.importFailure(err);
     }

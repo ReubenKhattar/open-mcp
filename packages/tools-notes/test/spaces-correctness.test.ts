@@ -187,4 +187,39 @@ describe("Space correctness: groups, members, projects, and title lookup", () =>
     expect(workShadow.text).toContain("note-work-shadow");
     expect(workShadow.text).not.toContain(local.id);
   });
+
+  it("rolls back the whole import when a later record uses a foreign-Space id", async () => {
+    const { db, store } = await currentStore();
+    await db.query(
+      `insert into spaces (id, name, slug, version)
+       values ('spc_work', 'Work', 'work', 1)
+       on conflict (id) do nothing`,
+    );
+    const foreign = await store.createNote({
+      id: "note-default-owned",
+      title: "Default owned",
+      body: "stay",
+      kind: "task",
+    });
+    await expect(runWithSpace("spc_work", () => store.importBoard([
+      {
+        id: "note-work-first",
+        title: "Should not land",
+        body: "partial",
+        updatedAt: new Date().toISOString(),
+      },
+      {
+        id: foreign.id,
+        title: "Hijack default id",
+        updatedAt: new Date().toISOString(),
+      },
+    ]))).rejects.toThrow(/record id already exists/i);
+    const leaked = await db.query<{ id: string }>("select id from board_notes where id = 'note-work-first'");
+    expect(leaked.rows).toHaveLength(0);
+    const kept = await db.query<{ title: string; space_id: string }>(
+      "select title, space_id from board_notes where id = $1",
+      [foreign.id],
+    );
+    expect(kept.rows[0]).toMatchObject({ title: "Default owned", space_id: "spc_default" });
+  });
 });

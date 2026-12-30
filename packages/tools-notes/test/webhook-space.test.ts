@@ -359,11 +359,35 @@ describe("Board webhook Space payload, signatures, and queues", () => {
         url: `http://127.0.0.1:${port}/restore`,
       });
       received.length = 0;
+      store.beginBackupRestore();
       await store.afterBackupRestore();
+      store.endBackupRestore();
       await store.flushNotifications();
       const completed = received.filter((item) => item.body.event === "restore.completed");
-      expect(completed.length).toBeGreaterThan(0);
+      expect(completed).toHaveLength(1);
       expect(completed[0]?.body.space_id).toBe("spc_default");
+      expect(completed[0]?.body.record_url).toBe("");
+      expect(completed[0]?.body.record).toBeUndefined();
+    });
+  });
+
+  it("emits restore.completed once per Space and keeps Space isolation", async () => {
+    await db.query(`insert into spaces (id, name, slug) values ('spc_work', 'Work', 'work') on conflict (id) do nothing`);
+    await withHookServer(async (port, received) => {
+      await store.saveHook({ name: "Default restore", url: `http://127.0.0.1:${port}/default-restore` });
+      await runWithSpace("spc_work", () => store.saveHook({ name: "Work restore", url: `http://127.0.0.1:${port}/work-restore` }));
+      received.length = 0;
+      store.beginBackupRestore();
+      await store.afterBackupRestore("spc_default");
+      await store.afterBackupRestore("spc_work");
+      await store.afterBackupRestore("spc_default");
+      store.endBackupRestore();
+      await store.flushNotifications();
+      const completed = received.filter((item) => item.body.event === "restore.completed");
+      expect(completed.filter((item) => item.path === "/default-restore")).toHaveLength(1);
+      expect(completed.filter((item) => item.path === "/work-restore")).toHaveLength(1);
+      expect(completed.find((item) => item.path === "/default-restore")?.body.space_id).toBe("spc_default");
+      expect(completed.find((item) => item.path === "/work-restore")?.body.space_id).toBe("spc_work");
     });
   });
 
