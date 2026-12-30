@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
+import { findFreePort } from "./port.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const SETUP = resolve(ROOT, "scripts/setup.mjs");
@@ -46,12 +47,15 @@ describe("scripts/setup.mjs admin password", () => {
     const dir = mkdtempSync(join(tmpdir(), "open-mcp-setup-admin-"));
     tempDirs.push(dir);
     const envPath = join(dir, ".env");
+    const port = await findFreePort({ startPort: 45000, host: "127.0.0.1", maxAttempts: 200 });
     const first = await runSetup([
       "--non-interactive",
       "--label",
       "setup-admin-test",
       "--owner",
       "Roob",
+      "--port",
+      String(port),
       "--env-file",
       envPath,
       "--data-dir",
@@ -74,6 +78,8 @@ describe("scripts/setup.mjs admin password", () => {
       "setup-admin-test",
       "--owner",
       "Roob",
+      "--port",
+      String(port),
       "--env-file",
       envPath,
       "--data-dir",

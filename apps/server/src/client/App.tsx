@@ -57,6 +57,7 @@ export function App() {
   const [showNew, setShowNew] = useState(false);
   const [refreshToken, setRefreshToken] = useState(0);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const workspaceLoadId = useRef(0);
 
   const appTitle = config ? `${config.serverName} · ${config.appName}` : "open-mcp · Board";
 
@@ -87,6 +88,7 @@ export function App() {
   }
 
   async function loadWorkspace(includeTrashed = filters.includeTrashed, silent = false) {
+    const loadId = ++workspaceLoadId.current;
     if (!silent) {
       setLoading(true);
       setError("");
@@ -97,6 +99,7 @@ export function App() {
         apiFetch<{ keys: { status: string }[] }>("/api/keys"),
         apiFetch<{ ok: boolean }>("/api/health"),
       ]);
+      if (loadId !== workspaceLoadId.current) return { board, keys };
       setNotes(board.notes);
       setProjects(board.projects);
       setGroups(board.groups.map((g) => ({ ...g, members: g.members ?? [] })));
@@ -115,11 +118,12 @@ export function App() {
       }
       return { board, keys };
     } catch (err) {
+      if (loadId !== workspaceLoadId.current) return null;
       setHealthy(false);
       if (!silent) setError(err instanceof Error ? err.message : "Failed to load workspace");
       return null;
     } finally {
-      if (!silent) setLoading(false);
+      if (loadId === workspaceLoadId.current) setLoading(false);
     }
   }
 
@@ -167,6 +171,8 @@ export function App() {
       source.onopen = () => {
         retry = 1000;
         setLive(true);
+        // Catch mutations that landed while the stream was still connecting.
+        void loadWorkspace(filters.includeTrashed, true);
       };
       source.onerror = () => {
         setLive(false);

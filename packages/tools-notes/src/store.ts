@@ -378,7 +378,7 @@ function toGroup(row: GroupRow, members: MemberSummary[] = []): AssignmentGroup 
 
 function parseDeliveryStatus(value: unknown, ok: boolean): WebhookDeliveryStatus {
   const raw = String(value ?? "").trim().toLowerCase();
-  if (raw === "pending" || raw === "retrying" || raw === "delivered" || raw === "dead") return raw;
+  if (raw === "pending" || raw === "retrying" || raw === "held" || raw === "delivered" || raw === "dead") return raw;
   return ok ? "delivered" : "dead";
 }
 
@@ -499,6 +499,7 @@ function recordSnapshot(note: BoardNote): Record<string, unknown> {
 export interface NotesStoreOptions {
   defaultProject?: string;
   hookSecret?: string;
+  revocation?: { stateDir: string; hookKey?: string; mirrorDir?: string };
   globalWebhookUrl?: string;
   environment?: "preview" | "production";
   webhookRetry?: WebhookRetryOptions;
@@ -565,6 +566,7 @@ export interface NotePatchInput extends MutationActorInput {
 export class NotesStore {
   readonly defaultProject: string;
   private readonly hookSecret?: string;
+  private readonly revocation?: { stateDir: string; hookKey?: string; mirrorDir?: string };
   private readonly globalWebhookUrl: string;
   private readonly environment: "preview" | "production";
   private readonly webhookRetry?: WebhookRetryOptions;
@@ -585,6 +587,7 @@ export class NotesStore {
   ) {
     this.defaultProject = options.defaultProject?.trim() || "Inbox";
     this.hookSecret = options.hookSecret;
+    this.revocation = options.revocation;
     this.globalWebhookUrl = options.globalWebhookUrl?.trim() || process.env.OPEN_MCP_WEBHOOK_URL?.trim() || "";
     this.environment =
       options.environment ??
@@ -961,6 +964,14 @@ export class NotesStore {
     return this.collectDeletePreview(existing);
   }
 
+  private async memberNameIsUnique(member: DirectoryMember): Promise<boolean> {
+    const res = await this.db.query<{ count: string | number }>(
+      "select count(*)::int as count from directory_members where lower(name) = lower($1)",
+      [member.name],
+    );
+    return Number(res.rows[0]?.count ?? 0) === 1;
+  }
+
   async deleteMember(
     idOrHandle: string,
     options: { revokeKeys?: boolean; actor?: MutationActorInput } = {},
@@ -971,11 +982,13 @@ export class NotesStore {
     const actor = await this.resolveActor(options.actor ?? {});
     const preview = await this.collectDeletePreview(existing);
 
+    const nameIsUnique = await this.memberNameIsUnique(existing);
     const assigned = await this.db.query<{ id: string }>(
       `select id from board_notes
         where assigned_to_id = $1
-           or (coalesce(assigned_to_id, '') = '' and (claimed_by = $2 or claimed_by = $3))`,
-      [existing.id, existing.name, existing.handle],
+           or claimed_by = $2
+           or ($3::boolean and claimed_by = $4)`,
+      [existing.id, existing.handle, nameIsUnique, existing.name],
     );
     const watched = await this.db.query<{ id: string; watch_list: string }>(
       "select id, watch_list from board_notes where watch_list like $1",
@@ -995,8 +1008,9 @@ export class NotesStore {
                 claimed_by = '',
                 updated_at = now()
           where assigned_to_id = $1
-             or (coalesce(assigned_to_id, '') = '' and (claimed_by = $2 or claimed_by = $3))`,
-        [existing.id, existing.name, existing.handle],
+             or claimed_by = $2
+             or ($3::boolean and claimed_by = $4)`,
+        [existing.id, existing.handle, nameIsUnique, existing.name],
       );
       for (const note of watched.rows) {
         const next = parseWatchList(note.watch_list).filter((id) => id !== existing.id);
@@ -1007,6 +1021,14 @@ export class NotesStore {
       }
       await tx.query("delete from group_members where member_id = $1", [existing.id]);
       if (revokeKeys) {
+        if (this.revocation) {
+          const bound = await tx.query<{ id: string; token_hash: string }>(
+            "select id, token_hash from mcp_keys where member_id = $1 and status = 'active'",
+            [existing.id],
+          );
+          const { appendRevocations } = await import("@open-mcp/core");
+          appendRevocations(this.revocation, bound.rows.map((row) => ({ id: row.id, tokenHash: row.token_hash })));
+        }
         await tx.query(
           `update mcp_keys
               set status = 'revoked', revoked_at = now(), member_id = null
@@ -1080,8 +1102,9 @@ export class NotesStore {
     const assigned = await this.db.query<{ count: string | number }>(
       `select count(*)::int as count from board_notes
         where assigned_to_id = $1
-           or (coalesce(assigned_to_id, '') = '' and (claimed_by = $2 or claimed_by = $3))`,
-      [member.id, member.name, member.handle],
+           or claimed_by = $2
+           or ($3::boolean and claimed_by = $4)`,
+      [member.id, member.handle, await this.memberNameIsUnique(member), member.name],
     );
     const callers = await this.db.query<{ count: string | number }>(
       "select count(*)::int as count from board_notes where caller_id = $1",

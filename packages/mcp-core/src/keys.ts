@@ -98,7 +98,10 @@ function toEventRecord(row: EventRow): KeyAuditEvent {
 }
 
 export class ApiKeyStore {
-  constructor(private readonly db: DbClient) {}
+  constructor(
+    private readonly db: DbClient,
+    private readonly revocation?: { stateDir: string; hookKey?: string; mirrorDir?: string },
+  ) {}
 
   async createKey(input: { label: string; note?: string; createdBy?: string; memberId?: string | null }): Promise<CreatedApiKey> {
     const label = input.label.trim().slice(0, 80);
@@ -139,6 +142,16 @@ export class ApiKeyStore {
   }
 
   async revokeKey(id: string, actor = "admin"): Promise<ApiKeyRecord | null> {
+    if (this.revocation) {
+      const existing = await this.db.query<{ id: string; token_hash: string }>(
+        "select id, token_hash from mcp_keys where id = $1 and status = 'active'",
+        [id],
+      );
+      const row = existing.rows[0];
+      if (!row) return null;
+      const { appendRevocations } = await import("./denylist.js");
+      appendRevocations(this.revocation, [{ id: row.id, tokenHash: row.token_hash }]);
+    }
     const res = await this.db.query<KeyRow>(
       `update mcp_keys
        set status = 'revoked', revoked_at = now()
@@ -163,6 +176,10 @@ export class ApiKeyStore {
     const trimmed = token.trim();
     if (!trimmed.startsWith("omcp_")) return null;
     const tokenHash = sha256Hex(trimmed);
+    if (this.revocation) {
+      const { denylistHas, readDenylist } = await import("./denylist.js");
+      if (denylistHas(readDenylist(this.revocation.stateDir), "", tokenHash)) return null;
+    }
     const res = await this.db.query<KeyRow>(
       `update mcp_keys
        set last_used_at = now()
