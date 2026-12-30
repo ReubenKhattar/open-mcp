@@ -327,7 +327,7 @@ function PublicUrlSection({
         {strings.save}
       </button>
       <h3>Allowed hosts</h3>
-      <p className="muted">A public or tailnet host must use https. Registering it as http locks out that host's browser writes.</p>
+      <p className="muted">A public or tailnet host must use https. Loopback and host.docker.internal may use http. Registering a public host as http locks out that host's browser writes.</p>
       {hosts.length === 0 ? <p className="muted">No extra hosts are registered yet.</p> : (
         <ul className="plain-list">
           {hosts.map((item) => <li key={item.host}>{item.host}{item.https ? " · https" : ""}</li>)}

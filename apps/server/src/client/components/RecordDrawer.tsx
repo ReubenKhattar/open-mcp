@@ -191,7 +191,7 @@ export function RecordDrawer({
   async function refreshAfterOwnLink(ownVersion: number): Promise<void> {
     setBaseVersion(ownVersion);
     await onReload();
-    const data = await apiFetch<{ note: BoardNote }>(`/api/board/${note.id}`);
+    const data = await apiFetch<{ note: BoardNote }>(`/api/board/${note.id}`, { cache: "no-store" });
     if (data.note.version !== ownVersion) {
       setConflict(data.note);
       setError("");

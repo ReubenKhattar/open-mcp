@@ -62,7 +62,7 @@ docker compose up -d --build
 1. Set `OPEN_MCP_BASE_URL` to the reachable URL and restart. Aliases: `OPEN_MCP_PUBLIC_URL`, then `PUBLIC_URL`.
 2. Set `HOST=0.0.0.0` when LAN or container access is required.
 3. Set `OPEN_MCP_TRUST_PROXY=1` for Tailscale Serve.
-4. A non-loopback host can be registered as `http` only from the environment: an explicit `http://` entry in `OPEN_MCP_ALLOWED_HOSTS`, or an `http://` LAN URL in `OPEN_MCP_BASE_URL` / `OPEN_MCP_PUBLIC_URL` / `PUBLIC_URL`. The UI and API refuse that registration. `OPEN_MCP_ALLOW_LAN_HTTP` is for webhook targets only.
+4. A public host can be registered as `http` only from the environment: an explicit `http://` entry in `OPEN_MCP_ALLOWED_HOSTS`, or an `http://` LAN URL in `OPEN_MCP_BASE_URL` / `OPEN_MCP_PUBLIC_URL` / `PUBLIC_URL`. The UI and API refuse that registration. Loopback and `host.docker.internal` may use `http`, including `PATCH /api/public-url`. `OPEN_MCP_ALLOW_LAN_HTTP` is for webhook targets only.
 5. If a Public URL change would flip the current host's scheme, `PATCH /api/public-url` returns 409 `host_scheme_conflict`. Recover by stopping the server and running `pnpm run admin:hosts -- --reset`, or by starting once with `OPEN_MCP_RESET_ALLOWED_HOSTS=1`. Both clear persisted hosts and the saved Public URL. Loopback keeps the scheme the request arrived on.
 
 Client endpoints:
@@ -92,7 +92,8 @@ Read **[docs/SKILL.md](./docs/SKILL.md)**. MCP updates require `expected_version
 ## Screens, first run, sessions, and CSP
 - Screens: Work, Members, Connect, Settings. Backups are `#/settings/backups`. Phone uses a bottom tab bar. Install the PWA from the browser.
 - Fresh install: `#/first-run`. Upgrade skips the wizard.
-- Re-run first run on an existing install: stop the server, then `pnpm run admin:reset-first-run` (Windows PowerShell, macOS, Linux, and Docker). Or set `OPEN_MCP_RESET_FIRST_RUN=1` and restart once, then unset the flag. Restart is required. The command prints `First run reset to step one.` It changes only the first-run row. If an admin password already exists, the password step is skipped and the existing owner is prefilled. Saving does not create a second admin or change the password.
+- Re-run first run on an existing install: stop the server, then `pnpm run admin:reset-first-run` (Windows PowerShell, macOS, Linux, and Docker). Or set `OPEN_MCP_RESET_FIRST_RUN=1` and restart once. **Unset `OPEN_MCP_RESET_FIRST_RUN` after that start.** The server logs a warning while the flag is set. Restart is required. Restart the server and open the Board (sign in first if admin auth is on). The first-run screen opens. The command prints the resolved data directory and `First run reset to step one.` It changes only the first-run row. If an admin password already exists, the password step is skipped and the existing owner is prefilled. Saving does not create a second admin or change the password.
+- Admin CLIs (`admin:reset-first-run`, `admin:hosts`, `admin:recover`, `admin:setup-code`) resolve the data directory the same way the server does, from any working directory. Default: `apps/server/.open-mcp-data`. Relative `PGLITE_DATA_DIR` values resolve against `apps/server`. The commands print the resolved path, refuse a missing or unmigrated database, and never create one.
 - Sessions: Settings → Security. Audit: Settings → Audit, 50 rows per page.
 - CSP blocks inline scripts and inline styles.
 

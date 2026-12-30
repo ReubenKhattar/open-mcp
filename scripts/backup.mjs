@@ -1,35 +1,25 @@
 #!/usr/bin/env node
-import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
-function readEnvFile(path) {
-  if (!existsSync(path)) return {};
-  const out = {};
-  for (const line of readFileSync(path, "utf8").split(/\r?\n/)) {
-    const match = /^\s*([A-Z0-9_]+)=(.*)$/.exec(line);
-    if (match) out[match[1]] = match[2];
-  }
-  return out;
-}
-
 const core = await import(pathToFileURL(resolve(ROOT, "packages/mcp-core/dist/index.js")).href);
 const notes = await import(pathToFileURL(resolve(ROOT, "packages/tools-notes/dist/index.js")).href);
-const envFile = readEnvFile(resolve(process.cwd(), ".env"));
-const hookKey = process.env.OPEN_MCP_HOOK_KEY || envFile.OPEN_MCP_HOOK_KEY || "";
-const databaseUrl = process.env.DATABASE_URL || envFile.DATABASE_URL || "";
-const dataDir = process.env.PGLITE_DATA_DIR || envFile.PGLITE_DATA_DIR || ".open-mcp-data";
-const mirrorDir = process.env.OPEN_MCP_BACKUP_MIRROR_DIR || envFile.OPEN_MCP_BACKUP_MIRROR_DIR || "";
+core.loadServerEnvFiles(process.env);
+const hookKey = process.env.OPEN_MCP_HOOK_KEY || "";
+const databaseUrl = process.env.DATABASE_URL || "";
+const dataDir = core.resolvePgliteDataDir(process.env);
+const mirrorDir = process.env.OPEN_MCP_BACKUP_MIRROR_DIR || "";
 const stateDir = core.resolveStateDir({ databaseUrl, pgliteDataDir: dataDir });
 const backupDirectory = core.backupDir(stateDir);
+console.log(`Data directory: ${databaseUrl ? stateDir : dataDir}`);
 
 if (core.serverHoldsDataDir(stateDir)) {
-  const explicitBase = process.env.OPEN_MCP_BASE_URL || envFile.OPEN_MCP_BASE_URL || "";
-  const port = process.env.PORT || envFile.PORT || "3000";
+  const explicitBase = process.env.OPEN_MCP_BASE_URL || "";
+  const port = process.env.PORT || "3000";
   const baseUrl = (explicitBase || `http://127.0.0.1:${port}`).replace(/\/+$/, "");
-  const admin = process.env.ADMIN_TOKEN || envFile.ADMIN_TOKEN || process.env.ADMIN_PASSWORD || envFile.ADMIN_PASSWORD || "";
+  const admin = process.env.ADMIN_TOKEN || process.env.ADMIN_PASSWORD || "";
   if (!admin) {
     console.error("The server is running. Set ADMIN_PASSWORD or ADMIN_TOKEN so pnpm run backup can call the backup API.");
     process.exit(1);
@@ -51,10 +41,32 @@ if (core.serverHoldsDataDir(stateDir)) {
   process.exit(0);
 }
 
+if (!databaseUrl) {
+  const { existsSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  if (!existsSync(dataDir) || !existsSync(join(dataDir, "PG_VERSION"))) {
+    console.error(`The data directory does not exist or is not an initialized Board database.\nResolved data directory: ${dataDir}\nSet PGLITE_DATA_DIR to the server data directory. Relative PGLITE_DATA_DIR values resolve against apps/server. This command never creates a database.`);
+    process.exit(1);
+  }
+}
+
 const db = await core.createDbClient({
   databaseUrl: databaseUrl || undefined,
   pgliteDataDir: dataDir,
 });
+
+try {
+  const rows = await db.query("select id from open_mcp_migrations limit 1");
+  if (!rows.rows.length) {
+    console.error(`The database has no migrations applied.\nResolved data directory: ${databaseUrl ? stateDir : dataDir}`);
+    await db.close();
+    process.exit(1);
+  }
+} catch (err) {
+  console.error(err instanceof Error ? err.message : String(err));
+  await db.close();
+  process.exit(1);
+}
 
 try {
   await core.prepareDatabase({

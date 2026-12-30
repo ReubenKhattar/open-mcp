@@ -29,7 +29,7 @@ test.describe("Board version UI", () => {
     await expect(page.getByText("This record changed while you were editing.")).toHaveCount(0);
 
     await page.getByRole("button", { name: "Edit" }).click();
-    await page.getByRole("dialog").locator("input").first().fill(`Draft title ${stamp}`);
+    await page.locator("#drawer-title").fill(`Draft title ${stamp}`);
     const live = await json(origin, `/api/board/${note.id}`);
     await json(origin, `/api/board/${note.id}`, {
       method: "PATCH",
@@ -37,11 +37,11 @@ test.describe("Board version UI", () => {
       body: JSON.stringify({ body: "Changed underneath" }),
     });
     await expect(page.getByText("This record changed while you were editing.")).toBeVisible({ timeout: 10000 });
-    await expect(page.getByRole("dialog").locator("input").first()).toHaveValue(`Draft title ${stamp}`);
+    await expect(page.locator("#drawer-title")).toHaveValue(`Draft title ${stamp}`);
 
     await expect(page.locator("#record-save")).toBeDisabled();
     await expect(page.getByText("This record changed while you were editing.")).toBeVisible();
-    await expect(page.getByRole("dialog").locator("input").first()).toHaveValue(`Draft title ${stamp}`);
+    await expect(page.locator("#drawer-title")).toHaveValue(`Draft title ${stamp}`);
 
     await page.getByPlaceholder("Add a work note. Caller and Watch List are notified unless you are the actor.").fill(`Draft comment ${stamp}`);
     await page.getByRole("button", { name: "Add comment" }).click();
@@ -67,12 +67,12 @@ test.describe("Board version UI", () => {
     await page.getByText(`Own link ${stamp}`).click();
     await expect(page.getByRole("dialog")).toBeVisible();
     await page.getByRole("button", { name: "Edit" }).click();
-    await page.getByRole("dialog").locator("input").first().fill(`Saved after link ${stamp}`);
+    await page.locator("#drawer-title").fill(`Saved after link ${stamp}`);
     await page.getByLabel("Link target record").selectOption(target.id);
     await page.getByRole("button", { name: "Add link" }).click();
     await expect(page.getByRole("dialog").getByRole("button", { name: target.title })).toBeVisible();
     await expect(page.getByText("This record changed while you were editing.")).toHaveCount(0);
-    await expect(page.getByRole("dialog").locator("input").first()).toHaveValue(`Saved after link ${stamp}`);
+    await expect(page.locator("#drawer-title")).toHaveValue(`Saved after link ${stamp}`);
     await page.locator("#record-save").click();
     await expect(page.getByRole("dialog").getByRole("heading", { name: `Saved after link ${stamp}` })).toBeVisible();
     await expect(page.getByText("This record changed while you were editing.")).toHaveCount(0);
@@ -93,7 +93,12 @@ test.describe("Board version UI", () => {
     const note = first.body.note as { id: string };
     const target = second.body.note as { id: string; title: string };
 
+    let remotePatched = false;
     await page.route(`**/api/board/${note.id}/links`, async (route) => {
+      if (route.request().method() !== "POST") {
+        await route.continue();
+        return;
+      }
       const response = await route.fetch();
       const payload = await response.text();
       const live = await json(origin, `/api/board/${note.id}`);
@@ -105,25 +110,32 @@ test.describe("Board version UI", () => {
       if (remote.res.status !== 200) {
         throw new Error(`Remote edit failed: ${remote.res.status} ${JSON.stringify(remote.body)}`);
       }
+      remotePatched = true;
+      const headers = { ...response.headers() };
+      delete headers["content-encoding"];
+      delete headers["content-length"];
       await route.fulfill({
         status: response.status(),
-        headers: response.headers(),
+        headers,
         body: payload,
       });
     });
 
-    await page.goto("/#board");
-    await page.getByText(`Race link ${stamp}`).click();
+    await page.goto(`/#/work/record/${encodeURIComponent(note.id)}`);
     await expect(page.getByRole("dialog")).toBeVisible();
     await page.getByRole("button", { name: "Edit" }).click();
-    await page.getByRole("dialog").locator("input").first().fill(`Draft after race ${stamp}`);
+    await expect(page.locator("#drawer-title")).toBeVisible();
+    await page.locator("#drawer-title").fill(`Draft after race ${stamp}`);
+    await expect(page.getByLabel("Link target record").locator(`option[value="${target.id}"]`)).toHaveCount(1);
     await page.getByLabel("Link target record").selectOption(target.id);
+    const linked = page.waitForResponse((res) => res.url().includes(`/api/board/${note.id}/links`) && res.request().method() === "POST");
     await page.getByRole("button", { name: "Add link" }).click();
+    await linked;
+    expect(remotePatched).toBe(true);
     await expect(page.getByText("This record changed while you were editing.")).toBeVisible({ timeout: 10000 });
-    await expect(page.getByRole("dialog").locator("input").first()).toHaveValue(`Draft after race ${stamp}`);
+    await expect(page.locator("#drawer-title")).toHaveValue(`Draft after race ${stamp}`);
     const save = page.locator("#record-save");
     await expect(save).toBeDisabled();
-    await save.click({ force: true });
     const after = await json(origin, `/api/board/${note.id}`);
     expect((after.body.note as { body: string; title: string }).body).toBe(`Remote during link ${stamp}`);
     expect((after.body.note as { title: string }).title).toBe(`Race link ${stamp}`);

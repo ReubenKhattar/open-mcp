@@ -446,6 +446,8 @@ async function main() {
       console.log(`Health check    : ${effectiveBaseUrl}/api/health`);
       console.log(`MCP endpoint    : ${mcpUrl}`);
       console.log(`Install kind    : ${installKind}`);
+      console.log(`Data directory  : ${resolvedDataDir}`);
+      console.log("Admin CLIs      : pnpm run admin:reset-first-run, admin:hosts, admin:recover, and admin:setup-code use this same directory from any working directory. Relative PGLITE_DATA_DIR values resolve against apps/server.");
       console.log("Bind default    : HOST=127.0.0.1 (set HOST=0.0.0.0 for LAN/Docker).");
       console.log("Admin UI        : set a UI password from a local request. Phone setup uses pnpm run admin:setup-code. Recovery is pnpm run admin:recover. Setup does not write ADMIN_PASSWORD. Agents use the omcp_ API key on /mcp.");
       if (openAdmin) {

@@ -8,7 +8,7 @@
 Use this skill whenever a user asks to check the **Board** or uses any alias above. All of these route to the same Board `/mcp` tools. Your API key label is stamped as `source`. Prefer a Directory handle that matches your key label. Authenticate with `Authorization: Bearer <omcp_ key>` or `X-API-Key: <omcp_ key>`. Both headers use the same Space and scope rules. Results are limited to the caller's Space and key scope. A hidden or foreign id returns MCP `-32004` `Not found.` Do not use the Board admin password, setup code, or `ADMIN_TOKEN`.
 
 ## First run
-Agents do not run first-run setup. An operator who needs the guided setup again stops the server and runs `pnpm run admin:reset-first-run` on Windows PowerShell, macOS, Linux, or Docker, then restarts. `OPEN_MCP_RESET_FIRST_RUN=1` does the same reset on the next start. The reset does not change records, keys, or the admin password. If a password already exists, first run skips the password step and prefills the existing owner.
+Agents do not run first-run setup. An operator who needs the guided setup again stops the server and runs `pnpm run admin:reset-first-run` on Windows PowerShell, macOS, Linux, or Docker. The command prints the resolved data directory, uses the same directory as the server from any working directory, and refuses a missing or unmigrated database. Restart the server and open the Board (sign in first if admin auth is on). The first-run screen opens. `OPEN_MCP_RESET_FIRST_RUN=1` does the same reset on the next start. **Unset `OPEN_MCP_RESET_FIRST_RUN` after that start.** The reset does not change records, keys, or the admin password. If a password already exists, first run skips the password step and prefills the existing owner.
 
 ## Spaces
 
