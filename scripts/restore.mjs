@@ -127,6 +127,27 @@ try {
     revokeAllRestoredKeys: flag("--revoke-all-restored-keys"),
     rollbackPreV2: flag("--rollback-pre-v2"),
   });
+  let boardReady = false;
+  try {
+    await db.query("select 1 from note_hooks limit 1");
+    boardReady = true;
+  } catch {
+    boardReady = false;
+  }
+  if (boardReady) {
+    const notes = await import(pathToFileURL(resolve(ROOT, "packages/tools-notes/dist/index.js")).href);
+    const store = new notes.NotesStore(db, {
+      hookSecret: hookKey,
+      publicUrl: process.env.OPEN_MCP_BASE_URL || envFile.OPEN_MCP_BASE_URL || process.env.OPEN_MCP_PUBLIC_URL || envFile.OPEN_MCP_PUBLIC_URL || process.env.PUBLIC_URL || envFile.PUBLIC_URL || "",
+      globalWebhookUrl: process.env.OPEN_MCP_WEBHOOK_URL || envFile.OPEN_MCP_WEBHOOK_URL || "",
+      startQueueWorker: false,
+    });
+    try {
+      await store.afterBackupRestore();
+    } finally {
+      await store.close();
+    }
+  }
   console.log("Restore complete.");
 } finally {
   await db.close();

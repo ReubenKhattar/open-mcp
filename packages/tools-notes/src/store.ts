@@ -882,7 +882,12 @@ export class NotesStore {
         targetName: "OPEN_MCP_WEBHOOK_URL",
       });
     }
-    const hooks = await this.db.query<HookRow>("select * from note_hooks");
+    let hooks: { rows: HookRow[] };
+    try {
+      hooks = await this.db.query<HookRow>("select * from note_hooks");
+    } catch {
+      return;
+    }
     for (const hook of hooks.rows) {
       if (hook.enabled === false) continue;
       if ((hook.space_id || DEFAULT_SPACE_ID) !== space.id) continue;
@@ -2154,7 +2159,10 @@ export class NotesStore {
     });
 
     if (input.id) {
-      const existing = await this.db.query<HookRow>("select * from note_hooks where id = $1", [input.id]);
+      const space = this.scopedSpace();
+      const existing = space
+        ? await this.db.query<HookRow>("select * from note_hooks where id = $1 and space_id = $2", [input.id, space])
+        : await this.db.query<HookRow>("select * from note_hooks where id = $1", [input.id]);
       const row = existing.rows[0];
       if (!row) throw new Error("Webhook not found");
       const bearerEnc =
@@ -2184,13 +2192,21 @@ export class NotesStore {
       }
       const labels = input.webhookLabels !== undefined ? serializeLabelFilters(input.webhookLabels, { strict: true }) : row.webhook_labels ?? "[]";
       const enabled = input.enabled !== undefined ? Boolean(input.enabled) : row.enabled !== false;
-      const res = await this.db.query<HookRow>(
-        `update note_hooks set name = $2, url = $3, bearer_enc = $4, environment = $5,
-                signing_secret_enc = $6, webhook_labels = $7, enabled = $8,
-                signing_secret_previous_enc = $9, signing_rotated_at = $10, updated_at = now()
-         where id = $1 returning *`,
-        [input.id, name, url, bearerEnc, environment, signingEnc, labels, enabled, previousEnc, rotatedAt],
-      );
+      const res = space
+        ? await this.db.query<HookRow>(
+            `update note_hooks set name = $2, url = $3, bearer_enc = $4, environment = $5,
+                    signing_secret_enc = $6, webhook_labels = $7, enabled = $8,
+                    signing_secret_previous_enc = $9, signing_rotated_at = $10, updated_at = now()
+             where id = $1 and space_id = $11 returning *`,
+            [input.id, name, url, bearerEnc, environment, signingEnc, labels, enabled, previousEnc, rotatedAt, space],
+          )
+        : await this.db.query<HookRow>(
+            `update note_hooks set name = $2, url = $3, bearer_enc = $4, environment = $5,
+                    signing_secret_enc = $6, webhook_labels = $7, enabled = $8,
+                    signing_secret_previous_enc = $9, signing_rotated_at = $10, updated_at = now()
+             where id = $1 returning *`,
+            [input.id, name, url, bearerEnc, environment, signingEnc, labels, enabled, previousEnc, rotatedAt],
+          );
       if (generated) this.lastGeneratedSigningSecret = generated;
       const hook = await this.flagHook(toHook(res.rows[0]));
       if (!hook.enabled) await this.cancelQueuedDeliveries("global", hook.id, "hook_disabled");
@@ -2225,13 +2241,21 @@ export class NotesStore {
   }
 
   async disableHook(id: string): Promise<NoteHookRecord | null> {
-    const existing = await this.db.query<HookRow>("select * from note_hooks where id = $1 limit 1", [id]);
+    const space = this.scopedSpace();
+    const existing = space
+      ? await this.db.query<HookRow>("select * from note_hooks where id = $1 and space_id = $2 limit 1", [id, space])
+      : await this.db.query<HookRow>("select * from note_hooks where id = $1 limit 1", [id]);
     const row = existing.rows[0];
     if (!row) return null;
-    const res = await this.db.query<HookRow>(
-      "update note_hooks set enabled = false, updated_at = now() where id = $1 returning *",
-      [id],
-    );
+    const res = space
+      ? await this.db.query<HookRow>(
+          "update note_hooks set enabled = false, updated_at = now() where id = $1 and space_id = $2 returning *",
+          [id, space],
+        )
+      : await this.db.query<HookRow>(
+          "update note_hooks set enabled = false, updated_at = now() where id = $1 returning *",
+          [id],
+        );
     await this.cancelQueuedDeliveries("global", id, "hook_disabled");
     return this.flagHook(toHook(res.rows[0]));
   }
@@ -3371,7 +3395,8 @@ export class NotesStore {
     id: string,
     options: { immediateRetries?: boolean; force?: boolean } = {},
   ): Promise<void> {
-    const delivery = await this.getDelivery(id);
+    const loaded = await this.db.query<DeliveryRow>("select * from webhook_deliveries where id = $1 limit 1", [id]);
+    const delivery = loaded.rows[0] ? toDelivery(loaded.rows[0]) : null;
     if (!delivery) return;
     if (!options.force && (delivery.status === "delivered" || delivery.status === "dead" || delivery.status === "held")) return;
     if (!options.force && delivery.nextAttemptAt && Date.parse(delivery.nextAttemptAt) > Date.now() + 25) return;
@@ -3495,6 +3520,15 @@ export class NotesStore {
     if (this.closed || this.queueRunning) return;
     this.queueRunning = true;
     try {
+      await runAcrossSpaces(() => this.processDueDeliveriesLocked());
+    } catch {
+      // Database may already be closed during shutdown.
+    } finally {
+      this.queueRunning = false;
+    }
+  }
+
+  private async processDueDeliveriesLocked(): Promise<void> {
       const spaces = await this.db.query<{ space_id: string }>(
         `select distinct coalesce(space_id, 'spc_default') as space_id
            from webhook_deliveries
@@ -3528,11 +3562,6 @@ export class NotesStore {
           if (taken >= 40) break;
         }
       }
-    } catch {
-      // Database may already be closed during shutdown.
-    } finally {
-      this.queueRunning = false;
-    }
   }
 
   async drainDueDeliveries(timeoutMs = 15_000): Promise<void> {
@@ -3962,7 +3991,7 @@ export class NotesStore {
     }
 
     if (imported || updated) this.emitChange("board");
-    await this.emitSpaceCompletion("import.completed", DEFAULT_SPACE_ID, { imported, updated, skipped });
+    await this.emitSpaceCompletion("import.completed", this.spaceId(), { imported, updated, skipped });
     return { imported, updated, skipped };
     } finally {
       this.suppressRecordWebhooks = false;

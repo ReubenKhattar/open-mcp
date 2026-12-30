@@ -1,7 +1,7 @@
 import { createHmac } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { CORE_MIGRATIONS, createDbClient, runMigrations, type DbClient } from "@open-mcp/core";
+import { CORE_MIGRATIONS, createDbClient, runAcrossSpaces, runMigrations, type DbClient } from "@open-mcp/core";
 import {
   NOTES_MIGRATIONS,
   NotesStore,
@@ -232,7 +232,7 @@ describe("Board webhook Space payload, signatures, and queues", () => {
       [member.id, member.name, member.webhookUrl],
     );
     await store.processDelivery("del-mismatch", { force: true });
-    const delivery = await store.getDelivery("del-mismatch");
+    const delivery = await runAcrossSpaces(() => store.getDelivery("del-mismatch"));
     expect(delivery?.status).toBe("dead");
     expect(delivery?.deadReason).toBe("space_mismatch");
   });
@@ -377,8 +377,8 @@ describe("Board webhook Space payload, signatures, and queues", () => {
         [beta.id, beta.url],
       );
       await store.processDueDeliveries();
-      const betaDelivery = await store.getDelivery("fair-b-0");
-      const alpha0 = await store.getDelivery("fair-a-0");
+      const betaDelivery = await runAcrossSpaces(() => store.getDelivery("fair-b-0"));
+      const alpha0 = await runAcrossSpaces(() => store.getDelivery("fair-a-0"));
       expect(alpha0?.status).toBe("delivered");
       expect(betaDelivery?.status).toBe("delivered");
     }, 20);
@@ -409,8 +409,11 @@ describe("Board webhook Space payload, signatures, and queues", () => {
         for: "",
         project: "Inbox",
       });
-      const deliveries = await firehose.listDeliveries({ recordId: "note-other", targetId: "env" });
-      expect(deliveries).toHaveLength(0);
+      const deliveries = await db.query<{ id: string }>(
+        "select id from webhook_deliveries where record_id = $1 and target_id = $2",
+        ["note-other", "env"],
+      );
+      expect(deliveries.rows).toHaveLength(0);
     } finally {
       await firehose.close();
     }
