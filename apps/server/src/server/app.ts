@@ -87,7 +87,8 @@ export async function createOpenMcpApp(
     hookKey: config.hookSecret,
     mirrorDir: process.env.OPEN_MCP_BACKUP_MIRROR_DIR,
   });
-  flushMirrorQueue({ stateDir, hookKey: config.hookSecret, mirrorDir: process.env.OPEN_MCP_BACKUP_MIRROR_DIR });
+  const mirrorCtx = { stateDir, hookKey: config.hookSecret, mirrorDir: process.env.OPEN_MCP_BACKUP_MIRROR_DIR };
+  flushMirrorQueue(mirrorCtx);
 
   const keyStore = new ApiKeyStore(db, {
     stateDir,
@@ -1302,6 +1303,24 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
     sweepTimer.unref();
   }
 
+  const mirrorFlushMs = Number(process.env.OPEN_MCP_MIRROR_FLUSH_MS ?? 300_000);
+  let mirrorFlushRunning = false;
+  const mirrorTimer =
+    Number.isFinite(mirrorFlushMs) && mirrorFlushMs > 0
+      ? setInterval(() => {
+          if (mirrorFlushRunning) return;
+          mirrorFlushRunning = true;
+          try {
+            flushMirrorQueue(mirrorCtx);
+          } finally {
+            mirrorFlushRunning = false;
+          }
+        }, mirrorFlushMs)
+      : undefined;
+  if (mirrorTimer && typeof mirrorTimer === "object" && "unref" in mirrorTimer) {
+    mirrorTimer.unref();
+  }
+
   return {
     app,
     db,
@@ -1312,6 +1331,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
     bus,
     async close() {
       if (sweepTimer) clearInterval(sweepTimer);
+      if (mirrorTimer) clearInterval(mirrorTimer);
       await notesStore.close();
       await db.close();
     },

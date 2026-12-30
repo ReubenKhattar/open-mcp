@@ -40,18 +40,33 @@ function deriveKey(hookKey: string): Buffer {
   return Buffer.from(hkdfSync("sha256", hookKey, Buffer.alloc(0), "open-mcp-backup-v1", 32));
 }
 
+function backupAad(header: Pick<BackupHeader, "format" | "version" | "key_id" | "install_id" | "created_at" | "reason">): Buffer {
+  return Buffer.from(JSON.stringify({
+    format: header.format,
+    version: header.version,
+    key_id: header.key_id,
+    install_id: header.install_id,
+    created_at: header.created_at,
+    reason: header.reason,
+  }), "utf8");
+}
+
 export function encryptBackup(snapshot: BackupSnapshot, hookKey: string, reason: string): BackupHeader {
   const key = usableHookKey(hookKey);
   const nonce = randomBytes(12);
-  const cipher = createCipheriv("aes-256-gcm", deriveKey(key), nonce);
-  const ciphertext = Buffer.concat([cipher.update(JSON.stringify(snapshot), "utf8"), cipher.final()]);
-  return {
-    format: "open-mcp-backup",
-    version: 1,
+  const headerBase = {
+    format: "open-mcp-backup" as const,
+    version: 1 as const,
     key_id: hookKeyId(key),
     install_id: snapshot.installId,
     created_at: new Date().toISOString(),
     reason,
+  };
+  const cipher = createCipheriv("aes-256-gcm", deriveKey(key), nonce);
+  cipher.setAAD(backupAad(headerBase));
+  const ciphertext = Buffer.concat([cipher.update(JSON.stringify(snapshot), "utf8"), cipher.final()]);
+  return {
+    ...headerBase,
     nonce: nonce.toString("base64"),
     tag: cipher.getAuthTag().toString("base64"),
     ciphertext: ciphertext.toString("base64"),
@@ -65,12 +80,20 @@ export function decryptBackup(header: BackupHeader, hookKey: string): BackupSnap
     if (hookKeyId(candidate) !== header.key_id) continue;
     try {
       const decipher = createDecipheriv("aes-256-gcm", deriveKey(candidate), Buffer.from(header.nonce, "base64"));
+      decipher.setAAD(backupAad(header));
       decipher.setAuthTag(Buffer.from(header.tag, "base64"));
       const plain = Buffer.concat([
         decipher.update(Buffer.from(header.ciphertext, "base64")),
         decipher.final(),
       ]).toString("utf8");
-      return JSON.parse(plain) as BackupSnapshot;
+      const snapshot = JSON.parse(plain) as BackupSnapshot;
+      if (snapshot.installId !== header.install_id) {
+        throw new Error("Backup header install_id does not match the decrypted snapshot");
+      }
+      if (snapshot.denylist?.installId && snapshot.denylist.installId !== snapshot.installId) {
+        throw new Error("Backup denylist install id does not match the decrypted snapshot");
+      }
+      return snapshot;
     } catch (err) {
       lastError = err;
     }
@@ -154,7 +177,7 @@ export async function previewRestore(options: {
   const header = readBackupFile(options.backupPath);
   const snapshot = decryptBackup(header, options.hookKey);
   const local = readDenylist(options.stateDir);
-  const sameInstall = Boolean(local && header.install_id && local.installId === header.install_id);
+  const sameInstall = Boolean(local && snapshot.installId && local.installId === snapshot.installId);
   const dbRevoked = await currentRevocations(options.db);
   if (sameInstall && local) {
     const revoked = unionDenylist([...local.entries, ...snapshot.denylist.entries, ...dbRevoked]);
@@ -189,6 +212,10 @@ function revokedRows(snapshot: BackupSnapshot): DenylistEntry[] {
     .map((row) => ({ id: String(row.id), tokenHash: String(row.token_hash ?? "") }));
 }
 
+async function databaseHasRestorableData(db: DbClient): Promise<boolean> {
+  return !(await databaseLooksFresh(db));
+}
+
 async function currentRevocations(db: DbClient): Promise<DenylistEntry[]> {
   try {
     const res = await db.query<{ id: string; token_hash: string }>(
@@ -200,10 +227,56 @@ async function currentRevocations(db: DbClient): Promise<DenylistEntry[]> {
   }
 }
 
+async function currentRevocationsOrEmpty(db: DbClient): Promise<DenylistEntry[]> {
+  return currentRevocations(db);
+}
+
+async function databaseLooksFresh(db: DbClient): Promise<boolean> {
+  try {
+    const tables = await listTables(db);
+    for (const table of tables) {
+      if (table === "open_mcp_migrations") continue;
+      const rows = await db.query(`select 1 as present from ${quoteIdent(table)} limit 1`);
+      if (rows.rows.length) return false;
+    }
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+async function resetOwnedSequences(tx: DbClient): Promise<void> {
+  const serials = await tx.query<{ table_name: string; column_name: string; seq_name: string | null }>(
+    `select c.relname as table_name,
+            a.attname as column_name,
+            pg_get_serial_sequence(quote_ident(n.nspname) || '.' || quote_ident(c.relname), a.attname) as seq_name
+       from pg_class c
+       join pg_namespace n on n.oid = c.relnamespace
+       join pg_attribute a on a.attrelid = c.oid
+      where n.nspname = 'public'
+        and c.relkind = 'r'
+        and a.attnum > 0
+        and not a.attisdropped`,
+  );
+  for (const row of serials.rows) {
+    if (!row.seq_name) continue;
+    const maxRes = await tx.query<{ max: string | number | null }>(
+      `select max(${quoteIdent(row.column_name)}) as max from ${quoteIdent(row.table_name)}`,
+    );
+    const max = maxRes.rows[0]?.max;
+    if (max == null) {
+      await tx.query("select setval($1::regclass, 1, false)", [row.seq_name]);
+    } else {
+      await tx.query("select setval($1::regclass, $2::bigint, true)", [row.seq_name, max]);
+    }
+  }
+}
+
 export async function restoreBackup(options: {
   db: DbClient;
   stateDir: string;
   backupPath: string;
+  backupDir?: string;
   hookKey: string;
   mirrorDir?: string;
   keepKeysInactive?: boolean;
@@ -213,6 +286,24 @@ export async function restoreBackup(options: {
   const preview = await previewRestore(options);
   if (preview.inactiveKeys && !options.keepKeysInactive && !options.revokeAllRestoredKeys) {
     throw new Error("Disaster restore needs --keep-keys-inactive or --revoke-all-restored-keys");
+  }
+  const localBefore = readDenylist(options.stateDir);
+  if (!localBefore) {
+    ensureDenylist(options.stateDir, await currentRevocationsOrEmpty(options.db), await databaseLooksFresh(options.db));
+  }
+  const { backupDir } = await import("./state-dir.js");
+  try {
+    await writeBackup({
+      db: options.db,
+      stateDir: options.stateDir,
+      backupDir: options.backupDir?.trim() || backupDir(options.stateDir),
+      hookKey: options.hookKey,
+      reason: "pre_restore",
+      mirrorDir: options.mirrorDir,
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    throw new Error(`Pre-restore backup failed: ${message}`);
   }
   const header = readBackupFile(options.backupPath);
   const snapshot = decryptBackup(header, options.hookKey);
@@ -235,6 +326,7 @@ export async function restoreBackup(options: {
         );
       }
     }
+    await resetOwnedSequences(tx);
     const keys = await tx.query<{ id: string; token_hash: string; status: string }>(
       "select id, token_hash, status from mcp_keys",
     );
@@ -308,7 +400,8 @@ export async function prepareDatabase(options: {
   ensureDenylist(options.stateDir, revoked, fresh);
   const pending = await pendingMigrationIds(options.db, options.migrations);
   let backupPath: string | null = null;
-  if (pending.length) {
+  // An empty database has nothing to restore, so skip the pre-migration snapshot.
+  if (pending.length && (await databaseHasRestorableData(options.db))) {
     backupPath = await writeBackup({
       db: options.db,
       stateDir: options.stateDir,

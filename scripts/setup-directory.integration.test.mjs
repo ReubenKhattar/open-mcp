@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
+import { findFreePort } from "./port.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const SETUP = resolve(ROOT, "scripts/setup.mjs");
@@ -46,10 +47,13 @@ describe("scripts/setup.mjs directory seeding", () => {
     const dir = mkdtempSync(join(tmpdir(), "open-mcp-setup-dir-"));
     tempDirs.push(dir);
     const dataDir = join(dir, "data");
+    const port = await findFreePort({ startPort: 45200, host: "127.0.0.1", maxAttempts: 200 });
     const result = await runSetup([
       "--non-interactive",
       "--label",
       "setup-directory-test",
+      "--port",
+      String(port),
       "--owner",
       "Roob",
       "--owner-handle",

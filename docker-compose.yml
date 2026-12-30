@@ -13,7 +13,7 @@ services:
       ADMIN_PASSWORD: "${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in .env; required because the container binds 0.0.0.0}"
       # Uncomment to use external PostgreSQL instead of embedded PGlite:
       # DATABASE_URL: "postgres://postgres:postgres@db:5432/open_mcp"
-      # OPEN_MCP_HOOK_KEY: "replace-with-a-long-random-secret"
+      OPEN_MCP_HOOK_KEY: "${OPEN_MCP_HOOK_KEY:?Set OPEN_MCP_HOOK_KEY in .env; required for webhook secrets and encrypted backups}"
     volumes:
       - open_mcp_data:/data
 

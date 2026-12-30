@@ -1,5 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes } from "node:crypto";
 import {
+  chmodSync,
   closeSync,
   existsSync,
   fsyncSync,
@@ -42,20 +43,40 @@ function sleep(ms: number): void {
   }
 }
 
-export function durableWriteJson(filePath: string, value: unknown): void {
+export interface DurableWriteHooks {
+  renameSync?: typeof renameSync;
+  fsyncSync?: typeof fsyncSync;
+  openSync?: typeof openSync;
+  platform?: NodeJS.Platform;
+}
+
+function restrictOwnerOnly(filePath: string): void {
+  try {
+    chmodSync(filePath, 0o600);
+  } catch {
+    // Windows and some filesystems ignore POSIX modes.
+  }
+}
+
+export function durableWriteJson(filePath: string, value: unknown, hooks: DurableWriteHooks = {}): void {
+  const rename = hooks.renameSync ?? renameSync;
+  const fsync = hooks.fsyncSync ?? fsyncSync;
+  const open = hooks.openSync ?? openSync;
+  const platform = hooks.platform ?? process.platform;
   mkdirSync(dirname(filePath), { recursive: true });
   const tempPath = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  const fd = openSync(tempPath, "w");
+  const fd = open(tempPath, "w", 0o600);
   try {
     writeFileSync(fd, `${JSON.stringify(value, null, 2)}\n`);
-    fsyncSync(fd);
+    fsync(fd);
   } finally {
     closeSync(fd);
   }
+  restrictOwnerOnly(tempPath);
   let lastError: unknown;
   for (let attempt = 0; attempt < 8; attempt++) {
     try {
-      renameSync(tempPath, filePath);
+      rename(tempPath, filePath);
       lastError = null;
       break;
     } catch (err) {
@@ -66,28 +87,34 @@ export function durableWriteJson(filePath: string, value: unknown): void {
     }
   }
   if (lastError) throw lastError;
-  if (process.platform !== "win32") {
-    const dirFd = openSync(dirname(filePath), "r");
+  restrictOwnerOnly(filePath);
+  if (platform !== "win32") {
+    const dirFd = open(dirname(filePath), "r");
     try {
-      fsyncSync(dirFd);
+      fsync(dirFd);
     } finally {
       closeSync(dirFd);
     }
   }
 }
 
+export function denylistPathFor(stateDir: string): string {
+  return denylistPath(stateDir);
+}
+
 export function readDenylist(stateDir: string): DenylistFile | null {
   const path = denylistPath(stateDir);
   if (!existsSync(path)) return null;
+  let parsed: DenylistFile;
   try {
-    const parsed = JSON.parse(readFileSync(path, "utf8")) as DenylistFile;
-    if (!parsed || parsed.version !== DENYLIST_VERSION || !parsed.installId || !Array.isArray(parsed.entries)) {
-      return null;
-    }
-    return parsed;
+    parsed = JSON.parse(readFileSync(path, "utf8")) as DenylistFile;
   } catch {
-    return null;
+    throw new Error(`Revoked-key denylist is unreadable: ${path}. Refusing to mint a new install id.`);
   }
+  if (!parsed || parsed.version !== DENYLIST_VERSION || !parsed.installId || !Array.isArray(parsed.entries)) {
+    throw new Error(`Revoked-key denylist is unreadable: ${path}. Refusing to mint a new install id.`);
+  }
+  return parsed;
 }
 
 export function writeDenylist(stateDir: string, file: DenylistFile): void {
@@ -114,6 +141,9 @@ export function denylistHas(file: DenylistFile | null, id: string, tokenHash: st
 export function ensureDenylist(stateDir: string, revoked: DenylistEntry[], fresh: boolean): DenylistFile {
   const existing = readDenylist(stateDir);
   if (existing) return existing;
+  if (!fresh && existsSync(denylistPath(stateDir))) {
+    throw new Error(`Revoked-key denylist is unreadable: ${denylistPath(stateDir)}. Refusing to mint a new install id.`);
+  }
   const file: DenylistFile = {
     version: DENYLIST_VERSION,
     installId: randomBytes(16).toString("hex"),
@@ -236,15 +266,21 @@ export function mirrorQueuePending(stateDir: string): boolean {
   }
 }
 
+let mirrorFlushInFlight = false;
+
 export function flushMirrorQueue(ctx: RevocationContext): void {
+  if (mirrorFlushInFlight) return;
   if (!mirrorQueuePending(ctx.stateDir)) return;
   const file = readDenylist(ctx.stateDir);
   const mirrorDir = ctx.mirrorDir?.trim() || process.env.OPEN_MCP_BACKUP_MIRROR_DIR?.trim();
   if (!file || !mirrorDir) return;
+  mirrorFlushInFlight = true;
   try {
     writeMirror(ctx, file, mirrorDir);
     clearMirrorQueue(ctx.stateDir);
   } catch {
     // Keep the pending marker.
+  } finally {
+    mirrorFlushInFlight = false;
   }
 }

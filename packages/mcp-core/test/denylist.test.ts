@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, openSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -39,5 +39,55 @@ describe("revoked key denylist", () => {
     const path = join(dir, "sample.json");
     durableWriteJson(path, { ok: true });
     expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ ok: true });
+  });
+
+  it("refuses an unreadable denylist instead of minting a new install id", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omcp-deny-"));
+    writeFileSync(join(dir, "revoked-keys.json"), "{broken");
+    expect(() => readDenylist(dir)).toThrow("unreadable");
+    expect(() => ensureDenylist(dir, [], false)).toThrow("unreadable");
+  });
+
+  it("writes denylist files with owner-only permissions", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omcp-deny-"));
+    const file = ensureDenylist(dir, [], true);
+    if (process.platform !== "win32") {
+      expect(statSync(join(dir, "revoked-keys.json")).mode & 0o777).toBe(0o600);
+    }
+    expect(file.installId).toHaveLength(32);
+  });
+
+  it("retries EPERM and EBUSY rename failures", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omcp-deny-"));
+    const path = join(dir, "retry.json");
+    let attempts = 0;
+    durableWriteJson(path, { retried: true }, {
+      renameSync: (from, to) => {
+        attempts += 1;
+        if (attempts < 3) {
+          const err = new Error("busy") as NodeJS.ErrnoException;
+          err.code = attempts === 1 ? "EPERM" : "EBUSY";
+          throw err;
+        }
+        renameSync(from, to);
+      },
+    });
+    expect(attempts).toBe(3);
+    expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ retried: true });
+  });
+
+  it("skips the directory fsync on Windows", () => {
+    const dir = mkdtempSync(join(tmpdir(), "omcp-deny-"));
+    const path = join(dir, "win.json");
+    const opened: string[] = [];
+    durableWriteJson(path, { windows: true }, {
+      platform: "win32",
+      openSync: ((filePath: string, flags: string, mode?: number) => {
+        opened.push(String(filePath));
+        return openSync(filePath, flags, mode);
+      }) as typeof import("node:fs").openSync,
+    });
+    expect(opened.some((item) => item === dir)).toBe(false);
+    expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ windows: true });
   });
 });

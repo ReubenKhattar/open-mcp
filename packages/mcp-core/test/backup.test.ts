@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -160,5 +160,60 @@ describe("encrypted backups", () => {
     });
     const rows = await freshDb.query<{ status: string }>("select status from mcp_keys");
     expect(rows.rows.every((row) => row.status === "revoked")).toBe(true);
+  });
+
+  it("rejects a backup whose header fields were edited", async () => {
+    const { db, stateDir, backupDir } = await openDb();
+    opened.push(db);
+    const file = await writeBackup({ db, stateDir, backupDir, hookKey: HOOK, reason: "manual" });
+    const original = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+    const fields: Array<[string, unknown]> = [
+      ["install_id", "ffffffffffffffffffffffffffffffff"],
+      ["key_id", "deadbeef"],
+      ["version", 2],
+      ["format", "other-backup"],
+      ["created_at", "1999-01-01T00:00:00.000Z"],
+      ["reason", "tampered"],
+    ];
+    for (const [field, value] of fields) {
+      const tampered = { ...original, [field]: value };
+      const path = join(stateDir, `tampered-${field}.json`);
+      writeFileSync(path, `${JSON.stringify(tampered)}\n`);
+      await expect(previewRestore({ db, stateDir, backupPath: path, hookKey: HOOK })).rejects.toThrow();
+    }
+  });
+
+  it("aborts restore when the pre-restore backup cannot be written", async () => {
+    const { db, stateDir, backupDir } = await openDb();
+    opened.push(db);
+    const keys = new ApiKeyStore(db, { stateDir, hookKey: HOOK });
+    const created = await keys.createKey({ label: "keep-me" });
+    const file = await writeBackup({ db, stateDir, backupDir, hookKey: HOOK, reason: "manual" });
+    await db.query("update mcp_keys set label = 'changed' where id = $1", [created.key.id]);
+    const blocked = join(stateDir, "not-a-dir");
+    writeFileSync(blocked, "nope");
+    await expect(restoreBackup({
+      db,
+      stateDir,
+      backupPath: file,
+      backupDir: blocked,
+      hookKey: HOOK,
+    })).rejects.toThrow("Pre-restore backup failed");
+    const row = await db.query<{ label: string }>("select label from mcp_keys where id = $1", [created.key.id]);
+    expect(row.rows[0]?.label).toBe("changed");
+  });
+
+  it("refuses to start when the denylist file is unreadable", async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "omcp-bad-deny-"));
+    writeFileSync(join(stateDir, "revoked-keys.json"), "{not-json");
+    const db = await createDbClient({ pgliteDataDir: join(stateDir, "db") });
+    opened.push(db);
+    await expect(prepareDatabase({
+      db,
+      migrations: CORE_MIGRATIONS,
+      stateDir,
+      backupDir: join(stateDir, "backups"),
+      hookKey: HOOK,
+    })).rejects.toThrow("unreadable");
   });
 });

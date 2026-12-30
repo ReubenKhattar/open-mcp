@@ -50,7 +50,7 @@ The Node server binds `127.0.0.1` by default and prints the actual bound host an
 Useful `pnpm run setup` flags: `--owner <name>`, `--owner-handle <handle>`, `--bot <name>`, `--bot-handle <handle>`, `--bot-role <role>`, `--bot-webhook <url>`, `--bot-secret <value>`, `--label <name>`, `--group <name>` (optional), `--port <port>`, `--base-url <url>`, `--data-dir <path>`, `--env-file <path>`, `--non-interactive`.
 
 What `pnpm run setup` does automatically:
-1. Creates `.env` from `.env.example` with a fresh 64-hex-character `OPEN_MCP_HOOK_KEY` and a random `ADMIN_PASSWORD` (never overwrites an existing secret). If an existing `.env` has no admin secret, setup appends a generated `ADMIN_PASSWORD`. The password is printed once and stored in `.env`. Store `OPEN_MCP_HOOK_KEY` separately from backups, for example in a password manager. Setup also creates the install id and `revoked-keys.json`.
+1. Creates `.env` from `.env.example` with a fresh 64-hex-character `OPEN_MCP_HOOK_KEY` and a random `ADMIN_PASSWORD` (never overwrites an existing secret). If an existing `.env` has no hook key, setup appends a generated `OPEN_MCP_HOOK_KEY`. If an existing `.env` has no admin secret, setup appends a generated `ADMIN_PASSWORD`. The password is printed once and stored in `.env`. `OPEN_MCP_HOOK_KEY` is required. Store it separately from backups, for example in a password manager. Setup also creates the install id and `revoked-keys.json`. A pre-migration backup is skipped when the database is empty.
 2. Builds all workspace packages (`pnpm build`).
 3. Runs database migrations on PGlite (or `DATABASE_URL` if set).
 4. Seeds the human Directory owner (`kind: user`) and optionally onboards a bot with webhook URL/secret in one step.
@@ -78,7 +78,7 @@ cd open-mcp
 cp .env.example .env
 # Generate a 64-hex-char hook encryption key and append it to .env:
 node -e "console.log('OPEN_MCP_HOOK_KEY=' + require('crypto').randomBytes(32).toString('hex'))" >> .env
-# Required: admin stays locked without ADMIN_PASSWORD, and Docker binds 0.0.0.0.
+# Required: admin stays locked without ADMIN_PASSWORD, Docker binds 0.0.0.0, and OPEN_MCP_HOOK_KEY is required.
 node -e "console.log('ADMIN_PASSWORD=' + require('crypto').randomBytes(18).toString('base64url'))" >> .env
 docker compose up -d --build
 ```

@@ -237,7 +237,16 @@ async function main() {
     } else {
       console.log(`[open-mcp setup] Using existing env file: ${envPath} (not overwritten).`);
       const existing = readEnvFile(envPath);
-      if (!existing.ADMIN_PASSWORD && !existing.ADMIN_TOKEN) {
+      if (!existing.OPEN_MCP_HOOK_KEY) {
+        const hookKey = randomBytes(32).toString("hex");
+        const current = readFileSync(envPath, "utf8");
+        writeFileSync(envPath, `${current.trimEnd()}\nOPEN_MCP_HOOK_KEY=${hookKey}\n`, { encoding: "utf8", mode: 0o600 });
+        try { chmodSync(envPath, 0o600); } catch { /* Windows may ignore POSIX modes. */ }
+        console.log(`[open-mcp setup] Added OPEN_MCP_HOOK_KEY to ${envPath}.`);
+        console.log("[open-mcp setup] Store OPEN_MCP_HOOK_KEY separately from backups, for example in a password manager. Backups cannot be decrypted without it.");
+      }
+      const afterHook = readEnvFile(envPath);
+      if (!afterHook.ADMIN_PASSWORD && !afterHook.ADMIN_TOKEN) {
         const adminPassword = randomBytes(24).toString("base64url");
         const current = readFileSync(envPath, "utf8");
         writeFileSync(envPath, `${current.trimEnd()}\nADMIN_PASSWORD=${adminPassword}\n`, { encoding: "utf8", mode: 0o600 });

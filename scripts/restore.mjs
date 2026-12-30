@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
-const ROOT = resolve(new URL(".", import.meta.url).pathname, "..");
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 function arg(name) {
   const index = process.argv.indexOf(name);
@@ -120,6 +120,7 @@ try {
     db,
     stateDir,
     backupPath: resolve(file),
+    backupDir: core.backupDir(stateDir),
     hookKey,
     mirrorDir: process.env.OPEN_MCP_BACKUP_MIRROR_DIR || envFile.OPEN_MCP_BACKUP_MIRROR_DIR,
     keepKeysInactive: flag("--keep-keys-inactive"),
