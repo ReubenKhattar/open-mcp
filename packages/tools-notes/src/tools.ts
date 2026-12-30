@@ -1007,6 +1007,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           webhook_bearer: str,
           webhook_signing_secret: str,
           generate_signing_secret: { type: "boolean" },
+          webhook_enabled: { type: "boolean", description: "Turn the group webhook on or off. Setting a URL on a group that had none turns it on unless this is false." },
           webhook_labels: { type: "array", items: str },
         },
         ["id"],
@@ -1021,6 +1022,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           ...(args.webhook_bearer !== undefined ? { webhookBearer: cut(args.webhook_bearer, 500) } : {}),
           ...(args.webhook_signing_secret !== undefined ? { webhookSigningSecret: cut(args.webhook_signing_secret, 500) } : {}),
           ...(args.generate_signing_secret === true ? { generateSigningSecret: true } : {}),
+          ...(args.webhook_enabled !== undefined ? { webhookEnabled: args.webhook_enabled === true } : {}),
           ...(args.webhook_labels !== undefined ? { webhookLabels: parseLabelFilters(args.webhook_labels, { strict: true }).entries } : {}),
         });
         return {
@@ -1158,7 +1160,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     // 34. update_directory_member
     {
       name: "update_directory_member",
-      description: "Update a Directory member's name, handle, kind, role, webhook URL, Bearer secret, signing secret, label subscriptions, or event preferences. generate_signing_secret rotates the HMAC secret: for 24 hours Board sends X-Open-MCP-Signature for the new secret and X-Open-MCP-Signature-Previous for the old secret, both sha256=<hex>. Disabling or clearing the webhook cancels queued deliveries. Secrets are never returned except a generated signing secret shown once.",
+      description: "Update a Directory member's name, handle, kind, role, webhook URL, Bearer secret, signing secret, webhook_enabled, label subscriptions, or event preferences. generate_signing_secret rotates the HMAC secret: for 24 hours Board sends X-Open-MCP-Signature for the new secret and X-Open-MCP-Signature-Previous for the old secret, both sha256=<hex>. A cleared signing secret stays cleared on later edits. Setting a URL on a member that had none turns the webhook on unless webhook_enabled is false. Disabling or clearing the webhook cancels queued deliveries. Secrets are never returned except a generated signing secret shown once.",
       inputSchema: schema(
         {
           id: { ...str, description: "Member id, handle, or name." },
@@ -1170,6 +1172,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           webhook_secret: str,
           webhook_signing_secret: str,
           generate_signing_secret: { type: "boolean" },
+          webhook_enabled: { type: "boolean", description: "Turn the member webhook on or off. Setting a URL on a member that had none turns it on unless this is false." },
           webhook_labels: { type: "array", items: str },
           webhook_events: { type: "array", items: str },
         },
@@ -1186,6 +1189,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           ...(args.webhook_secret !== undefined ? { webhookSecret: cut(args.webhook_secret, 500) } : {}),
           ...(args.webhook_signing_secret !== undefined ? { webhookSigningSecret: cut(args.webhook_signing_secret, 500) } : {}),
           ...(args.generate_signing_secret === true ? { generateSigningSecret: true } : {}),
+          ...(args.webhook_enabled !== undefined ? { webhookEnabled: args.webhook_enabled === true } : {}),
           ...(args.webhook_labels !== undefined ? { webhookLabels: parseLabelFilters(args.webhook_labels, { strict: true }).entries } : {}),
           ...(args.webhook_events !== undefined ? { webhookEvents: parseWebhookEvents(args.webhook_events) } : {}),
         });
@@ -1586,7 +1590,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
 
     {
       name: "create_global_webhook",
-      description: "Create or update a global firehose webhook in the current Space. A new hook generates an HMAC secret by default. webhook_labels accepts include labels such as for:alfred and exclude labels such as -watchdog. Empty filters fire for every record in that Space. Excludes win over includes. A hook cannot receive another Space's events. Secrets are encrypted at rest and never returned.",
+      description: "Create or update a global firehose webhook in the current Space. A new hook generates an HMAC secret by default. A cleared signing secret stays cleared on later edits. webhook_enabled turns the hook on or off; setting a URL on a hook that had none turns it on unless webhook_enabled is false. webhook_labels accepts include labels such as for:alfred and exclude labels such as -watchdog. Empty filters fire for every record in that Space. Excludes win over includes. A hook cannot receive another Space's events. Secrets are encrypted at rest and never returned.",
       inputSchema: schema(
         {
           name: str,
@@ -1594,6 +1598,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           bearer: str,
           signing_secret: str,
           generate_signing_secret: { type: "boolean" },
+          webhook_enabled: { type: "boolean", description: "Turn the global hook on or off." },
           webhook_labels: { type: "array", items: str, description: "Include labels, or excludes prefixed with -, e.g. for:alfred or -watchdog." },
           environment: { ...str, description: "all, preview, or production." },
           id: str,
@@ -1611,6 +1616,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           bearer: optional(args, "bearer", 500) || undefined,
           signingSecret: optional(args, "signing_secret", 500) || undefined,
           generateSigningSecret: args.generate_signing_secret === true,
+          webhookEnabled: args.webhook_enabled !== undefined ? args.webhook_enabled === true : undefined,
           webhookLabels: args.webhook_labels !== undefined ? parseLabelFilters(args.webhook_labels, { strict: true }).entries : undefined,
           environment,
         });

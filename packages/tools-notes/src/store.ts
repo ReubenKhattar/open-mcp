@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { currentSpaceId, resolveSpaceRef, runAcrossSpaces, runWithSpace, spaceFilterId, type DbClient } from "@open-mcp/core";
 import {
@@ -608,7 +609,7 @@ export class NotesStore {
   private readonly inFlight = new Set<string>();
   private closed = false;
   private settingsCache: BoardSettings | null = null;
-  private suppressRecordWebhooks = false;
+  private readonly suppressRecordWebhooks = new AsyncLocalStorage<boolean>();
   private readonly publicUrlOption?: string;
   lastGeneratedSigningSecret = "";
   lastLabelDeleteWarning = "";
@@ -768,16 +769,20 @@ export class NotesStore {
     return { id, slug: id };
   }
 
-  private async recordSpaceId(recordId: string): Promise<string> {
-    if (!recordId) return DEFAULT_SPACE_ID;
+  private recordWebhooksSuppressed(): boolean {
+    return this.suppressRecordWebhooks.getStore() === true;
+  }
+
+  private async recordSpaceId(recordId: string): Promise<string | null> {
+    if (!recordId) return null;
     try {
       const res = await this.db.query<{ space_id: string | null }>(
         "select space_id from board_notes where id = $1 limit 1",
         [recordId],
       );
-      return res.rows[0]?.space_id || DEFAULT_SPACE_ID;
+      return res.rows[0]?.space_id || null;
     } catch {
-      return DEFAULT_SPACE_ID;
+      return null;
     }
   }
 
@@ -826,6 +831,10 @@ export class NotesStore {
     return res.rowCount;
   }
 
+  /**
+   * Mark queued deliveries in one Space dead. Call this before a Space delete or
+   * Board reset removes that Space's hooks, so the worker does not send them.
+   */
   async cancelSpaceDeliveries(spaceId: string, reason = "space_deleted"): Promise<number> {
     const res = await this.db.query(
       `update webhook_deliveries
@@ -898,25 +907,41 @@ export class NotesStore {
     }
   }
 
-  async afterBackupRestore(spaceId = DEFAULT_SPACE_ID): Promise<void> {
-    await this.emitSpaceCompletion("restore.completed", spaceId);
+  async afterBackupRestore(spaceId?: string): Promise<void> {
+    if (spaceId?.trim()) {
+      await this.emitSpaceCompletion("restore.completed", spaceId);
+      return;
+    }
+    let spaces: { id: string }[] = [];
+    try {
+      const res = await this.db.query<{ id: string }>("select id from spaces order by id asc");
+      spaces = res.rows;
+    } catch {
+      spaces = [];
+    }
+    if (spaces.length === 0) {
+      await this.emitSpaceCompletion("restore.completed", DEFAULT_SPACE_ID);
+      return;
+    }
+    for (const space of spaces) {
+      await this.emitSpaceCompletion("restore.completed", space.id);
+    }
   }
 
-  async deleteLabel(name: string): Promise<{ removedFromRecords: number; disabledHooks: string[]; warning: string }> {
-    const label = name.trim().toLowerCase();
-    if (!label) throw new Error("Label name is required");
-    this.lastLabelDeleteWarning = "";
-    const notes = await this.db.query<{ id: string; tags: string }>("select id, tags from board_notes");
-    let removedFromRecords = 0;
-    for (const note of notes.rows) {
-      const tags = note.tags.split(",").map((item) => item.trim()).filter(Boolean);
-      if (!tags.some((item) => item.toLowerCase() === label)) continue;
-      const next = tags.filter((item) => item.toLowerCase() !== label);
-      await this.db.query("update board_notes set tags = $2, updated_at = now() where id = $1", [note.id, next.join(",")]);
-      removedFromRecords++;
-    }
-
+  /**
+   * Disable member, group, and global hooks in one Space when a deleted label was
+   * their last include or exclude filter. PR 4 owns the Space-scoped deleteLabel
+   * body; after that lands, call this helper from that deleteLabel.
+   */
+  async disableHooksLosingLastLabelFilter(
+    spaceId: string,
+    labelName: string,
+  ): Promise<{ disabledHooks: string[]; warning: string }> {
+    const label = labelName.trim().toLowerCase();
+    const space = spaceId.trim() || DEFAULT_SPACE_ID;
     const disabledHooks: string[] = [];
+    if (!label) return { disabledHooks, warning: "" };
+
     const disableIfLast = async (
       filtersRaw: string,
       disable: () => Promise<void>,
@@ -938,51 +963,60 @@ export class NotesStore {
       }
     };
 
-    const members = await this.db.query<MemberRow>("select * from directory_members");
+    const members = await this.db.query<MemberRow>("select * from directory_members where space_id = $1", [space]);
     for (const member of members.rows) {
       await disableIfLast(
         member.webhook_labels ?? "[]",
         async () => {
-          await this.db.query("update directory_members set webhook_enabled = false, updated_at = now() where id = $1", [member.id]);
+          await this.db.query(
+            "update directory_members set webhook_enabled = false, updated_at = now() where id = $1 and space_id = $2",
+            [member.id, space],
+          );
           await this.cancelQueuedDeliveries("member", member.id, "hook_disabled");
         },
         async (entries) => {
-          await this.db.query("update directory_members set webhook_labels = $2, updated_at = now() where id = $1", [
+          await this.db.query("update directory_members set webhook_labels = $2, updated_at = now() where id = $1 and space_id = $3", [
             member.id,
             JSON.stringify(entries),
+            space,
           ]);
         },
         member.id,
       );
     }
-    const groups = await this.db.query<GroupRow>("select * from assignment_groups");
+    const groups = await this.db.query<GroupRow>("select * from assignment_groups where space_id = $1", [space]);
     for (const group of groups.rows) {
       await disableIfLast(
         group.webhook_labels ?? "[]",
         async () => {
-          await this.db.query("update assignment_groups set webhook_enabled = false, updated_at = now() where id = $1", [group.id]);
+          await this.db.query(
+            "update assignment_groups set webhook_enabled = false, updated_at = now() where id = $1 and space_id = $2",
+            [group.id, space],
+          );
           await this.cancelQueuedDeliveries("group", group.id, "hook_disabled");
         },
         async (entries) => {
-          await this.db.query("update assignment_groups set webhook_labels = $2, updated_at = now() where id = $1", [
+          await this.db.query("update assignment_groups set webhook_labels = $2, updated_at = now() where id = $1 and space_id = $3", [
             group.id,
             JSON.stringify(entries),
+            space,
           ]);
         },
         group.id,
       );
     }
-    const hooks = await this.db.query<HookRow>("select * from note_hooks");
+    const hooks = await this.db.query<HookRow>("select * from note_hooks where space_id = $1", [space]);
     for (const hook of hooks.rows) {
       await disableIfLast(
         hook.webhook_labels ?? "[]",
         async () => {
-          await this.disableHook(hook.id);
+          await runWithSpace(space, () => this.disableHook(hook.id));
         },
         async (entries) => {
-          await this.db.query("update note_hooks set webhook_labels = $2, updated_at = now() where id = $1", [
+          await this.db.query("update note_hooks set webhook_labels = $2, updated_at = now() where id = $1 and space_id = $3", [
             hook.id,
             JSON.stringify(entries),
+            space,
           ]);
         },
         hook.id,
@@ -992,8 +1026,31 @@ export class NotesStore {
     const warning = disabledHooks.length
       ? `Deleted label ${label}. ${disabledHooks.length} hook${disabledHooks.length === 1 ? "" : "s"} turned off because this was the last include or exclude filter.`
       : "";
-    this.lastLabelDeleteWarning = warning;
-    return { removedFromRecords, disabledHooks, warning };
+    return { disabledHooks, warning };
+  }
+
+  async deleteLabel(name: string): Promise<{ removedFromRecords: number; disabledHooks: string[]; warning: string }> {
+    const label = name.trim().toLowerCase();
+    if (!label) throw new Error("Label name is required");
+    this.lastLabelDeleteWarning = "";
+    const space = this.spaceId();
+    const notes = await this.db.query<{ id: string; tags: string }>("select id, tags from board_notes where space_id = $1", [space]);
+    let removedFromRecords = 0;
+    for (const note of notes.rows) {
+      const tags = note.tags.split(",").map((item) => item.trim()).filter(Boolean);
+      if (!tags.some((item) => item.toLowerCase() === label)) continue;
+      const next = tags.filter((item) => item.toLowerCase() !== label);
+      await this.db.query("update board_notes set tags = $2, updated_at = now() where id = $1 and space_id = $3", [
+        note.id,
+        next.join(","),
+        space,
+      ]);
+      removedFromRecords++;
+    }
+
+    const disabled = await this.disableHooksLosingLastLabelFilter(space, label);
+    this.lastLabelDeleteWarning = disabled.warning;
+    return { removedFromRecords, disabledHooks: disabled.disabledHooks, warning: disabled.warning };
   }
 
   private async retryOptions(): Promise<Required<WebhookRetryOptions>> {
@@ -1294,7 +1351,7 @@ export class NotesStore {
         : "";
       nextPrevious = "";
       nextRotatedAt = null;
-    } else if (nextUrl && !nextSigning) {
+    } else if (!existing.webhook_url && nextUrl && !nextSigning) {
       generated = generateSigningSecret();
       nextSigning = encryptHookBearer(generated, this.hookSecret);
     }
@@ -1307,12 +1364,15 @@ export class NotesStore {
       ? serializeWebhookEvents(parseWebhookEvents(input.webhookEvents))
       : existing.webhook_events;
 
+    const urlAdded = !existing.webhook_url && Boolean(nextUrl);
     const nextEnabled =
       input.webhookEnabled !== undefined
         ? Boolean(input.webhookEnabled)
-        : nextUrl
-          ? existing.webhook_enabled !== false
-          : false;
+        : !nextUrl
+          ? false
+          : urlAdded
+            ? true
+            : existing.webhook_enabled !== false;
     const res = await this.db.query<MemberRow>(
       `update directory_members
        set name = $2, handle = $3, kind = $4, role = $5, webhook_url = $6,
@@ -1548,10 +1608,11 @@ export class NotesStore {
         targetName: input.targetName,
         targetUrl: input.url,
         event: "member.deleted",
-        recordId: member.id,
+        recordId: "",
         payload,
         eventId,
         route: "global",
+        spaceId: member.spaceId || DEFAULT_SPACE_ID,
       });
       await this.processDelivery(deliveryId);
     };
@@ -1637,6 +1698,7 @@ export class NotesStore {
       payload: { ...payload, event_id: eventId },
       eventId,
       route: "test",
+      spaceId: decrypted.member.spaceId || DEFAULT_SPACE_ID,
     });
     await this.processDelivery(deliveryId, { immediateRetries: true });
     const updated = await this.getDelivery(deliveryId);
@@ -1920,6 +1982,7 @@ export class NotesStore {
       payload: { ...payload, event_id: eventId },
       eventId,
       route: "test",
+      spaceId: group.space_id || DEFAULT_SPACE_ID,
     });
     await this.processDelivery(deliveryId, { immediateRetries: true });
     const updated = await this.getDelivery(deliveryId);
@@ -2054,7 +2117,7 @@ export class NotesStore {
         : "";
       nextPrevious = "";
       nextRotatedAt = null;
-    } else if (nextUrl && !nextSigning) {
+    } else if (!existing.webhook_url && nextUrl && !nextSigning) {
       const generated = generateSigningSecret();
       nextSigning = encryptHookBearer(generated, this.hookSecret);
       this.lastGeneratedSigningSecret = generated;
@@ -2062,12 +2125,15 @@ export class NotesStore {
     const nextLabels = input.webhookLabels !== undefined
       ? serializeLabelFilters(input.webhookLabels, { strict: true })
       : existing.webhook_labels ?? "[]";
+    const urlAdded = !existing.webhook_url && Boolean(nextUrl);
     const nextEnabled =
       input.webhookEnabled !== undefined
         ? Boolean(input.webhookEnabled)
-        : nextUrl
-          ? existing.webhook_enabled !== false
-          : false;
+        : !nextUrl
+          ? false
+          : urlAdded
+            ? true
+            : existing.webhook_enabled !== false;
 
     const res = await this.db.query<GroupRow>(
       `update assignment_groups
@@ -2145,6 +2211,7 @@ export class NotesStore {
     signingSecret?: string;
     generateSigningSecret?: boolean;
     enabled?: boolean;
+    webhookEnabled?: boolean;
     webhookLabels?: string[] | string;
     environment?: "preview" | "production" | "all";
   }): Promise<NoteHookRecord> {
@@ -2186,12 +2253,21 @@ export class NotesStore {
         signingEnc = signingPlain ? encryptHookBearer(signingPlain, this.hookSecret) : "";
         previousEnc = "";
         rotatedAt = null;
-      } else if (!signingEnc) {
+      } else if (!row.url && url && !signingEnc) {
         generated = generateSigningSecret();
         signingEnc = encryptHookBearer(generated, this.hookSecret);
       }
       const labels = input.webhookLabels !== undefined ? serializeLabelFilters(input.webhookLabels, { strict: true }) : row.webhook_labels ?? "[]";
-      const enabled = input.enabled !== undefined ? Boolean(input.enabled) : row.enabled !== false;
+      const requestedEnabled = input.webhookEnabled !== undefined ? input.webhookEnabled : input.enabled;
+      const urlAdded = !row.url && Boolean(url);
+      const enabled =
+        requestedEnabled !== undefined
+          ? Boolean(requestedEnabled)
+          : !url
+            ? false
+            : urlAdded
+              ? true
+              : row.enabled !== false;
       const res = space
         ? await this.db.query<HookRow>(
             `update note_hooks set name = $2, url = $3, bearer_enc = $4, environment = $5,
@@ -2275,8 +2351,8 @@ export class NotesStore {
   }
 
   async notifyNoteChange(notice: NoteNotice, eventId = randomUUID()): Promise<void> {
-    if (this.suppressRecordWebhooks) return;
-    const spaceId = await this.recordSpaceId(notice.id);
+    if (this.recordWebhooksSuppressed()) return;
+    const spaceId = (await this.recordSpaceId(notice.id)) || this.spaceId();
     const seen = new Set<string>();
     const enqueue = async (input: {
       url: string;
@@ -2429,7 +2505,7 @@ export class NotesStore {
   }
 
   private fireNotice(notice: NoteNotice, eventId = randomUUID()): void {
-    if (this.suppressRecordWebhooks) return;
+    if (this.recordWebhooksSuppressed()) return;
     this.enqueueNotify(() => this.notifyNoteChange(notice, eventId));
   }
 
@@ -2441,7 +2517,7 @@ export class NotesStore {
     changes?: Record<string, unknown>;
     eventId?: string;
   }): Promise<void> {
-    if (this.suppressRecordWebhooks) return;
+    if (this.recordWebhooksSuppressed()) return;
     const recipientIds = new Set<string>();
     const routes = new Map<string, string>();
     const mark = (id: string, route: string) => {
@@ -2505,7 +2581,7 @@ export class NotesStore {
     changes?: Record<string, unknown>;
     noticeEvent?: NoteNotice["event"];
   }): void {
-    if (this.suppressRecordWebhooks) return;
+    if (this.recordWebhooksSuppressed()) return;
     const eventId = randomUUID();
     this.fireNotice({
       id: input.note.id,
@@ -3181,6 +3257,7 @@ export class NotesStore {
       payload,
       eventId,
       route: "test",
+      spaceId: record?.spaceId || DEFAULT_SPACE_ID,
     });
     await this.processDelivery(deliveryId, { immediateRetries: true });
     const updated = await this.getDelivery(deliveryId);
@@ -3208,9 +3285,10 @@ export class NotesStore {
   }): Promise<string> {
     const id = randomUUID();
     const eventId = input.eventId?.trim() || randomUUID();
-    const space = await this.resolveSpace(input.spaceId || (await this.recordSpaceId(input.recordId)));
+    const recordSpace = input.recordId ? await this.recordSpaceId(input.recordId) : null;
+    const space = await this.resolveSpace(input.spaceId || recordSpace || this.spaceId());
     const settings = await this.getSettings();
-    const enriched = enrichSpacePayload(input.payload, space, settings.publicUrl, input.recordId);
+    const enriched = enrichSpacePayload(input.payload, space, settings.publicUrl, recordSpace ? input.recordId : "");
     const payload = { ...enriched, delivery_id: id, event_id: eventId };
     await this.db.query(
       `insert into webhook_deliveries
@@ -3912,7 +3990,10 @@ export class NotesStore {
   }
 
   async importBoard(notesInput: Record<string, unknown>[]): Promise<{ imported: number; updated: number; skipped: number }> {
-    this.suppressRecordWebhooks = true;
+    return this.suppressRecordWebhooks.run(true, () => this.importBoardSuppressed(notesInput));
+  }
+
+  private async importBoardSuppressed(notesInput: Record<string, unknown>[]): Promise<{ imported: number; updated: number; skipped: number }> {
     try {
     let imported = 0;
     let updated = 0;
@@ -3994,7 +4075,7 @@ export class NotesStore {
     await this.emitSpaceCompletion("import.completed", this.spaceId(), { imported, updated, skipped });
     return { imported, updated, skipped };
     } finally {
-      this.suppressRecordWebhooks = false;
+      // Suppression ends when this AsyncLocalStorage call returns.
     }
   }
 

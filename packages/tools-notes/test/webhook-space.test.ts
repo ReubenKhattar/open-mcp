@@ -1,7 +1,7 @@
 import { createHmac } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { CORE_MIGRATIONS, createDbClient, runAcrossSpaces, runMigrations, type DbClient } from "@open-mcp/core";
+import { CORE_MIGRATIONS, createDbClient, runAcrossSpaces, runMigrations, runWithSpace, type DbClient } from "@open-mcp/core";
 import {
   NOTES_MIGRATIONS,
   NotesStore,
@@ -382,6 +382,194 @@ describe("Board webhook Space payload, signatures, and queues", () => {
       expect(alpha0?.status).toBe("delivered");
       expect(betaDelivery?.status).toBe("delivered");
     }, 20);
+  });
+
+  it("delivers one Space before draining another Space's queue", async () => {
+    await db.query(
+      `insert into spaces (id, name, slug) values ('spc_alpha', 'Alpha', 'alpha'), ('spc_beta', 'Beta', 'beta')
+       on conflict (id) do nothing`,
+    );
+    await withHookServer(async (port, received) => {
+      const alpha = await store.saveHook({ name: "Alpha order", url: `http://127.0.0.1:${port}/alpha-order` });
+      const beta = await store.saveHook({ name: "Beta order", url: `http://127.0.0.1:${port}/beta-order` });
+      await db.query("update note_hooks set space_id = 'spc_alpha' where id = $1", [alpha.id]);
+      await db.query("update note_hooks set space_id = 'spc_beta' where id = $1", [beta.id]);
+      for (let i = 0; i < 3; i++) {
+        await db.query(
+          `insert into webhook_deliveries
+             (id, event_id, target_type, target_id, target_name, target_url, event, record_id, payload_json,
+              attempt_count, ok, status, route, next_attempt_at, space_id, created_at)
+           values ($1, $2, 'global', $3, 'Alpha order', $4, 'updated', '', '{}', 0, false, 'pending', 'global', now(), 'spc_alpha', now() + ($5 || ' milliseconds')::interval)`,
+          [`order-a-${i}`, `evt-order-a-${i}`, alpha.id, alpha.url, String(i)],
+        );
+      }
+      await db.query(
+        `insert into webhook_deliveries
+           (id, event_id, target_type, target_id, target_name, target_url, event, record_id, payload_json,
+            attempt_count, ok, status, route, next_attempt_at, space_id)
+         values ('order-b-0', 'evt-order-b-0', 'global', $1, 'Beta order', $2, 'updated', '', '{}', 0, false, 'pending', 'global', now(), 'spc_beta')`,
+        [beta.id, beta.url],
+      );
+      received.length = 0;
+      await store.processDueDeliveries();
+      const paths = received.map((item) => item.path);
+      expect(paths.indexOf("/beta-order")).toBeGreaterThanOrEqual(0);
+      expect(paths.indexOf("/beta-order")).toBeLessThan(paths.lastIndexOf("/alpha-order"));
+    }, 20);
+  });
+
+  it("delivers a ping and member.deleted in a non-default Space", async () => {
+    await db.query(`insert into spaces (id, name, slug) values ('spc_a', 'Space A', 'space-a') on conflict (id) do nothing`);
+    await withHookServer(async (port, received) => {
+      await runWithSpace("spc_a", async () => {
+        const member = await store.createMember({
+          name: "Space A Bot",
+          handle: "space-a-bot",
+          kind: "bot",
+          webhookUrl: `http://127.0.0.1:${port}/space-a-member`,
+        });
+        await store.saveHook({ name: "Space A audit", url: `http://127.0.0.1:${port}/space-a-hook` });
+        received.length = 0;
+        const ping = await store.testMemberWebhook(member.id);
+        expect(ping.ok, ping.text).toBe(true);
+        const pingRow = await db.query<{ space_id: string; status: string; dead_reason: string }>(
+          "select space_id, status, dead_reason from webhook_deliveries where target_id = $1 and event = 'test' order by created_at desc limit 1",
+          [member.id],
+        );
+        expect(pingRow.rows[0]?.space_id).toBe("spc_a");
+        expect(pingRow.rows[0]?.status).toBe("delivered");
+        expect(pingRow.rows[0]?.dead_reason ?? "").not.toBe("space_mismatch");
+
+        await store.deleteMember(member.id, { revokeKeys: false });
+        await store.flushNotifications();
+        const deleted = received.filter((item) => item.body.event === "member.deleted");
+        expect(deleted.length).toBeGreaterThan(0);
+        expect(deleted[0]?.body.space_id).toBe("spc_a");
+        expect(deleted[0]?.body.record_url ?? "").toBe("");
+        const deletedRow = await db.query<{ status: string; dead_reason: string; space_id: string }>(
+          "select status, dead_reason, space_id from webhook_deliveries where event = 'member.deleted' and space_id = 'spc_a' order by created_at desc limit 1",
+        );
+        expect(deletedRow.rows[0]?.status).toBe("delivered");
+        expect(deletedRow.rows[0]?.dead_reason ?? "").not.toBe("space_mismatch");
+      });
+    });
+  });
+
+  it("does not regenerate a cleared HMAC secret on a later edit", async () => {
+    const member = await store.createMember({
+      name: "Clear Secret",
+      handle: "clear-secret",
+      kind: "bot",
+      webhookUrl: "http://127.0.0.1:9/clear-secret",
+    });
+    expect(member.hasWebhookSigningSecret).toBe(true);
+    const cleared = await store.updateMember(member.id, { webhookSigningSecret: "" });
+    expect(cleared.hasWebhookSigningSecret).toBe(false);
+    const renamed = await store.updateMember(member.id, { role: "still clear" });
+    expect(renamed.hasWebhookSigningSecret).toBe(false);
+  });
+
+  it("turns a webhook back on when its URL is set again", async () => {
+    const member = await store.createMember({
+      name: "Reenable Bot",
+      handle: "reenable-bot",
+      kind: "bot",
+      webhookUrl: "http://127.0.0.1:9/reenable",
+      webhookLabels: ["urgent-reenable"],
+    });
+    await store.updateMember(member.id, { webhookUrl: "" });
+    expect((await store.getMemberById(member.id))?.webhookEnabled).toBe(false);
+    const restored = await store.updateMember(member.id, { webhookUrl: "http://127.0.0.1:9/reenable" });
+    expect(restored.webhookEnabled).toBe(true);
+
+    await store.updateMember(member.id, { webhookLabels: ["urgent-reenable"] });
+    const deleted = await store.deleteLabel("urgent-reenable");
+    expect(deleted.disabledHooks).toContain(member.id);
+    const reenabled = await store.updateMember(member.id, { webhookEnabled: true });
+    expect(reenabled.webhookEnabled).toBe(true);
+  });
+
+  it("keeps a concurrent record delivery while an import is running", async () => {
+    await withHookServer(async (port, received) => {
+      await store.saveHook({ name: "Concurrent audit", url: `http://127.0.0.1:${port}/concurrent` });
+      const notes = Array.from({ length: 40 }, (_, index) => ({
+        id: `imp-concurrent-${index}`,
+        title: `Imported concurrent ${index}`,
+        updatedAt: new Date().toISOString(),
+      }));
+      received.length = 0;
+      const importing = store.importBoard(notes);
+      const live = await store.createNote({ title: "Live during import", kind: "task" });
+      await importing;
+      await store.flushNotifications();
+      const liveEvents = received.filter((item) => item.body.id === live.id || (item.body.record as { id?: string } | undefined)?.id === live.id);
+      expect(liveEvents.length).toBeGreaterThan(0);
+      const importedEvents = received.filter((item) => String(item.body.id ?? "").startsWith("imp-concurrent-"));
+      expect(importedEvents).toHaveLength(0);
+    });
+  });
+
+  it("lets two overlapping imports finish without suppressing each other", async () => {
+    await withHookServer(async (port, received) => {
+      await store.saveHook({ name: "Overlap audit", url: `http://127.0.0.1:${port}/overlap` });
+      received.length = 0;
+      const first = store.importBoard(
+        Array.from({ length: 20 }, (_, index) => ({
+          id: `imp-overlap-a-${index}`,
+          title: `Overlap A ${index}`,
+          updatedAt: new Date().toISOString(),
+        })),
+      );
+      const second = store.importBoard(
+        Array.from({ length: 20 }, (_, index) => ({
+          id: `imp-overlap-b-${index}`,
+          title: `Overlap B ${index}`,
+          updatedAt: new Date().toISOString(),
+        })),
+      );
+      const live = await store.createNote({ title: "Live during overlapping imports", kind: "task" });
+      await Promise.all([first, second]);
+      await store.flushNotifications();
+      const liveEvents = received.filter((item) => item.body.id === live.id || (item.body.record as { id?: string } | undefined)?.id === live.id);
+      expect(liveEvents.length).toBeGreaterThan(0);
+      const completed = received.filter((item) => item.body.event === "import.completed");
+      expect(completed.length).toBeGreaterThanOrEqual(2);
+    });
+  });
+
+  it("does not disable another Space's hook when a shared label is deleted", async () => {
+    await db.query(`insert into spaces (id, name, slug) values ('spc_a', 'Space A', 'space-a') on conflict (id) do nothing`);
+    const other = await runWithSpace("spc_a", () =>
+      store.createMember({
+        name: "Shared Label Bot",
+        handle: "shared-label-bot",
+        kind: "bot",
+        webhookUrl: "http://127.0.0.1:9/shared-label",
+        webhookLabels: ["shared"],
+      }),
+    );
+    await store.deleteLabel("shared");
+    const still = await runWithSpace("spc_a", () => store.getMemberById(other.id));
+    expect(still?.webhookEnabled).toBe(true);
+    expect(still?.webhookLabels).toContain("shared");
+  });
+
+  it("emits restore.completed for every restored Space", async () => {
+    await db.query(
+      `insert into spaces (id, name, slug) values ('spc_a', 'Space A', 'space-a'), ('spc_b', 'Space B', 'space-b')
+       on conflict (id) do nothing`,
+    );
+    await withHookServer(async (port, received) => {
+      const first = await store.saveHook({ name: "Restore A", url: `http://127.0.0.1:${port}/restore-a` });
+      const second = await store.saveHook({ name: "Restore B", url: `http://127.0.0.1:${port}/restore-b` });
+      await db.query("update note_hooks set space_id = 'spc_a' where id = $1", [first.id]);
+      await db.query("update note_hooks set space_id = 'spc_b' where id = $1", [second.id]);
+      received.length = 0;
+      await store.afterBackupRestore();
+      await store.flushNotifications();
+      const spaces = received.filter((item) => item.body.event === "restore.completed").map((item) => item.body.space_id);
+      expect(spaces).toEqual(expect.arrayContaining(["spc_a", "spc_b"]));
+    });
   });
 
   it("limits the env firehose to the default Space", async () => {

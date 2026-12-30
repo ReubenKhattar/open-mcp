@@ -314,6 +314,30 @@ describe("reliable Board queue, signatures, labels, and polling", () => {
     await expect(assertSafeWebhookDestination("http://0.0.0.0/hook", { allowLanHttp: true })).rejects.toThrow();
   });
 
+  it("resolves an HTTPS hostname once, checks every address, and pins the connection", async () => {
+    const { resolvePinnedWebhookDestination } = await import("../src/webhook-url.js");
+    setWebhookLookupForTests(async () => [{ address: "0.0.0.0", family: 4 }]);
+    try {
+      await expect(resolvePinnedWebhookDestination("https://rebind.example/hook")).rejects.toThrow(/unspecified or reserved/);
+    } finally {
+      setWebhookLookupForTests();
+    }
+
+    let calls = 0;
+    setWebhookLookupForTests(async () => {
+      calls += 1;
+      if (calls === 1) return [{ address: "127.0.0.1", family: 4 }];
+      return [{ address: "0.0.0.0", family: 4 }];
+    });
+    try {
+      const pinned = await resolvePinnedWebhookDestination("https://pinned-https.example/hook");
+      expect(pinned.addresses).toEqual([{ address: "127.0.0.1", family: 4 }]);
+      expect(calls).toBe(1);
+    } finally {
+      setWebhookLookupForTests();
+    }
+  });
+
   it("pins the first validated DNS answer and ignores a later flipped resolution", async () => {
     await withHookServer(async (port, received) => {
       let calls = 0;

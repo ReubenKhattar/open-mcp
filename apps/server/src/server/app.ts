@@ -920,6 +920,9 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
           ? { webhookSigningSecret: String(body.webhookSigningSecret ?? body.webhook_signing_secret ?? "") }
           : {}),
         ...(body.generateSigningSecret === true || body.generate_signing_secret === true ? { generateSigningSecret: true } : {}),
+        ...(body.webhookEnabled !== undefined || body.webhook_enabled !== undefined
+          ? { webhookEnabled: body.webhookEnabled === true || body.webhook_enabled === true }
+          : {}),
         ...(body.webhookLabels !== undefined || body.webhook_labels !== undefined
           ? { webhookLabels: Array.isArray(body.webhookLabels) ? body.webhookLabels.map(String) : Array.isArray(body.webhook_labels) ? body.webhook_labels.map(String) : [] }
           : {}),
@@ -1044,8 +1047,13 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
         webhookBearer?: string | null;
         webhookSigningSecret?: string | null;
         generateSigningSecret?: boolean;
+        webhookEnabled?: boolean;
+        webhook_enabled?: boolean;
         webhookLabels?: string[];
       };
+      if (body.webhookEnabled === undefined && body.webhook_enabled !== undefined) {
+        body.webhookEnabled = body.webhook_enabled === true;
+      }
       notesStore.lastGeneratedSigningSecret = "";
       const group = await notesStore.updateGroup(c.req.param("id"), body);
       const signingSecret = notesStore.lastGeneratedSigningSecret || undefined;
@@ -1218,6 +1226,9 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
         bearer?: string;
         signingSecret?: string;
         generateSigningSecret?: boolean;
+        enabled?: boolean;
+        webhookEnabled?: boolean;
+        webhook_enabled?: boolean;
         webhookLabels?: string[];
         webhook_labels?: string[];
         environment?: "preview" | "production" | "all";
@@ -1230,6 +1241,14 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
         bearer: body.bearer,
         signingSecret: body.signingSecret,
         generateSigningSecret: body.generateSigningSecret === true,
+        webhookEnabled:
+          body.webhookEnabled !== undefined
+            ? body.webhookEnabled === true
+            : body.webhook_enabled !== undefined
+              ? body.webhook_enabled === true
+              : body.enabled !== undefined
+                ? body.enabled === true
+                : undefined,
         webhookLabels: Array.isArray(body.webhookLabels)
           ? body.webhookLabels.map(String)
           : Array.isArray(body.webhook_labels)
