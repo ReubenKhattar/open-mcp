@@ -83,14 +83,9 @@ test.describe("Board v2 journeys", () => {
     await page.locator("#directory-handle").fill(handle);
     await page.locator("#directory-role").fill("Chief of Staff");
     await page.locator("form").getByRole("button", { name: /Add member|Onboard member/ }).click();
-    if (testInfo.project.name === "desktop") {
-      await expect(page.getByRole("heading", { name: "Identity" })).toBeVisible();
-      await expect(page.getByLabel("Name")).toHaveValue(name);
-      await expect(page.getByLabel("Handle")).toHaveValue(handle);
-    } else {
-      await expect(page.locator(".member-card").filter({ hasText: name })).toBeVisible();
-      await expect(page.getByText(`@${handle}`)).toBeVisible();
-    }
+    await expect(page.getByRole("heading", { name: "Identity" })).toBeVisible();
+    await expect(page.getByLabel("Name")).toHaveValue(name);
+    await expect(page.getByLabel("Handle")).toHaveValue(handle);
   });
 
   test("create a key and show the secret once", async ({ page, baseURL }, testInfo) => {
