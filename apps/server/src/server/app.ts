@@ -254,7 +254,10 @@ export async function createOpenMcpApp(
   async function isAdminAuthorized(c: AdminContext): Promise<boolean> {
     await refreshAdminState();
     if (insecureOpenAdminActive()) return true;
-    if (machineAuthorized(c)) return true;
+    if (machineCredential(c)) {
+      // A presented machine credential must be valid. Do not fall through to the cookie.
+      return machineAuthorized(c);
+    }
     return Boolean(await sessionFromRequest(c));
   }
 
@@ -339,7 +342,12 @@ export async function createOpenMcpApp(
       await next();
       return;
     }
-    if (machineCredential(c)) {
+    await refreshAdminState();
+    const cookie = getCookie(c, "omcp_admin") ?? "";
+    const cookieSession = cookie ? await adminStore.findValidSession(cookie) : null;
+    // Skip Origin only for a verified machine credential with no session cookie.
+    // A dummy Authorization header must not bypass CSRF on a cookie session.
+    if (machineAuthorized(c) && !cookieSession) {
       await next();
       return;
     }
