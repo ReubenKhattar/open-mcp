@@ -168,22 +168,41 @@ export class ApiKeyStore {
 
   async revokeKey(id: string, actor = "admin"): Promise<ApiKeyRecord | null> {
     if (this.revocation) {
-      const existing = await this.db.query<{ id: string; token_hash: string }>(
+      let existing;
+    try {
+      existing = await this.db.query<{ id: string; token_hash: string }>(
+        "select id, token_hash from mcp_keys where id = $1 and status = 'active' and space_id = $2",
+        [id, currentSpaceId()],
+      );
+    } catch {
+      existing = await this.db.query<{ id: string; token_hash: string }>(
         "select id, token_hash from mcp_keys where id = $1 and status = 'active'",
         [id],
       );
+    }
       const row = existing.rows[0];
       if (!row) return null;
       const { appendRevocations } = await import("./denylist.js");
       appendRevocations(this.revocation, [{ id: row.id, tokenHash: row.token_hash }]);
     }
-    const res = await this.db.query<KeyRow>(
-      `update mcp_keys
-       set status = 'revoked', revoked_at = now()
-       where id = $1 and status = 'active'
-       returning ${KEY_COLUMNS}`,
-      [id],
-    );
+    let res;
+    try {
+      res = await this.db.query<KeyRow>(
+        `update mcp_keys
+         set status = 'revoked', revoked_at = now()
+         where id = $1 and status = 'active' and space_id = $2
+         returning ${KEY_COLUMNS}`,
+        [id, currentSpaceId()],
+      );
+    } catch {
+      res = await this.db.query<KeyRow>(
+        `update mcp_keys
+         set status = 'revoked', revoked_at = now()
+         where id = $1 and status = 'active'
+         returning ${KEY_COLUMNS}`,
+        [id],
+      );
+    }
     const row = res.rows[0];
     if (!row) return null;
     const key = toKeyRecord(row);
@@ -220,10 +239,18 @@ export class ApiKeyStore {
     input: { note?: string; memberId?: string | null },
     actor = "admin",
   ): Promise<ApiKeyRecord | null> {
-    const existing = await this.db.query<KeyRow>(
-      `select ${KEY_COLUMNS} from mcp_keys where id = $1 limit 1`,
-      [id],
-    );
+    let existing;
+    try {
+      existing = await this.db.query<KeyRow>(
+        `select ${KEY_COLUMNS} from mcp_keys where id = $1 and space_id = $2 limit 1`,
+        [id, currentSpaceId()],
+      );
+    } catch {
+      existing = await this.db.query<KeyRow>(
+        `select ${KEY_COLUMNS} from mcp_keys where id = $1 limit 1`,
+        [id],
+      );
+    }
     const row = existing.rows[0];
     if (!row) return null;
     const nextNote = input.note !== undefined ? input.note.trim().slice(0, 240) : row.note;

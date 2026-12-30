@@ -407,6 +407,76 @@ export const NOTES_MIGRATIONS: DbMigration[] = [
       );
 
       create index if not exists record_watchers_member_idx on record_watchers (space_id, member_id);
+
+      alter table board_notes alter column assigned_to_id drop not null;
+      alter table board_notes alter column assigned_to_id drop default;
+      alter table board_notes alter column group_id drop not null;
+      alter table board_notes alter column group_id drop default;
+      alter table board_notes alter column caller_id drop not null;
+      alter table board_notes alter column caller_id drop default;
+      alter table mcp_keys alter column member_id drop not null;
+
+      update board_notes set assigned_to_id = null where assigned_to_id = '';
+      update board_notes set group_id = null where group_id = '';
+      update board_notes set caller_id = null where caller_id = '';
+      update board_notes set parent_id = null where parent_id = '';
+      update board_notes set project_id = null where project_id = '';
+      update mcp_keys set member_id = null where member_id = '';
+
+      insert into record_watchers (space_id, record_id, member_id)
+      select n.space_id, n.id, trim(both '"' from watcher.value)
+        from board_notes n
+        cross join lateral jsonb_array_elements_text(coalesce(nullif(n.watch_list, ''), '[]')::jsonb) as watcher(value)
+       where trim(both '"' from watcher.value) <> ''
+      on conflict do nothing;
+
+      do $$
+      begin
+        if not exists (select 1 from pg_constraint where conname = 'board_notes_assignee_space_fkey') then
+          alter table board_notes add constraint board_notes_assignee_space_fkey
+            foreign key (space_id, assigned_to_id) references directory_members(space_id, id);
+        end if;
+        if not exists (select 1 from pg_constraint where conname = 'board_notes_group_space_fkey') then
+          alter table board_notes add constraint board_notes_group_space_fkey
+            foreign key (space_id, group_id) references assignment_groups(space_id, id);
+        end if;
+        if not exists (select 1 from pg_constraint where conname = 'board_notes_project_space_fkey') then
+          alter table board_notes add constraint board_notes_project_space_fkey
+            foreign key (space_id, project_id) references projects(space_id, id);
+        end if;
+        if not exists (select 1 from pg_constraint where conname = 'board_notes_parent_space_fkey') then
+          alter table board_notes add constraint board_notes_parent_space_fkey
+            foreign key (space_id, parent_id) references board_notes(space_id, id);
+        end if;
+        if not exists (select 1 from pg_constraint where conname = 'record_links_from_space_fkey') then
+          alter table record_links add constraint record_links_from_space_fkey
+            foreign key (space_id, from_id) references board_notes(space_id, id);
+        end if;
+        if not exists (select 1 from pg_constraint where conname = 'record_links_to_space_fkey') then
+          alter table record_links add constraint record_links_to_space_fkey
+            foreign key (space_id, to_id) references board_notes(space_id, id);
+        end if;
+        if not exists (select 1 from pg_constraint where conname = 'record_watchers_record_space_fkey') then
+          alter table record_watchers add constraint record_watchers_record_space_fkey
+            foreign key (space_id, record_id) references board_notes(space_id, id);
+        end if;
+        if not exists (select 1 from pg_constraint where conname = 'record_watchers_member_space_fkey') then
+          alter table record_watchers add constraint record_watchers_member_space_fkey
+            foreign key (space_id, member_id) references directory_members(space_id, id);
+        end if;
+        if not exists (select 1 from pg_constraint where conname = 'group_members_group_space_fkey') then
+          alter table group_members add constraint group_members_group_space_fkey
+            foreign key (space_id, group_id) references assignment_groups(space_id, id);
+        end if;
+        if not exists (select 1 from pg_constraint where conname = 'group_members_member_space_fkey') then
+          alter table group_members add constraint group_members_member_space_fkey
+            foreign key (space_id, member_id) references directory_members(space_id, id);
+        end if;
+        if not exists (select 1 from pg_constraint where conname = 'mcp_keys_member_space_fkey') then
+          alter table mcp_keys add constraint mcp_keys_member_space_fkey
+            foreign key (space_id, member_id) references directory_members(space_id, id);
+        end if;
+      end $$;
     `,
   },
 ];

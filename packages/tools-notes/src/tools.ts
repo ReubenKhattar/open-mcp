@@ -118,6 +118,9 @@ async function resolveNoteByNameOrId(
 ): Promise<BoardNote> {
   const byId = await store.getNoteById(nameOrId);
   if (byId && !byId.trashedAt) return byId;
+  if (/^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(nameOrId) || /^(note|member|group|project|hook|key|del)-/i.test(nameOrId)) {
+    throw new Error(`Note not found: ${nameOrId}`);
+  }
 
   let notes = await store.listAllNotes(false);
   if (project) {
@@ -125,7 +128,7 @@ async function resolveNoteByNameOrId(
     notes = notes.filter((n) => slugify(n.project) === pSlug);
   }
   const matches = matchesByName(notes, nameOrId);
-  if (matches.length === 0) throw new Error(`No matching note found for "${nameOrId}"`);
+  if (matches.length === 0) throw new Error(`Note not found: ${nameOrId}`);
   return matches[0];
 }
 
@@ -302,7 +305,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
         assigned_to: str,
       }, ["name"]),
       async handler(args, ctx): Promise<McpToolResult> {
-        const name = need(args, "name", 200);
+        const name = optional(args, "name", 200) || need(args, "id", 120);
         const project = optional(args, "project", 80);
         const found = await resolveNoteByNameOrId(store, name, project);
         const actor = actorFrom(args, ctx);
@@ -326,7 +329,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
       description: "Mark a handoff or task as done, optionally appending a short completion note.",
       inputSchema: schema({ name: str, note: str, project: str, actor: str, actor_id: str }, ["name"]),
       async handler(args, ctx): Promise<McpToolResult> {
-        const name = need(args, "name", 200);
+        const name = optional(args, "name", 200) || need(args, "id", 120);
         const project = optional(args, "project", 80);
         const completionNote = optional(args, "note", 10_000);
         const found = await resolveNoteByNameOrId(store, name, project);
@@ -1439,7 +1442,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
       description: "List Directory members on an assignment group roster.",
       inputSchema: schema({ id: { ...str, description: "Group id, name, or slug." } }, ["id"]),
       async handler(args): Promise<McpToolResult> {
-        const members = await store.listGroupMembers(need(args, "id", 120));
+        const members = await store.listGroupMembers(optional(args, "id", 120) || need(args, "group", 120));
         if (members.length === 0) return { text: "This assignment group has no members yet." };
         return { text: members.map((m) => `- ${m.name} (@${m.handle}) [${m.kind}] id: ${m.id}`).join("\n") };
       },

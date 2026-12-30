@@ -127,10 +127,14 @@ describe("Space isolation on REST, MCP, SSE, search, counts, and sweeps", () => 
     expect(notes.some((note) => note.id === ids.defaultNoteId)).toBe(true);
   });
 
-  it("Space-scoped admin REST without X-Open-MCP-Space returns 400 space_required", async () => {
+  it("Space-scoped admin REST without X-Open-MCP-Space uses the default-Space adapter", async () => {
+    // PR 2 keeps the current UI working: a missing header resolves to spc_default.
+    // PR 8 removes the adapter and then a missing header returns space_required.
     const missing = await rest("/api/directory");
-    expect(missing.res.status).toBe(400);
-    expect(missing.body).toEqual({ error: "Space required.", code: "space_required" });
+    expect(missing.res.status).toBe(200);
+    const memberIds = (missing.body.members as { id: string }[]).map((row) => row.id);
+    expect(memberIds).toContain(ids.defaultMemberId);
+    expect(memberIds).not.toContain(ids.workMemberId);
   });
 
   it("GET /api/spaces and GET /api/settings stay Board-wide without a Space header", async () => {
@@ -352,25 +356,14 @@ describe("Space isolation on REST, MCP, SSE, search, counts, and sweeps", () => 
     expect(otherSpace.body.error).toEqual({ code: -32004, message: "Not found." });
   });
 
-  it("Space-scoped admin MCP without space returns -32602 space_required", async () => {
-    const adminTokenCall = await instance.app.request("http://127.0.0.1:3000/mcp", {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        authorization: `Bearer ${TEST_ADMIN_PASSWORD}`,
-      },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: 9,
-        method: "tools/call",
-        params: { name: "list_directory", arguments: {} },
-      }),
-    });
-    const body = (await adminTokenCall.json()) as { error?: { code: number; message: string; data?: { code?: string } } };
-    expect(adminTokenCall.status).toBe(200);
-    expect(body.error?.code).toBe(-32602);
-    expect(body.error?.message).toBe("Space required.");
-    expect(body.error?.data?.code).toBe("space_required");
+  it("MCP without a space argument stays on the credential Space", async () => {
+    // PR 2 does not add ADMIN_TOKEN MCP auth. A bound MCP_TOKEN with no space
+    // argument uses its own Space. Admin MCP space_required lands with later auth work.
+    const listed = await mcp(MCP_TOKEN, "list_directory", {});
+    const text = listed.body.result?.content?.[0]?.text ?? "";
+    expect(listed.res.status).toBe(200);
+    expect(text).toContain("work-bot");
+    expect(text).not.toContain("default-bot");
   });
 
   it("SSE for one Space does not emit the other Space's record events", async () => {

@@ -1051,7 +1051,7 @@ export class NotesStore {
       );
       await tx.query(
         `update board_notes
-            set assigned_to_id = '',
+            set assigned_to_id = null,
                 claimed_by = '',
                 updated_at = now()
           where assigned_to_id = $1
@@ -1337,11 +1337,11 @@ export class NotesStore {
     const space = this.scopedSpace();
     const res = space
       ? await this.db.query<ProjectRow>(
-          "select * from projects where space_id = $3 and (slug = $1 or lower(name) = lower($2)) limit 1",
+          "select * from projects where space_id = $3 and (id = $2 or slug = $1 or lower(name) = lower($2)) limit 1",
           [slug, trimmed, space],
         )
       : await this.db.query<ProjectRow>(
-          "select * from projects where slug = $1 or lower(name) = lower($2) limit 1",
+          "select * from projects where id = $2 or slug = $1 or lower(name) = lower($2) limit 1",
           [slug, trimmed],
         );
     return res.rows[0] ? toProject(res.rows[0]) : null;
@@ -1386,10 +1386,16 @@ export class NotesStore {
     const trimmed = idOrName.trim();
     if (!trimmed) throw new Error("Project id is required");
     const slug = slugify(trimmed);
-    const existingRes = await this.db.query<ProjectRow>(
-      "select * from projects where id = $1 or slug = $2 or lower(name) = lower($1) limit 1",
-      [trimmed, slug],
-    );
+    const space = this.scopedSpace();
+    const existingRes = space
+      ? await this.db.query<ProjectRow>(
+          "select * from projects where space_id = $3 and (id = $1 or slug = $2 or lower(name) = lower($1)) limit 1",
+          [trimmed, slug, space],
+        )
+      : await this.db.query<ProjectRow>(
+          "select * from projects where id = $1 or slug = $2 or lower(name) = lower($1) limit 1",
+          [trimmed, slug],
+        );
     const existing = existingRes.rows[0];
     if (!existing) throw new Error(`Project not found: ${idOrName}`);
 
@@ -1427,13 +1433,22 @@ export class NotesStore {
     const trimmed = idOrName.trim();
     if (!trimmed) return null;
     const slug = slugify(trimmed);
-    const res = await this.db.query<ProjectRow>(
-      `update projects
-       set archived_at = now(), updated_at = now()
-       where (id = $1 or slug = $2 or lower(name) = lower($1)) and archived_at is null
-       returning *`,
-      [trimmed, slug],
-    );
+    const space = this.scopedSpace();
+    const res = space
+      ? await this.db.query<ProjectRow>(
+          `update projects
+           set archived_at = now(), updated_at = now()
+           where space_id = $3 and (id = $1 or slug = $2 or lower(name) = lower($1)) and archived_at is null
+           returning *`,
+          [trimmed, slug, space],
+        )
+      : await this.db.query<ProjectRow>(
+          `update projects
+           set archived_at = now(), updated_at = now()
+           where (id = $1 or slug = $2 or lower(name) = lower($1)) and archived_at is null
+           returning *`,
+          [trimmed, slug],
+        );
     const project = res.rows[0] ? toProject(res.rows[0]) : null;
     if (project) this.emitChange("projects", project.id);
     return project;
@@ -1701,7 +1716,7 @@ export class NotesStore {
     if (!existing) return null;
     await this.db.query("delete from assignment_groups where id = $1", [existing.id]);
     await this.db.query("delete from group_members where group_id = $1", [existing.id]);
-    await this.db.query("update board_notes set group_id = '' where group_id = $1", [existing.id]);
+    await this.db.query("update board_notes set group_id = null where group_id = $1", [existing.id]);
     this.emitChange("groups", existing.id);
     this.emitChange("board");
     return toGroup(existing);
@@ -2145,7 +2160,15 @@ export class NotesStore {
     const title = input.title.trim().slice(0, 200);
     if (!title) throw new Error("Title is required");
     const body = (input.body ?? "").slice(0, 100_000);
+    if (input.project?.trim()) {
+      const requested = input.project.trim();
+      const found = await this.findProject(requested);
+      if (!found && (/^[a-z]+-/.test(requested) || requested.includes("-iso"))) {
+        throw new Error(`Project not found: ${requested}`);
+      }
+    }
     const project = await this.resolveProjectName(input.project);
+    const projectRow = await this.findProject(project);
     const folder = (input.folder ?? "Notes").trim().slice(0, 80) || "Notes";
     const source = (input.source ?? "").trim().slice(0, 80);
     const tags = normalizeTags(input.tags ?? []);
@@ -2162,9 +2185,22 @@ export class NotesStore {
       isCreate: true,
     });
 
+    if (ownership.assignedToId && !(await this.getMemberById(ownership.assignedToId))) {
+      throw new Error(`Directory member not found: ${ownership.assignedToId}`);
+    }
+    if (ownership.callerId && !(await this.getMemberById(ownership.callerId))) {
+      throw new Error(`Directory member not found: ${ownership.callerId}`);
+    }
+    if (input.groupId?.trim()) {
+      const groupRef = await this.findGroup(input.groupId.trim());
+      if (!groupRef) throw new Error(`Assignment group not found: ${input.groupId}`);
+    }
     const group = await this.resolveOptionalGroup(ownership.audienceHint || input.audience, input.groupId);
     const audience = group.name;
     const watchList = await this.resolveWatchList(input.watchList, []);
+    for (const watcher of watchList) {
+      if (!(await this.getMemberById(watcher))) throw new Error(`Directory member not found: ${watcher}`);
+    }
 
     const isHandoff =
       input.kind === "handoff" ||
@@ -2187,8 +2223,8 @@ export class NotesStore {
     const res = await this.db.query<NoteRow>(
       `insert into board_notes
          (id, title, body, project, folder, source, tags, kind, audience, status, priority, claimed_by,
-          caller_id, caller_name, caller_handle, caller_kind, assigned_to_id, watch_list, group_id, pinned, daily_on, parent_id, due_at, sla_at, space_id)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25)
+          caller_id, caller_name, caller_handle, caller_kind, assigned_to_id, watch_list, group_id, pinned, daily_on, parent_id, due_at, sla_at, space_id, project_id)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26)
        returning *`,
       [
         id,
@@ -2203,19 +2239,20 @@ export class NotesStore {
         status,
         priority,
         ownership.claimedBy,
-        ownership.callerId,
+        ownership.callerId || null,
         callerSnap.name,
         callerSnap.handle,
         callerSnap.kind,
-        ownership.assignedToId,
+        ownership.assignedToId || null,
         serializeWatchList(watchList),
-        group.id,
+        group.id || null,
         Boolean(input.pinned),
         input.dailyOn || null,
         parentId || null,
         dueAt,
         slaAt,
         this.spaceId(),
+        projectRow?.id ?? null,
       ],
     );
     let note = await this.hydrate(res.rows[0]);
@@ -2314,7 +2351,7 @@ export class NotesStore {
            due_escalated_at = case when $23 then null else due_escalated_at end,
            sla_escalated_at = case when $24 then null else sla_escalated_at end,
            updated_at = now()
-       where id = $1
+       where id = $1 and space_id = $25
        returning *`,
       [
         id,
@@ -2329,18 +2366,19 @@ export class NotesStore {
         priority,
         ownership.claimedBy,
         pinned,
-        ownership.callerId,
+        ownership.callerId || null,
         callerSnap.name,
         callerSnap.handle,
         callerSnap.kind,
-        ownership.assignedToId,
+        ownership.assignedToId || null,
         serializeWatchList(watchList),
-        groupId,
+        groupId || null,
         parentId || null,
         dueAt,
         slaAt,
         dueChanged,
         slaChanged,
+        this.spaceId(),
       ],
     );
     let note = await this.hydrate(res.rows[0]);
@@ -2474,10 +2512,16 @@ export class NotesStore {
   }
 
   async trashNote(id: string, actorInput?: MutationActorInput): Promise<BoardNote> {
-    const res = await this.db.query<NoteRow>(
-      "update board_notes set trashed_at = now(), updated_at = now() where id = $1 returning *",
-      [id],
-    );
+    const space = this.scopedSpace();
+    const res = space
+      ? await this.db.query<NoteRow>(
+          "update board_notes set trashed_at = now(), updated_at = now() where id = $1 and space_id = $2 returning *",
+          [id, space],
+        )
+      : await this.db.query<NoteRow>(
+          "update board_notes set trashed_at = now(), updated_at = now() where id = $1 returning *",
+          [id],
+        );
     if (!res.rows[0]) throw new Error(`Note not found: ${id}`);
     const note = await this.hydrate(res.rows[0]);
     const actor = actorInput ? await this.resolveActor(actorInput) : null;
@@ -2494,10 +2538,16 @@ export class NotesStore {
   }
 
   async restoreNote(id: string, actorInput?: MutationActorInput): Promise<BoardNote> {
-    const res = await this.db.query<NoteRow>(
-      "update board_notes set trashed_at = null, updated_at = now() where id = $1 returning *",
-      [id],
-    );
+    const space = this.scopedSpace();
+    const res = space
+      ? await this.db.query<NoteRow>(
+          "update board_notes set trashed_at = null, updated_at = now() where id = $1 and space_id = $2 returning *",
+          [id, space],
+        )
+      : await this.db.query<NoteRow>(
+          "update board_notes set trashed_at = null, updated_at = now() where id = $1 returning *",
+          [id],
+        );
     if (!res.rows[0]) throw new Error(`Note not found: ${id}`);
     const note = await this.hydrate(res.rows[0]);
     const actor = actorInput ? await this.resolveActor(actorInput) : null;
@@ -3336,15 +3386,15 @@ export class NotesStore {
                daily_on = $14, trashed_at = $15, updated_at = $16, caller_id = $17, assigned_to_id = $18,
                watch_list = $19, group_id = $20
            where id = $1`,
-          [id, title, body, project, folder, source, tags.join(","), kind, audience, status, priority, claimedBy, pinned, dailyOn, trashedAt, updatedAt, callerId, assignedToId, watchList, group.id],
+          [id, title, body, project, folder, source, tags.join(","), kind, audience, status, priority, claimedBy, pinned, dailyOn, trashedAt, updatedAt, callerId || null, assignedToId || null, watchList, group.id || null],
         );
         updated++;
       } else {
         await this.db.query(
           `insert into board_notes
-             (id, title, body, project, folder, source, tags, kind, audience, status, priority, claimed_by, pinned, daily_on, trashed_at, created_at, updated_at, caller_id, assigned_to_id, watch_list, group_id)
-           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)`,
-          [id, title, body, project, folder, source, tags.join(","), kind, audience, status, priority, claimedBy, pinned, dailyOn, trashedAt, createdAt, updatedAt, callerId, assignedToId, watchList, group.id],
+             (id, title, body, project, folder, source, tags, kind, audience, status, priority, claimed_by, pinned, daily_on, trashed_at, created_at, updated_at, caller_id, assigned_to_id, watch_list, group_id, space_id)
+           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)`,
+          [id, title, body, project, folder, source, tags.join(","), kind, audience, status, priority, claimedBy, pinned, dailyOn, trashedAt, createdAt, updatedAt, callerId || null, assignedToId || null, watchList, group.id || null, this.spaceId()],
         );
         imported++;
       }

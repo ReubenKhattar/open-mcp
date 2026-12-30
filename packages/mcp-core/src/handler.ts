@@ -38,6 +38,13 @@ function rpcError(id: JsonRpcId, code: number, message: string) {
   return { jsonrpc: "2.0", id, error: { code, message } };
 }
 
+function spaceArgMatches(boundSpace: string, spaceArg: string): boolean {
+  if (spaceArg === boundSpace) return true;
+  if (boundSpace === DEFAULT_SPACE_ID && spaceArg === "default") return true;
+  if (boundSpace.startsWith("spc_") && spaceArg === boundSpace.slice(4)) return true;
+  return false;
+}
+
 export function mcpCorsHeaders(): Record<string, string> {
   return {
     "Access-Control-Allow-Origin": "*",
@@ -183,12 +190,16 @@ export function createMcpHttpHandler(options: McpHandlerOptions) {
             : {};
 
         const spaceArg = typeof args.space === "string" ? args.space.trim() : "";
-        if (spaceArg && spaceArg !== (identity.spaceId || DEFAULT_SPACE_ID) && spaceArg !== "default") {
+        const boundSpace = identity.spaceId || DEFAULT_SPACE_ID;
+        if (spaceArg && !spaceArgMatches(boundSpace, spaceArg)) {
           return rpcError(id, -32004, "Not found.");
         }
-        const result = await runWithSpace(identity.spaceId || DEFAULT_SPACE_ID, () =>
+        const result = await runWithSpace(boundSpace, () =>
           options.registry.callTool(toolName, args, { identity, request }),
         );
+        if (result.isError && /not found|no matching/i.test(result.text)) {
+          return rpcError(id, -32004, "Not found.");
+        }
 
         if (identity.kind === "api_key") {
           await options.keyStore.logEvent({
