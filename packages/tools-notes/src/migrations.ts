@@ -620,6 +620,7 @@ export const NOTES_MIGRATIONS: DbMigration[] = [
       on conflict do nothing;
     `,
     down: `
+      delete from labels;
       drop table if exists labels;
     `,
   },

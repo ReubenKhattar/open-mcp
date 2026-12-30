@@ -188,4 +188,74 @@ describe("pre-v2 restore drops key-scope schema", () => {
       await db.close();
     }
   });
+
+  it("rolls back when two Spaces share the same label name", async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "omcp-scope-dup-labels-"));
+    tempDirs.push(stateDir);
+    const backupDir = join(stateDir, "backups");
+    const preV2 = [
+      ...CORE_MIGRATIONS.filter((migration) => migration.id < "core_0006"),
+      ...NOTES_MIGRATIONS.filter((migration) => migration.id < "notes_0009"),
+    ];
+
+    const db = await createDbClient({ pgliteDataDir: join(stateDir, "db") });
+    try {
+      await prepareDatabase({
+        db,
+        migrations: preV2,
+        stateDir,
+        backupDir,
+        hookKey: HOOK,
+      });
+      await db.query(
+        `insert into mcp_keys (id, label, note, token_hash, token_prefix, status, created_by)
+         values ('legacy-dup-label-key', 'legacy-dup', '', $1, 'omcp_legacy', 'active', 'test')`,
+        [sha256Hex("omcp_legacy_dup_label_token")],
+      );
+
+      const upgraded = await prepareDatabase({
+        db,
+        migrations: [...CORE_MIGRATIONS, ...NOTES_MIGRATIONS],
+        stateDir,
+        backupDir,
+        hookKey: HOOK,
+      });
+      expect(upgraded.backupPath).toBeTruthy();
+
+      await db.query(
+        `insert into spaces (id, name, slug, version)
+         values ('spc_work', 'Work', 'work', 1)`,
+      );
+      await db.query(
+        `insert into labels (id, space_id, name, version)
+         values ('lbl-default-priority', 'spc_default', 'priority', 1),
+                ('lbl-work-priority', 'spc_work', 'priority', 1)`,
+      );
+      const shared = await db.query<{ space_id: string }>(
+        "select space_id from labels where name = 'priority' order by space_id",
+      );
+      expect(shared.rows.map((row) => row.space_id)).toEqual(["spc_default", "spc_work"]);
+
+      await restoreBackup({
+        db,
+        stateDir,
+        backupPath: upgraded.backupPath!,
+        backupDir,
+        hookKey: HOOK,
+        rollbackPreV2: true,
+      });
+
+      const tables = await db.query<{ table_name: string }>(
+        `select table_name from information_schema.tables
+          where table_schema = 'public' and table_name in ('labels', 'admin_audit_log', 'spaces')`,
+      );
+      expect(tables.rows).toEqual([]);
+      const kept = await db.query<{ label: string }>(
+        "select label from mcp_keys where id = 'legacy-dup-label-key'",
+      );
+      expect(kept.rows[0]?.label).toBe("legacy-dup");
+    } finally {
+      await db.close();
+    }
+  });
 });

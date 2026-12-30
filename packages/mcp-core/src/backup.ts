@@ -204,7 +204,18 @@ function snapshotMissingMigration(snapshot: BackupSnapshot, id: string): boolean
   return false;
 }
 
+async function tableExists(tx: DbClient, table: string): Promise<boolean> {
+  const res = await tx.query<{ table_name: string }>(
+    `select table_name from information_schema.tables
+      where table_schema = 'public' and table_name = $1`,
+    [table],
+  );
+  return res.rows.length > 0;
+}
+
 async function dropKeyScopeSchemaForRollback(tx: DbClient): Promise<void> {
+  if (await tableExists(tx, "labels")) await tx.query("delete from labels");
+  if (await tableExists(tx, "admin_audit_log")) await tx.query("delete from admin_audit_log");
   await tx.query("drop table if exists labels");
   await tx.query("drop table if exists admin_audit_log");
   await tx.query("alter table if exists mcp_keys drop column if exists access");
@@ -232,6 +243,7 @@ async function rollbackMigrationsMissingFromBackup(
     }
   }
   if (snapshotMissingMigration(snapshot, "notes_0011_labels")) {
+    if (await tableExists(tx, "labels")) await tx.query("delete from labels");
     await tx.query("drop table if exists labels");
     await tx.query("delete from open_mcp_migrations where id = $1", ["notes_0011_labels"]);
   }
