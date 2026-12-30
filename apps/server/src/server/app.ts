@@ -32,6 +32,7 @@ import {
 import { AdminAuthLimiter, adminClientIp } from "./admin-rate-limit.js";
 import { loadConfig, type ServerConfig } from "./config.js";
 import { ChangeBus } from "./events.js";
+import { ensureFirstRunState, readFirstRunState, updateFirstRunState } from "./first-run.js";
 
 export interface OpenMcpAppInstance {
   app: Hono;
@@ -112,14 +113,15 @@ export async function createOpenMcpApp(
     revokeGrandfatheredLanHttp: config.revokeGrandfatheredLanHttp,
     onChange: (event) => bus.emit(event.type, event.recordId),
   });
-  if ((await notesStore.listMembers()).length === 0) {
+  const membersBeforeSeed = await notesStore.listMembers();
+  const notesBeforeSeed = await notesStore.listAllNotes(true);
+  if (membersBeforeSeed.length === 0) {
     await notesStore.ensureOwnerMember({
       name: process.env.OPEN_MCP_OWNER_NAME?.trim() || "Owner",
       handle: process.env.OPEN_MCP_OWNER_HANDLE?.trim() || undefined,
       role: "Owner",
     });
   }
-
   const registry = new McpToolRegistry();
   registry.register(createNotesToolModule(notesStore));
 
@@ -138,6 +140,10 @@ export async function createOpenMcpApp(
   const adminSecret = config.adminToken || config.adminPassword || "";
   const insecureOpenAdmin = Boolean(config.insecureOpenAdmin) && !adminSecret;
   const adminLocked = !adminSecret && !insecureOpenAdmin;
+  await ensureFirstRunState(db, {
+    hadBoardData: membersBeforeSeed.length > 0 || notesBeforeSeed.length > 0,
+    passwordConfigured: Boolean(adminSecret),
+  });
   const sessionToken = adminSecret ? sha256Hex(`open-mcp-session:${adminSecret}`) : "";
   const loginLimiter = new AdminAuthLimiter({
     perIpMaxFailures: config.adminLoginMaxFailures ?? 10,
@@ -1230,6 +1236,23 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
     }
   });
 
+  app.get("/api/first-run", async (c) => c.json(await readFirstRunState(db)));
+
+  app.patch("/api/first-run", async (c) => {
+    try {
+      const body = (await c.req.json()) as { status?: string; step?: string; memberId?: string | null; keyId?: string | null };
+      const status = body.status === "in_progress" || body.status === "done" || body.status === "skipped" ? body.status : undefined;
+      return c.json(await updateFirstRunState(db, {
+        ...(status ? { status } : {}),
+        ...(body.step !== undefined ? { step: String(body.step) } : {}),
+        ...(body.memberId !== undefined ? { memberId: body.memberId } : {}),
+        ...(body.keyId !== undefined ? { keyId: body.keyId } : {}),
+      }));
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Failed to update first run" }, 400);
+    }
+  });
+
   app.get("/api/settings", async (c) => c.json({
     settings: await notesStore.getSettings(),
     denylistWarning: denylistMirrorWarning(stateDir),
@@ -1277,9 +1300,13 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       const reqPath = c.req.path === "/" ? "/index.html" : c.req.path;
       const safeRel = reqPath.replace(/^\/+/, "").replace(/\.\./g, "");
       const candidate = join(clientDistDir, safeRel);
+      const missingAsset = /\.[a-z0-9]+$/i.test(safeRel) && safeRel !== "index.html";
       const target = existsSync(candidate) && statSync(candidate).isFile()
         ? candidate
-        : join(clientDistDir, "index.html");
+        : missingAsset
+          ? ""
+          : join(clientDistDir, "index.html");
+      if (!target) return c.text("Not found", 404);
       if (!existsSync(target)) return c.text("Not found", 404);
       const ext = extname(target);
       const content = readFileSync(target);
