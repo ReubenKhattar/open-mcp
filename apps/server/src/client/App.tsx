@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ACTING_AS_KEY,
+  ApiError,
   apiFetch,
   setApiSpaceId,
   setUnauthorizedHandler,
@@ -87,6 +88,8 @@ export function App() {
   const [selectMode, setSelectMode] = useState(false);
   const [showNew, setShowNew] = useState(false);
   const [refreshToken, setRefreshToken] = useState(0);
+  const [stale, setStale] = useState(false);
+  const [offline, setOffline] = useState(() => (typeof navigator === "undefined" ? false : !navigator.onLine));
   const [movedNote, setMovedNote] = useState(false);
   const [spaceSheet, setSpaceSheet] = useState(false);
   const [passwordSheet, setPasswordSheet] = useState(false);
@@ -110,7 +113,7 @@ export function App() {
       ...DEFAULT_ROUTE,
       area,
       spaceSlug: currentSpace?.slug ?? null,
-      workView: area === "work" ? route.workView : "all",
+      workView: "all",
     });
   }
 
@@ -181,6 +184,7 @@ export function App() {
       setGroups(board.groups.map((g) => ({ ...g, members: g.members ?? [] })));
       setMembers(board.members ?? []);
       setHealthy(Boolean(health.ok));
+      setStale(false);
       setRefreshToken((n) => n + 1);
       if (!actingAsId && board.members?.[0]) {
         const stored = localStorage.getItem(ACTING_AS_KEY);
@@ -195,6 +199,7 @@ export function App() {
     } catch (err) {
       if (loadId !== workspaceLoadId.current) return null;
       setHealthy(false);
+      setStale(notes.length > 0);
       if (!silent) setError(err instanceof Error ? err.message : "Failed to load workspace");
       return null;
     } finally {
@@ -216,6 +221,17 @@ export function App() {
   useEffect(() => {
     setApiSpaceId(spaceId);
   }, [spaceId]);
+
+  useEffect(() => {
+    const onOnline = () => setOffline(false);
+    const onOffline = () => setOffline(true);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+    };
+  }, []);
 
   useEffect(() => {
     applyTheme(theme);
@@ -328,7 +344,26 @@ export function App() {
   }
 
   async function patchNote(id: string, patch: Record<string, unknown>) {
-    await apiFetch(`/api/board/${id}`, { method: "PATCH", body: JSON.stringify({ ...patch, actor_id: actingAsId || undefined }) });
+    const current = notes.find((note) => note.id === id);
+    const version = typeof patch.version === "number" ? patch.version : current?.version;
+    const headers: Record<string, string> = {};
+    if (typeof version === "number") headers["If-Match"] = `"${version}"`;
+    try {
+      await apiFetch(`/api/board/${id}`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ ...patch, actor_id: actingAsId || undefined }),
+      });
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 428 && typeof version === "number") {
+        await apiFetch(`/api/board/${id}`, {
+          method: "PATCH",
+          body: JSON.stringify({ ...patch, actor_id: actingAsId || undefined }),
+        });
+      } else {
+        throw err;
+      }
+    }
     await loadWorkspace();
   }
 
@@ -460,11 +495,18 @@ export function App() {
           spaces={spaces}
           currentSpaceId={currentSpace?.id ?? DEFAULT_SPACE_ID}
           showSwitcher={showSwitcher}
+          members={members}
+          actingAsId={actingAsId}
+          theme={theme}
+          authRequired={config.authRequired}
           onSelect={selectArea}
           onNewRecord={() => setShowNew(true)}
           onToggleCollapsed={() => setCollapsed((v) => !v)}
           onSwitchSpace={switchSpace}
           onAddSpace={() => navigate({ ...DEFAULT_ROUTE, area: "settings", settingsSection: "spaces" })}
+          onActingAs={setActingAs}
+          onTheme={changeTheme}
+          onLogout={() => void handleLogout()}
         />
       )}
       <div className="workspace">
@@ -480,27 +522,19 @@ export function App() {
         ) : (
           <HeaderBar
             appTitle={appTitle}
-            view="board"
-            search={filters.search}
-            healthy={healthy}
+            title={titleForRoute(route)}
+            healthy={healthy && !offline}
             live={live}
-            theme={theme}
-            authRequired={config.authRequired}
-            members={members}
-            actingAsId={actingAsId}
-            onActingAs={setActingAs}
-            onSearch={(value) => {
-              setFilters((prev) => ({ ...prev, search: value }));
-              if (route.area !== "work") selectArea("work");
-            }}
-            onNewRecord={() => setShowNew(true)}
-            onOpenMobileNav={() => undefined}
-            onLogout={() => void handleLogout()}
-            onTheme={changeTheme}
-            searchInputRef={searchInputRef}
           />
         )}
-        <main className="workspace-body">
+        <main className="workspace-body" id="main-content">
+          <a className="skip-link" href="#main-content">{strings.skipToContent}</a>
+          {offline && (
+            <div className="error-banner" role="status">
+              {strings.offlinePage}
+              <button type="button" className="secondary sm" onClick={() => void loadWorkspace()}>{strings.retry}</button>
+            </div>
+          )}
           {config.insecureOpenAdmin && <InsecureBanner phone={phone} onSetPassword={() => setPasswordSheet(true)} />}
           {movedNote && (
             <div className="notice-banner">
@@ -525,7 +559,7 @@ export function App() {
           )}
           {workView && (
             <WorkScreen
-              notes={phone ? visibleNotes : notes}
+              notes={visibleNotes}
               projects={projects}
               groups={groups}
               members={members}
@@ -540,6 +574,8 @@ export function App() {
               loading={loading}
               phone={phone}
               selectMode={selectMode}
+              stale={stale}
+              manage={route.manage}
               searchInputRef={searchInputRef}
               onWorkView={(view) => navigate({ ...route, area: "work", workView: view, recordId: null, manage: false })}
               onSearch={(value) => setFilters((prev) => ({ ...prev, search: value }))}
@@ -557,7 +593,16 @@ export function App() {
                 await loadWorkspace();
               }}
               onManage={() => navigate({ ...route, area: "work", manage: true })}
+              onCloseManage={() => navigate({ ...route, area: "work", manage: false })}
+              onReload={() => loadWorkspace().then(() => undefined)}
+              onNewRecord={() => setShowNew(true)}
             />
+          )}
+          {workView && route.recordId && !selected && !loading && (
+            <div className="empty-state">
+              <p>{strings.recordGone}</p>
+              <button type="button" onClick={() => navigate({ ...route, recordId: null })}>{strings.recordGoneBack}</button>
+            </div>
           )}
           {route.area === "members" && (
             <MembersScreen
@@ -570,22 +615,30 @@ export function App() {
               showGroups={route.groups}
               memberId={route.memberId}
               groupId={route.groupId}
+              phone={phone}
+              loading={loading}
+              stale={stale}
               onReload={() => loadWorkspace().then(() => undefined)}
               onOpenMember={(id) => navigate({ ...DEFAULT_ROUTE, area: "members", memberId: id || null, spaceSlug: currentSpace?.slug ?? null })}
               onOpenGroups={() => navigate({ ...DEFAULT_ROUTE, area: "members", groups: true, spaceSlug: currentSpace?.slug ?? null })}
+              onOpenGroup={(id) => navigate({ ...DEFAULT_ROUTE, area: "members", groups: true, groupId: id, spaceSlug: currentSpace?.slug ?? null })}
               onOpenBoard={(slice) => {
                 setFilters({ ...EMPTY_FILTERS, project: slice.project ?? "", group: slice.group ?? "" });
                 selectArea("work");
               }}
+              onOpenConnect={(keyId) => navigate({ ...DEFAULT_ROUTE, area: "connect", keyId: keyId ?? null, spaceSlug: currentSpace?.slug ?? null })}
             />
           )}
           {route.area === "connect" && config && (
             <ConnectScreen
               mcpUrl={config.mcpUrl}
               serverName={config.serverName}
+              publicUrl={config.publicUrl}
               members={members}
+              projects={projects}
               refreshToken={refreshToken}
               highlightKeyId={route.keyId}
+              phone={phone}
             />
           )}
           {route.area === "settings" && (
@@ -596,11 +649,14 @@ export function App() {
               actingAsId={actingAsId}
               theme={theme}
               section={route.settingsSection}
+              spaceDetailId={route.spaceId}
               firstRunIncomplete={firstRunIncomplete}
+              phone={phone}
               onActingAs={setActingAs}
               onTheme={changeTheme}
               onLogout={() => void handleLogout()}
               onAddSpace={() => navigate({ ...route, area: "settings", settingsSection: "spaces" })}
+              onSpacesChanged={loadSpaces}
               onResumeFirstRun={() => navigate({ ...DEFAULT_ROUTE, area: "first-run" })}
               onRestartFirstRun={() => {
                 if (window.confirm(strings.restartConfirm)) navigate({ ...DEFAULT_ROUTE, area: "first-run" });

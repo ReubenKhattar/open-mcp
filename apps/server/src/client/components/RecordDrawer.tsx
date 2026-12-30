@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
 import { Archive, RotateCcw, Save, Trash2, X } from "lucide-react";
-import { apiFetch, type AssignmentGroup, type BoardNote, type DirectoryMember, type NoteKind, type NotePriority, type ProjectRecord, type RecordActivity } from "../api";
+import { ApiError, apiFetch, type AssignmentGroup, type BoardNote, type DirectoryMember, type NoteKind, type NotePriority, type ProjectRecord, type RecordActivity } from "../api";
 import { displayStatus, formatStamp, fromDatetimeLocal, isOverdue, memberName, shortId, toDatetimeLocal, toggleChecklistLine } from "../lib/display";
 import { MarkdownView } from "../lib/markdown";
+import { strings } from "../strings";
+import { ConflictPanel } from "./desktop/ConflictPanel";
 import { MemberSelect, WatchListPicker } from "./MemberSelect";
 import { GroupPill, KindPill, MemberPill, PriorityPill, ProjectPill, StatusPill } from "./Pills";
 
@@ -45,6 +47,8 @@ export function RecordDrawer({
   const [subtasks, setSubtasks] = useState<BoardNote[]>([]);
   const [linkTarget, setLinkTarget] = useState("");
   const [linkKind, setLinkKind] = useState<"blocked_by" | "related_to">("blocked_by");
+  const [conflict, setConflict] = useState<BoardNote | null>(null);
+  const [confirmPurge, setConfirmPurge] = useState("");
 
   useEffect(() => {
     setTitle(note.title);
@@ -54,6 +58,8 @@ export function RecordDrawer({
     setConfirmTrash(false);
     setComment("");
     setError("");
+    setConflict(null);
+    setConfirmPurge("");
   }, [note.id, note.updatedAt, note.title, note.body, note.tags]);
 
   useEffect(() => {
@@ -78,7 +84,18 @@ export function RecordDrawer({
   }, [note.id, note.updatedAt]);
 
   async function patch(fields: Record<string, unknown>) {
-    await onPatch(note.id, { ...fields, actor_id: actorId || undefined });
+    try {
+      await onPatch(note.id, { ...fields, actor_id: actorId || undefined, version: note.version });
+      setConflict(null);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        const current = (err.body as { current?: BoardNote } | null)?.current;
+        if (current) setConflict(current);
+        setError(strings.conflictTitle);
+        return;
+      }
+      throw err;
+    }
   }
 
   async function saveEdits() {
@@ -108,7 +125,7 @@ export function RecordDrawer({
   return (
     <>
       <div className="drawer-backdrop" onClick={onClose} />
-      <aside className="record-drawer" role="dialog" aria-labelledby="record-title">
+      <aside className="record-drawer" role="dialog" aria-modal="true" aria-labelledby="record-title">
         <div className="drawer-head">
           <div>
             <div className="muted">REC {shortId(note.id)}</div>
@@ -137,6 +154,31 @@ export function RecordDrawer({
 
         <div className="drawer-body">
           {error && <div className="error-banner">{error}</div>}
+          {conflict && (
+            <ConflictPanel
+              current={conflict}
+              draftTitle={title}
+              draftBody={body}
+              onReload={() => {
+                setTitle(conflict.title);
+                setBody(conflict.body);
+                setConflict(null);
+                setError("");
+              }}
+              onOverwrite={async () => {
+                await onPatch(note.id, {
+                  title,
+                  body,
+                  tags: tagsText.split(",").map((t) => t.trim()).filter(Boolean),
+                  actor_id: actorId || undefined,
+                  version: conflict.version,
+                  overwrite: true,
+                });
+                setConflict(null);
+                setEditing(false);
+              }}
+            />
+          )}
           <div className="drawer-meta">
             <div className="meta-block">
               <label>Status</label>
@@ -434,10 +476,29 @@ export function RecordDrawer({
               Unassign
             </button>
           )}
+          <button type="button" className="sm" onClick={() => void saveEdits()} disabled={saving || Boolean(conflict)}>
+            <Save size={13} /> {saving ? strings.working : strings.save}
+          </button>
           {note.trashedAt ? (
-            <button type="button" className="secondary" onClick={() => void onRestore(note)}>
-              <Archive size={14} /> Restore
-            </button>
+            <>
+              <button type="button" className="secondary" onClick={() => void onRestore(note)}>
+                <Archive size={14} /> Restore
+              </button>
+              <label className="field">
+                <span>Type the record title to delete permanently</span>
+                <input value={confirmPurge} onChange={(e) => setConfirmPurge(e.target.value)} />
+              </label>
+              <button
+                type="button"
+                className="danger"
+                disabled={confirmPurge !== note.title}
+                onClick={() => {
+                  void apiFetch(`/api/board/${note.id}`, { method: "DELETE" }).then(onClose);
+                }}
+              >
+                {strings.deletePermanently}
+              </button>
+            </>
           ) : confirmTrash ? (
             <>
               <button type="button" className="danger" onClick={() => void onTrash(note)}>Confirm archive</button>

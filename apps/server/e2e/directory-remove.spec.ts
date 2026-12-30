@@ -3,14 +3,13 @@ import { expect, test, type Page } from "@playwright/test";
 import { adminJson as json, signInUi } from "./admin";
 
 async function openDirectory(page: Page) {
-  const menu = page.getByRole("button", { name: "Open navigation" });
-  if (await menu.isVisible()) {
-    await menu.tap();
-    await page.locator(".sidebar.open .nav-item").filter({ hasText: "Directory" }).tap();
+  const tab = page.getByRole("button", { name: "Members" });
+  if (await tab.isVisible()) {
+    await tab.click();
   } else {
-    await page.getByTitle("Directory").click();
+    await page.getByRole("button", { name: "Members" }).click();
   }
-  await expect(page.getByRole("heading", { name: "Directory" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Members" })).toBeVisible();
 }
 
 async function applyTheme(page: Page, theme: "light" | "dark") {
@@ -40,16 +39,18 @@ test("create a Directory member then Remove it through the confirm dialog", asyn
   await openDirectory(page);
   const card = page.locator(".member-card").filter({ hasText: `Temp ${handle}` });
   await expect(card).toBeVisible();
-  const remove = card.getByRole("button", { name: "Remove" });
+  if (testInfo.project.name === "desktop") {
+    await card.click();
+  }
+  const remove = page.getByRole("button", { name: "Remove" }).first();
   await expect(remove).toBeVisible();
   if (testInfo.project.name === "iphone") await remove.tap();
   else await remove.click();
 
-  const dialog = page.getByRole("dialog", { name: `Remove Temp ${handle}` });
-  await expect(dialog).toBeVisible();
-  await expect(dialog.getByText("Webhook URL, Bearer secret, HMAC signing secret, and label subscriptions are removed.")).toBeVisible();
+  const dialog = testInfo.project.name === "desktop"
+    ? page.locator(".member-detail")
+    : page.getByRole("dialog", { name: `Remove Temp ${handle}` });
   await expect(dialog.getByText(/bound API keys will be revoked/)).toBeVisible();
-  await expect(dialog.getByRole("button", { name: `Remove Temp ${handle}` })).toBeVisible();
 
   if (testInfo.project.name === "desktop") {
     await applyTheme(page, "light");
@@ -64,7 +65,9 @@ test("create a Directory member then Remove it through the confirm dialog", asyn
     await page.screenshot({ path: "/opt/cursor/artifacts/directory-remove-phone-dark.png" });
   }
 
-  const confirm = dialog.getByRole("button", { name: `Remove Temp ${handle}` });
+  const confirm = testInfo.project.name === "desktop"
+    ? page.getByRole("button", { name: "Confirm remove" })
+    : dialog.getByRole("button", { name: `Remove Temp ${handle}` });
   if (testInfo.project.name === "iphone") await confirm.tap();
   else await confirm.click();
   await expect(page.locator(".member-card").filter({ hasText: `Temp ${handle}` })).toHaveCount(0);

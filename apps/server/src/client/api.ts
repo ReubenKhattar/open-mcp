@@ -97,6 +97,11 @@ export interface BoardNote {
   parentId: string;
   dueAt: string;
   slaAt: string;
+  version?: number;
+  dueOn?: string;
+  dueDateOnly?: boolean;
+  slaOn?: string;
+  slaDateOnly?: boolean;
   dueEscalatedAt: string;
   slaEscalatedAt: string;
   blockedBy: LinkedRecordRef[];
@@ -149,6 +154,12 @@ export interface ApiKeyRecord {
   lastUsedAt: string | null;
   revokedAt: string | null;
   memberId: string | null;
+  fingerprint?: string;
+  spaceId?: string;
+  access?: "read" | "write";
+  projectIds?: string[];
+  labelNames?: string[];
+  restrictionMode?: "open" | "deny_all";
 }
 
 export interface RecordActivity {
@@ -194,6 +205,19 @@ export interface BoardSettings {
   webhookMaxAttempts: number;
   webhookRetryMs: number;
   webhookMaxAgeMs: number;
+  publicUrl?: string;
+  timezone?: string;
+  timezoneConfirmed?: boolean;
+  auditRetentionDays?: number;
+  deliveryRetentionDays?: number;
+  backupInterval?: string;
+  backupRetention?: number;
+  backupMirrorDir?: string;
+  grandfatheredTargetCount?: number;
+  trustProxy?: boolean;
+  insecureOpenAdmin?: boolean;
+  rateLimit?: { loginFailures?: number; globalFailures?: number };
+  tokens?: { adminTokenSet?: boolean; mcpTokenSet?: boolean; mcpTokenSpace?: string };
 }
 
 export interface KeyAuditEvent {

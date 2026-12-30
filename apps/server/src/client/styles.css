@@ -13,7 +13,7 @@
   --border-strong: #b7c3d4;
   --text: #1b2433;
   --text-soft: #3d4b61;
-  --muted: #66758c;
+  --muted: #4a5870;
   --accent: #3b5bdb;
   --accent-hover: #2f4bc4;
   --accent-soft: #e8edff;
@@ -66,7 +66,7 @@ html.dark {
   --border-strong: #415472;
   --text: #e8eef8;
   --text-soft: #c5d0e0;
-  --muted: #93a4bb;
+  --muted: #b7c4d6;
   --accent: #7c93ff;
   --accent-hover: #93a6ff;
   --accent-soft: #1d2a4d;
@@ -1578,4 +1578,158 @@ pre.code-block code,
 
 @media (prefers-reduced-motion: reduce) {
   .sheet-panel, .bottom-tab, .view-chip { transition: none; }
+}
+
+.skip-link {
+  position: absolute;
+  left: 0.75rem;
+  top: -3rem;
+  background: var(--surface);
+  color: var(--text);
+  padding: 0.4rem 0.7rem;
+  z-index: 80;
+}
+
+.skip-link:focus {
+  top: 0.75rem;
+}
+
+.desktop-sidebar .sidebar-acting,
+.desktop-sidebar .sidebar-theme {
+  display: grid;
+  gap: 0.25rem;
+  padding: 0.4rem 0.75rem;
+  color: var(--nav-text);
+}
+
+.desktop-sidebar .sidebar-acting select,
+.desktop-sidebar .sidebar-theme select {
+  width: 100%;
+  background: var(--nav-bg-2);
+  color: var(--nav-text);
+  border: 1px solid var(--sidebar-border);
+}
+
+.desktop-sidebar.collapsed .nav-label,
+.desktop-sidebar.collapsed .sidebar-acting span,
+.desktop-sidebar.collapsed .sidebar-theme span {
+  display: none;
+}
+
+.sidebar-new {
+  margin: 0.6rem 0.75rem;
+  min-height: 40px;
+}
+
+.desktop-topbar {
+  justify-content: space-between;
+}
+
+.work-search {
+  display: block;
+  margin: 0.4rem 0 0.2rem;
+}
+
+.work-search input {
+  width: 100%;
+}
+
+.desktop-filters,
+.desktop-bulk {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+  margin: 0.6rem 0;
+}
+
+.desktop-bulk {
+  position: sticky;
+  top: 0;
+  z-index: 12;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 0.55rem 0.7rem;
+}
+
+.member-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 0.75rem;
+}
+
+.member-card {
+  display: grid;
+  gap: 0.25rem;
+  text-align: left;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 0.85rem;
+}
+
+.member-detail {
+  display: grid;
+  gap: 0.85rem;
+}
+
+.skeleton-rows {
+  display: grid;
+  gap: 0.5rem;
+}
+
+.skeleton-row,
+.skeleton-card {
+  min-height: 44px;
+  border-radius: var(--radius);
+  background: linear-gradient(90deg, var(--surface-2), var(--surface-hover), var(--surface-2));
+}
+
+.is-stale {
+  opacity: 0.78;
+}
+
+.conflict-panel {
+  border: 1px solid var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--text);
+  border-radius: var(--radius);
+  padding: 0.75rem;
+  display: grid;
+  gap: 0.6rem;
+}
+
+.conflict-diff {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.75rem;
+}
+
+.conflict-diff pre {
+  white-space: pre-wrap;
+  background: var(--surface);
+  padding: 0.5rem;
+}
+
+.danger-zone {
+  border-color: var(--danger-border);
+}
+
+.kanban-open {
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  color: inherit;
+  border: 0;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+@media (min-width: 821px) {
+  .work-screen .phone-search { display: block; }
 }

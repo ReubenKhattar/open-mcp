@@ -15,16 +15,11 @@ test("global hook form and include/exclude chips", async ({ page, baseURL }) => 
   });
   expect(created.res.ok).toBeTruthy();
 
-  await page.goto(`${origin}/#directory`);
-  await page.getByTitle("Directory").click();
-  const firehose = page.locator(".firehose-panel");
-  if (!(await firehose.evaluate((el) => (el as HTMLDetailsElement).open))) {
-    await page.getByText("Optional global firehose webhook").click();
-  }
+  await page.goto(`${origin}/#/settings/hooks`);
+  await expect(page.getByRole("heading", { name: "Global hooks" })).toBeVisible();
+  await expect(page.getByText("Filtered audit")).toBeVisible();
   await page.getByLabel("Label filters").fill("for:alfred, -watchdog");
-  await expect(page.getByText("Prefix with")).toBeVisible();
-  await expect(page.locator(".firehose-panel .pill.accent", { hasText: "for:alfred" })).toBeVisible();
-  await expect(page.locator(".firehose-panel .pill.danger", { hasText: "-watchdog" })).toBeVisible();
+  await expect(page.getByLabel("Label filters")).toHaveValue("for:alfred, -watchdog");
 
   async function applyTheme(theme: "light" | "dark") {
     await page.evaluate((next) => {

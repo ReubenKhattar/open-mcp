@@ -1,5 +1,7 @@
-import type { RefObject } from "react";
-import { BoardWorkspace, type BoardFilters } from "../components/BoardWorkspace";
+import { useState, type RefObject } from "react";
+import { type BoardFilters } from "../components/BoardWorkspace";
+import { DesktopWorkView } from "../components/desktop/DesktopWorkView";
+import { ManagePanel } from "../components/desktop/ManagePanel";
 import type { AssignmentGroup, BoardNote, DirectoryMember, ProjectRecord } from "../api";
 import { WORK_VIEWS, type WorkView } from "../lib/routes";
 import { strings } from "../strings";
@@ -20,6 +22,8 @@ export function WorkScreen({
   loading,
   phone,
   selectMode,
+  stale,
+  manage,
   searchInputRef,
   onWorkView,
   onSearch,
@@ -30,6 +34,9 @@ export function WorkScreen({
   onSelectMode,
   onBulk,
   onManage,
+  onCloseManage,
+  onReload,
+  onNewRecord,
 }: {
   notes: BoardNote[];
   projects: ProjectRecord[];
@@ -46,6 +53,8 @@ export function WorkScreen({
   loading: boolean;
   phone: boolean;
   selectMode: boolean;
+  stale?: boolean;
+  manage?: boolean;
   searchInputRef?: RefObject<HTMLInputElement | null>;
   onWorkView: (view: WorkView) => void;
   onSearch: (value: string) => void;
@@ -56,13 +65,24 @@ export function WorkScreen({
   onSelectMode: (on: boolean) => void;
   onBulk: (action: Record<string, unknown>) => Promise<void>;
   onManage: () => void;
+  onCloseManage?: () => void;
+  onReload?: () => Promise<void>;
+  onNewRecord?: () => void;
 }) {
+  const [localManage, setLocalManage] = useState(false);
+  const manageOpen = manage ?? localManage;
   const slice =
     workView === "assigned" || workView === "opened" || workView === "unassigned"
       ? workView
       : workView === "groups"
         ? "mygroups"
         : "";
+  const desktopFilters: BoardFilters = {
+    ...filters,
+    slice,
+    includeTrashed: workView === "archived",
+    overdueOnly: workView === "overdue",
+  };
 
   return (
     <section className="work-screen">
@@ -70,8 +90,8 @@ export function WorkScreen({
         <h1>{strings.work}</h1>
         {!phone && (
           <div className="view-toggle">
-            <button type="button" className={viewMode === "table" ? "active" : ""} onClick={() => onViewMode("table")}>List</button>
-            <button type="button" className={viewMode === "kanban" ? "active" : ""} onClick={() => onViewMode("kanban")}>Kanban</button>
+            <button type="button" className={viewMode === "table" ? "active" : ""} onClick={() => onViewMode("table")}>{strings.list}</button>
+            <button type="button" className={viewMode === "kanban" ? "active" : ""} onClick={() => onViewMode("kanban")}>{strings.kanban}</button>
           </div>
         )}
         {phone && (
@@ -80,25 +100,23 @@ export function WorkScreen({
           </button>
         )}
       </div>
-      {phone && (
-        <label className="phone-search">
-          <span className="sr-only">{strings.search}</span>
-          <input
-            ref={searchInputRef}
-            type="search"
-            inputMode="search"
-            enterKeyHint="search"
-            autoCapitalize="off"
-            autoCorrect="off"
-            spellCheck={false}
-            autoComplete="off"
-            value={filters.search}
-            onChange={(e) => onSearch(e.target.value)}
-            placeholder={strings.searchPlaceholder}
-            aria-label={strings.search}
-          />
-        </label>
-      )}
+      <label className="phone-search work-search">
+        <span className="sr-only">{strings.search}</span>
+        <input
+          ref={searchInputRef}
+          type="search"
+          inputMode="search"
+          enterKeyHint="search"
+          autoCapitalize="off"
+          autoCorrect="off"
+          spellCheck={false}
+          autoComplete="off"
+          value={filters.search}
+          onChange={(e) => onSearch(e.target.value)}
+          placeholder={strings.searchPlaceholder}
+          aria-label="Global search"
+        />
+      </label>
       <div className="view-chips" role="tablist" aria-label="Saved views">
         {WORK_VIEWS.map((view) => (
           <button
@@ -110,18 +128,29 @@ export function WorkScreen({
             onClick={() => onWorkView(view)}
           >
             {strings.chips[view]}
-            <span className="chip-count">{counts[view]}</span>
+            {!loading && <span className="chip-count">{counts[view]}</span>}
           </button>
         ))}
       </div>
       <div className="work-filters">
-        <button type="button" className="secondary sm" onClick={onManage}>Manage</button>
+        <button type="button" className="secondary sm" onClick={() => { setLocalManage(true); onManage(); }}>{strings.manage}</button>
       </div>
+      {stale && <p className="muted stale-note">{strings.staleList}</p>}
+      {manageOpen && !phone && (
+        <ManagePanel
+          projects={projects}
+          onClose={() => { setLocalManage(false); onCloseManage?.(); }}
+          onReload={async () => { await onReload?.(); }}
+        />
+      )}
       {phone ? (
         <div className="record-cards">
           {loading && <div className="skeleton-card" />}
           {!loading && notes.length === 0 && (
-            <p className="empty-state">{workView === "archived" ? strings.noArchived : strings.noRecords}</p>
+            <div className="empty-state">
+              <p>{workView === "archived" ? strings.noArchived : strings.noRecords}</p>
+              {onNewRecord && workView !== "archived" && <button type="button" onClick={onNewRecord}>{strings.newRecord}</button>}
+            </div>
           )}
           {notes.map((note) => (
             <article key={note.id} className="record-card">
@@ -145,19 +174,12 @@ export function WorkScreen({
           ))}
         </div>
       ) : (
-        <BoardWorkspace
-          title={strings.work}
-          subtitle=""
+        <DesktopWorkView
           notes={notes}
           projects={projects}
           groups={groups}
           members={members}
-          filters={{
-            ...filters,
-            slice,
-            includeTrashed: workView === "archived",
-            overdueOnly: workView === "overdue",
-          }}
+          filters={desktopFilters}
           viewMode={viewMode}
           selectedId={selectedId}
           selectedIds={selectedIds}
@@ -165,12 +187,16 @@ export function WorkScreen({
           actingAsId={actingAsId}
           myGroupIds={myGroupIds}
           loading={loading}
+          stale={Boolean(stale)}
+          archived={workView === "archived"}
           onFilters={onFilters}
-          onViewMode={onViewMode}
           onOpen={onOpen}
           onSelectedIds={onSelectedIds}
           onBulk={onBulk}
         />
+      )}
+      {!phone && !loading && notes.length === 0 && onNewRecord && workView !== "archived" && (
+        <button type="button" onClick={onNewRecord}>{strings.newRecord}</button>
       )}
     </section>
   );
