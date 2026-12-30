@@ -162,6 +162,7 @@ export async function createOpenMcpApp(
     serverVersion: "0.1.0",
     publicOrigin: config.publicUrl,
     staticToken: config.staticToken,
+    staticTokenSpace: config.mcpTokenSpace,
     allowQueryToken: config.allowQueryToken,
     trustProxy: config.trustProxy,
   });
