@@ -69,7 +69,7 @@ import { isLoopbackHost as hostIsLoopback, loadConfig, type ServerConfig } from 
 import { ChangeBus } from "./events.js";
 import { BOARD_RESET_CONFIRM, DEFAULT_SPACE_NAME, cancelDeliveriesForReset, resetBoardSpace, resetWholeBoard } from "./board-reset.js";
 import { runConnectTest } from "./connect-test.js";
-import { ensureFirstRunState, readFirstRunState, updateFirstRunState } from "./first-run.js";
+import { ensureFirstRunState, readFirstRunState, resetFirstRunRequested, resetFirstRunState, updateFirstRunState } from "./first-run.js";
 import { blocksOpenAdminFallback, presentedWellFormedOmcpBearer } from "./open-admin-credentials.js";
 import { expectedVersionFrom, setEtag, storeError, versionConflict, versionRequired } from "./versions.js";
 import {
@@ -185,6 +185,9 @@ export async function createOpenMcpApp(
     hadBoardData: membersBeforeSeed.length > 0 || notesBeforeSeed.length > 0,
     passwordConfigured: Boolean(config.adminToken || config.adminPassword),
   });
+  if (resetFirstRunRequested()) {
+    await resetFirstRunState(db);
+  }
   if (membersBeforeSeed.length === 0) {
     await notesStore.ensureOwnerMember({
       name: process.env.OPEN_MCP_OWNER_NAME?.trim() || "Owner",
@@ -435,6 +438,10 @@ export async function createOpenMcpApp(
 
   function invalidInput(c: AdminContext, field: string) {
     return c.json({ error: `${field} must be a string.`, code: "invalid_input" }, 400);
+  }
+
+  function invalidBoolean(c: AdminContext, field: string) {
+    return c.json({ error: `${field} must be a boolean.`, code: "invalid_input" }, 400);
   }
 
   function readOptionalString(value: unknown): string | undefined | null {
@@ -2888,7 +2895,7 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
   app.patch("/api/first-run", async (c) => {
     try {
       const body = (await c.req.json()) as { status?: unknown; step?: unknown; memberId?: unknown; keyId?: unknown; resume?: unknown };
-      if (body.resume !== undefined && typeof body.resume !== "boolean") return invalidInput(c, "resume");
+      if (body.resume !== undefined && typeof body.resume !== "boolean") return invalidBoolean(c, "resume");
       if (body.status !== undefined && typeof body.status !== "string") return invalidInput(c, "status");
       if (body.step !== undefined && typeof body.step !== "string") return invalidInput(c, "step");
       if (body.memberId !== undefined && body.memberId !== null && typeof body.memberId !== "string") return invalidInput(c, "memberId");

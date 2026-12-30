@@ -45,6 +45,14 @@ describe("PR 8 JSON input types", () => {
       expect(await res.json(), item.field).toMatchObject({ code: "invalid_input" });
     }
 
+    const resume = await instance.app.request("http://127.0.0.1/api/first-run", {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({ resume: "yes" }),
+    });
+    expect(resume.status).toBe(400);
+    expect(await resume.json()).toEqual({ error: "resume must be a boolean.", code: "invalid_input" });
+
     const spaces = await instance.app.request("http://127.0.0.1/api/spaces", { headers });
     const listed = await spaces.json() as { spaces: { name: string }[] };
     expect(listed.spaces.some((space) => space.name === "[object Object]" || space.name === "12")).toBe(false);

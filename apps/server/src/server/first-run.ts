@@ -81,6 +81,23 @@ export async function ensureFirstRunState(
   return parseFirstRun(storedRun, installKind);
 }
 
+export async function resetFirstRunState(db: DbClient): Promise<FirstRunState> {
+  const current = await readFirstRunState(db);
+  const next = {
+    status: "in_progress" as const,
+    step: "password",
+    memberId: null,
+    keyId: null,
+    updatedAt: new Date().toISOString(),
+  };
+  await writeSetting(db, "first_run", JSON.stringify(next));
+  return { ...next, installKind: current.installKind, install_kind: current.installKind };
+}
+
+export function resetFirstRunRequested(env: NodeJS.ProcessEnv = process.env): boolean {
+  return ["1", "true", "yes", "on"].includes(String(env.OPEN_MCP_RESET_FIRST_RUN ?? "").trim().toLowerCase());
+}
+
 export async function readFirstRunState(db: DbClient): Promise<FirstRunState> {
   const storedKind = await readSetting(db, "install_kind");
   const installKind = storedKind === "fresh" ? "fresh" : "upgrade";

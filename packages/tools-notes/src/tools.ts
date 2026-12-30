@@ -622,7 +622,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     // 7. add_to_named_note
     {
       name: "add_to_named_note",
-      description: "Append text to an existing note matched by title, or create it if no visible match exists. Title matching is limited to records inside the caller's key scope. Appending requires expected_version.",
+      description: "Append text to an existing note matched by title, or create it if the name has no match. When the name matches a record hidden from the key's scope, this returns Not found and does not create a second record. That reveals a hidden title exists. Title matching is limited to records inside the caller's key scope. Appending requires expected_version.",
       inputSchema: schema({ name: str, text: str, project: str, folder: str, expected_version: { type: "integer" } }, ["name", "text"]),
       async handler(args, ctx): Promise<McpToolResult> {
         const name = need(args, "name", 200);
@@ -963,7 +963,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     // 16. update_note
     {
       name: "update_note",
-      description: "Update a note, including caller, assigned_to, watch_list, optional assignment group, and status. Requires expected_version. Pass actor/actor_id so self-actions do not webhook the actor. Status/comment changes notify Caller and Watch List. assigned_to_id \"\" clears Assigned To and claimed_by. Replacing blocked_by or related_to bumps the other-end records. A missing expected_version returns JSON-RPC -32602 Version required. A stale expected_version returns JSON-RPC -32009.",
+      description: "Update a note, including caller, assigned_to, watch_list, optional assignment group, and status. Requires expected_version. A bound key acts only as its own member. Passing actor, actor_id, or actor_handle for another member returns actor_override_forbidden. An unbound key should pass actor, actor_id, or actor_handle so self-actions do not webhook the actor. Status/comment changes notify Caller and Watch List. assigned_to_id \"\" clears Assigned To and claimed_by. Replacing blocked_by or related_to bumps the other-end records. A missing expected_version returns JSON-RPC -32602 Version required. A stale expected_version returns JSON-RPC -32009.",
       inputSchema: schema(
         {
           id: str,
@@ -2214,7 +2214,7 @@ export function createNotesToolModule(store: NotesStore, keys?: ApiKeyStore): Mc
     },
     {
       name: "delete_label",
-      description: "Delete a label. Requires expected_version. Restricted keys that lose their last label stay restricted and match nothing.",
+      description: "Delete a label. Requires expected_version. Restricted keys that lose their last label stay restricted and match nothing. Hooks that lose their last include or exclude filter are turned off.",
       inputSchema: schema({ name: str, expected_version: { type: "integer" } }, ["name"]),
       async handler(args): Promise<McpToolResult> {
         const name = need(args, "name", 48).trim().toLowerCase();

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { ApiError, apiFetch, getApiSpaceId, versionHeaders, type AppConfig, type BoardSettings, type DirectoryMember, type NoteHookRecord, type WebhookDelivery } from "../../api";
+import { backupDownloadName } from "../../lib/backup-download";
 import { errorMessage, optionalFetch } from "../../lib/optional-api";
 import { enqueuePage, parseAuditRows, useInfiniteScroll } from "../../lib/paging";
 import type { SpaceRecord } from "../../lib/space";
@@ -870,7 +871,7 @@ function BackupsSection({ phone }: { phone?: boolean }) {
         }}>Save schedule</button>
       </div>
       {loading ? <div className="skeleton-row" /> : rows.length === 0 ? <p className="empty-state">{strings.noBackups}</p> : phone ? (
-        <div className="backup-cards">
+        <div className="backup-cards backup-cards-after-schedule">
           {rows.map((row) => {
             const name = row.filename || row.fileName || row.file_name || row.id;
             return (
@@ -880,7 +881,7 @@ function BackupsSection({ phone }: { phone?: boolean }) {
                 <span className="muted">{row.reason || "—"}</span>
                 <span className="muted">{row.createdAt || row.created_at || "—"}</span>
                 <div className="backup-card-actions">
-                  <button type="button" className="secondary" onClick={() => void downloadBackup(row.id, `${name}.json`).catch((err) => setError(errorMessage(err, "Download failed")))}>Download</button>
+                  <button type="button" className="secondary" onClick={() => void downloadBackup(row.id, backupDownloadName(name)).catch((err) => setError(errorMessage(err, "Download failed")))}>Download</button>
                   <button type="button" className="secondary" onClick={() => {
                     void apiFetch<{ preview: RestorePreview }>(`/api/backups/${row.id}/restore?dry_run=1`, { method: "POST", body: "{}" })
                       .then((result) => setPreview({ id: row.id, preview: result.preview }))
@@ -907,7 +908,7 @@ function BackupsSection({ phone }: { phone?: boolean }) {
                   <td>{row.reason || "—"}</td>
                   <td>{row.createdAt || row.created_at || "—"}</td>
                   <td>
-                    <button type="button" className="secondary sm" onClick={() => void downloadBackup(row.id, `${row.filename || row.fileName || row.file_name || row.id}.json`).catch((err) => setError(errorMessage(err, "Download failed")))}>Download</button>
+                    <button type="button" className="secondary sm" onClick={() => void downloadBackup(row.id, backupDownloadName(row.filename || row.fileName || row.file_name || row.id)).catch((err) => setError(errorMessage(err, "Download failed")))}>Download</button>
                     <button type="button" className="secondary sm" onClick={() => {
                       void apiFetch<{ preview: RestorePreview }>(`/api/backups/${row.id}/restore?dry_run=1`, { method: "POST", body: "{}" })
                         .then((result) => setPreview({ id: row.id, preview: result.preview }))
