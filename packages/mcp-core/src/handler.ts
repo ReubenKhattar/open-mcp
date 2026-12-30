@@ -2,6 +2,7 @@ import { parseBearer, timingSafeEqualStr } from "./crypto.js";
 import type { ApiKeyStore } from "./keys.js";
 import { publicOriginFromRequest, type OAuthStore } from "./oauth.js";
 import { AuthRateLimiter, clientIpFromRequest } from "./rate-limit.js";
+import { DEFAULT_SPACE_ID, mcpTokenSpaceId, runWithSpace } from "./space.js";
 import type { McpAuthIdentity, McpToolRegistry } from "./types.js";
 
 export const SUPPORTED_PROTOCOLS = ["2025-03-26", "2024-11-05"] as const;
@@ -25,6 +26,7 @@ export interface McpHandlerOptions {
   serverVersion?: string;
   publicOrigin?: string;
   staticToken?: string;
+  staticTokenSpace?: string;
   allowQueryToken?: boolean;
   trustProxy?: boolean;
 }
@@ -97,13 +99,23 @@ export function createMcpHttpHandler(options: McpHandlerOptions) {
     if (!token) return null;
 
     if (options.staticToken?.trim() && timingSafeEqualStr(token, options.staticToken.trim())) {
-      return { kind: "static_token", id: "static", label: "static-token" };
+      return {
+        kind: "static_token",
+        id: "static",
+        label: "static-token",
+        spaceId: options.staticTokenSpace?.trim() || mcpTokenSpaceId(),
+      };
     }
 
     if (token.startsWith("omcp_oauth_") && options.oauthStore) {
       const oauth = await options.oauthStore.verifyAccessToken(token);
       if (oauth) {
-        return { kind: "oauth", id: `oauth:${oauth.clientId}`, label: oauth.userId };
+        return {
+          kind: "oauth",
+          id: `oauth:${oauth.clientId}`,
+          label: oauth.userId,
+          spaceId: oauth.spaceId || DEFAULT_SPACE_ID,
+        };
       }
       return null;
     }
@@ -115,6 +127,7 @@ export function createMcpHttpHandler(options: McpHandlerOptions) {
           kind: "api_key",
           id: key.id,
           label: key.label,
+          spaceId: key.spaceId || DEFAULT_SPACE_ID,
           ...(key.memberId ? { memberId: key.memberId } : {}),
         };
       }
@@ -170,7 +183,13 @@ export function createMcpHttpHandler(options: McpHandlerOptions) {
             ? (params.arguments as Record<string, unknown>)
             : {};
 
-        const result = await options.registry.callTool(toolName, args, { identity, request });
+        const spaceArg = typeof args.space === "string" ? args.space.trim() : "";
+        if (spaceArg && spaceArg !== (identity.spaceId || DEFAULT_SPACE_ID) && spaceArg !== "default") {
+          return rpcError(id, -32004, "Not found.");
+        }
+        const result = await runWithSpace(identity.spaceId || DEFAULT_SPACE_ID, () =>
+          options.registry.callTool(toolName, args, { identity, request }),
+        );
 
         if (identity.kind === "api_key") {
           await options.keyStore.logEvent({

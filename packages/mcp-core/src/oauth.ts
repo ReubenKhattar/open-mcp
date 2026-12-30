@@ -1,5 +1,6 @@
 import { randomToken, sha256Base64Url, sha256Hex } from "./crypto.js";
 import type { DbClient } from "./db.js";
+import { currentSpaceId, DEFAULT_SPACE_ID } from "./space.js";
 
 const CODE_TTL_MS = 5 * 60 * 1000;
 const ACCESS_TTL_SEC = 30 * 24 * 60 * 60;
@@ -15,6 +16,7 @@ export interface OAuthTokenRecord {
   userId: string;
   clientId: string;
   expiresAt: string;
+  spaceId: string;
 }
 
 export function publicOriginFromRequest(
@@ -140,11 +142,19 @@ export class OAuthStore {
 
     const code = randomToken("omcp_code_", 24);
     const expiresAt = new Date(Date.now() + CODE_TTL_MS).toISOString();
-    await this.db.query(
-      `insert into mcp_oauth_codes (code_hash, client_id, user_id, redirect_uri, code_challenge, expires_at)
-       values ($1, $2, $3, $4, $5, $6)`,
-      [sha256Hex(code), input.clientId, input.userId, input.redirectUri, input.codeChallenge, expiresAt],
-    );
+    try {
+      await this.db.query(
+        `insert into mcp_oauth_codes (code_hash, client_id, user_id, redirect_uri, code_challenge, expires_at, space_id)
+         values ($1, $2, $3, $4, $5, $6, $7)`,
+        [sha256Hex(code), input.clientId, input.userId, input.redirectUri, input.codeChallenge, expiresAt, currentSpaceId()],
+      );
+    } catch {
+      await this.db.query(
+        `insert into mcp_oauth_codes (code_hash, client_id, user_id, redirect_uri, code_challenge, expires_at)
+         values ($1, $2, $3, $4, $5, $6)`,
+        [sha256Hex(code), input.clientId, input.userId, input.redirectUri, input.codeChallenge, expiresAt],
+      );
+    }
     return code;
   }
 
@@ -161,8 +171,9 @@ export class OAuthStore {
       redirect_uri: string;
       code_challenge: string;
       expires_at: string | Date;
+      space_id?: string | null;
     }>(
-      `select client_id, user_id, redirect_uri, code_challenge, expires_at
+      `select *
        from mcp_oauth_codes where code_hash = $1 limit 1`,
       [digest],
     );
@@ -183,11 +194,20 @@ export class OAuthStore {
 
     const accessToken = randomToken("omcp_oauth_", 24);
     const tokenExpiresAt = new Date(Date.now() + ACCESS_TTL_SEC * 1000).toISOString();
-    await this.db.query(
-      `insert into mcp_oauth_tokens (token_hash, user_id, client_id, expires_at)
-       values ($1, $2, $3, $4)`,
-      [sha256Hex(accessToken), row.user_id, input.clientId, tokenExpiresAt],
-    );
+    const spaceId = row.space_id?.trim() || currentSpaceId() || DEFAULT_SPACE_ID;
+    try {
+      await this.db.query(
+        `insert into mcp_oauth_tokens (token_hash, user_id, client_id, expires_at, space_id)
+         values ($1, $2, $3, $4, $5)`,
+        [sha256Hex(accessToken), row.user_id, input.clientId, tokenExpiresAt, spaceId],
+      );
+    } catch {
+      await this.db.query(
+        `insert into mcp_oauth_tokens (token_hash, user_id, client_id, expires_at)
+         values ($1, $2, $3, $4)`,
+        [sha256Hex(accessToken), row.user_id, input.clientId, tokenExpiresAt],
+      );
+    }
 
     return {
       access_token: accessToken,
@@ -203,8 +223,9 @@ export class OAuthStore {
       user_id: string;
       client_id: string;
       expires_at: string | Date;
+      space_id?: string | null;
     }>(
-      `select user_id, client_id, expires_at
+      `select *
        from mcp_oauth_tokens where token_hash = $1 limit 1`,
       [digest],
     );
@@ -219,6 +240,7 @@ export class OAuthStore {
       userId: row.user_id,
       clientId: row.client_id,
       expiresAt: new Date(expiresMs).toISOString(),
+      spaceId: row.space_id?.trim() || DEFAULT_SPACE_ID,
     };
   }
 }
