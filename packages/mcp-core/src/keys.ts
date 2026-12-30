@@ -290,21 +290,32 @@ export class ApiKeyStore {
     target?: string;
     actor?: string;
   }): Promise<void> {
-    await this.db.query(
-      `insert into mcp_key_events (id, key_id, key_label, kind, tool, ok, error, target, actor)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-      [
-        randomUUID(),
-        input.keyId,
-        (input.keyLabel ?? "").slice(0, 80),
-        input.kind.slice(0, 40),
-        (input.tool ?? "").slice(0, 80),
-        input.ok ?? null,
-        (input.error ?? "").slice(0, 300),
-        (input.target ?? "").slice(0, 200),
-        (input.actor ?? "").slice(0, 120),
-      ],
-    );
+    const values = [
+      randomUUID(),
+      input.keyId,
+      (input.keyLabel ?? "").slice(0, 80),
+      input.kind.slice(0, 40),
+      (input.tool ?? "").slice(0, 80),
+      input.ok ?? null,
+      (input.error ?? "").slice(0, 300),
+      (input.target ?? "").slice(0, 200),
+      (input.actor ?? "").slice(0, 120),
+    ];
+    try {
+      await this.db.query(
+        `insert into mcp_key_events (id, key_id, key_label, kind, tool, ok, error, target, actor, space_id)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+        [...values, currentSpaceId()],
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (!/space_id/i.test(message)) throw err;
+      await this.db.query(
+        `insert into mcp_key_events (id, key_id, key_label, kind, tool, ok, error, target, actor)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+        values,
+      );
+    }
   }
 
   async listEvents(options: { keyId?: string; limit?: number } = {}): Promise<KeyAuditEvent[]> {

@@ -235,6 +235,15 @@ async function dropSpaceSchemaForRollback(tx: DbClient): Promise<void> {
   await tx.query("drop index if exists assignment_groups_space_id_id_uidx");
   await tx.query("drop index if exists projects_space_id_id_uidx");
   await tx.query("drop index if exists board_notes_space_id_id_uidx");
+  const leftover = await tx.query<{ indexname: string }>(
+    `select indexname from pg_indexes
+      where schemaname = 'public' and indexname like '%space%'`,
+  );
+  for (const row of leftover.rows) {
+    if (/^[a-z_][a-z0-9_]*$/i.test(row.indexname)) {
+      await tx.query(`drop index if exists ${quoteIdent(row.indexname)}`);
+    }
+  }
   await tx.query("update board_notes set assigned_to_id = '' where assigned_to_id is null");
   await tx.query("update board_notes set group_id = '' where group_id is null");
   await tx.query("update board_notes set caller_id = '' where caller_id is null");
@@ -244,8 +253,11 @@ async function dropSpaceSchemaForRollback(tx: DbClient): Promise<void> {
   await tx.query("alter table board_notes alter column assigned_to_id set not null");
   await tx.query("alter table board_notes alter column group_id set not null");
   await tx.query("alter table board_notes alter column caller_id set not null");
-  await tx.query("create unique index if not exists projects_slug_idx on projects (slug)");
-  await tx.query("create unique index if not exists assignment_groups_slug_idx on assignment_groups (slug)");
+  await tx.query("alter table projects add constraint projects_slug_key unique (slug)");
+  await tx.query("alter table assignment_groups add constraint assignment_groups_slug_key unique (slug)");
+  await tx.query("alter table directory_members add constraint directory_members_handle_key unique (handle)");
+  await tx.query("create index if not exists projects_slug_idx on projects (slug)");
+  await tx.query("create index if not exists assignment_groups_slug_idx on assignment_groups (slug)");
   await tx.query("create unique index if not exists directory_members_handle_idx on directory_members (lower(handle))");
 }
 

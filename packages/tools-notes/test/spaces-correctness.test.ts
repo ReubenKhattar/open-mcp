@@ -173,7 +173,9 @@ describe("Space correctness: groups, members, projects, and title lookup", () =>
     expect(byTitle.text).toContain(local.id);
     expect(byTitle.text).not.toContain("note-work-shadow");
 
-    await expect(registry.callTool("read_note", { name: "Work only title" }, ctx)).rejects.toThrow(/not found/i);
+    const missing = await registry.callTool("read_note", { name: "Work only title" }, ctx);
+    expect(missing.isError).toBe(true);
+    expect(missing.text).toMatch(/not found/i);
 
     const work = await runWithSpace("spc_work", () => registry.callTool("read_note", { name: "Work only title" }, ctx));
     expect(work.text).toContain("note-work-title");
