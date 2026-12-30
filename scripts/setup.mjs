@@ -86,7 +86,7 @@ Options:
   --bot-secret <value> Optional bot webhook Bearer secret (never printed)
   --group <name>       Optional assignment group (queues are optional; 1-to-1 handoffs use Directory members)
   --port <port>        Server port written to .env (default: 3000). If omitted and 3000 is busy, setup picks a free port.
-  --base-url <url>     Public URL written to .env and registered as an allowed host (default: http://localhost:<port>)
+  --base-url <url>     Reachable base URL written to .env (default: http://localhost:<port>)
   --data-dir <path>    PGlite storage directory (default: .open-mcp-data)
   --env-file <path>    Path to .env file to create if missing (default: ./.env)
   --non-interactive    Skip interactive prompts and use flags/defaults
@@ -96,8 +96,7 @@ Setup writes OPEN_MCP_HOOK_KEY and ADMIN_PASSWORD when they are missing.
 If .env has no hook key, setup reuses OPEN_MCP_HOOK_KEY from the environment, then legacy NOTE_HOOK_KEY.
 Store OPEN_MCP_HOOK_KEY separately from backups, for example in a password manager.
 Agents use the omcp_ API key on /mcp, not the admin password.
-Setup writes install_kind=fresh only when the database was empty.
-The initial key is bound to the default Space (spc_default).
+The initial key is bound to the default Space (spc_default). Add Space stays disabled until the v2 screens land.
 Restore a backup with the server stopped:
   pnpm run restore -- --file <backup> --yes
 If revoked-keys.json is corrupt, move it aside, then restore. CLI restore takes the disaster path.
@@ -410,6 +409,7 @@ async function main() {
       console.log(`MCP endpoint    : ${mcpUrl}`);
       console.log("Bind default    : HOST=127.0.0.1 (set HOST=0.0.0.0 for LAN/Docker; ADMIN_PASSWORD is always required for the UI)");
       console.log("Admin UI        : sign in with ADMIN_PASSWORD from the env file. Agents use the omcp_ API key on /mcp.");
+      console.log("Spaces          : existing data lives in the default Space (spc_default). Add Space stays disabled until the v2 screens land.");
       console.log("Trust proxy     : leave OPEN_MCP_TRUST_PROXY off unless a trusted reverse proxy sets X-Forwarded-For. Tailscale Serve and most local proxies connect from loopback.");
       console.log(`API key label   : ${key.label}`);
       console.log(`API key (once)  : ${token}`);

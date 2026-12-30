@@ -124,8 +124,14 @@ async function resolveNoteByNameOrId(
     const pSlug = slugify(project);
     notes = notes.filter((n) => slugify(n.project) === pSlug);
   }
+  const idShaped = /^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(nameOrId) || /^(note|member|group|project|hook|key|del)-/i.test(nameOrId);
+  if (idShaped) {
+    const titled = notes.find((note) => !note.trashedAt && note.title.toLowerCase() === nameOrId.trim().toLowerCase());
+    if (titled) return titled;
+    throw new Error(`Note not found: ${nameOrId}`);
+  }
   const matches = matchesByName(notes, nameOrId);
-  if (matches.length === 0) throw new Error(`No matching note found for "${nameOrId}"`);
+  if (matches.length === 0) throw new Error(`Note not found: ${nameOrId}`);
   return matches[0];
 }
 
@@ -302,7 +308,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
         assigned_to: str,
       }, ["name"]),
       async handler(args, ctx): Promise<McpToolResult> {
-        const name = need(args, "name", 200);
+        const name = optional(args, "name", 200) || need(args, "id", 120);
         const project = optional(args, "project", 80);
         const found = await resolveNoteByNameOrId(store, name, project);
         const actor = actorFrom(args, ctx);
@@ -326,7 +332,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
       description: "Mark a handoff or task as done, optionally appending a short completion note.",
       inputSchema: schema({ name: str, note: str, project: str, actor: str, actor_id: str }, ["name"]),
       async handler(args, ctx): Promise<McpToolResult> {
-        const name = need(args, "name", 200);
+        const name = optional(args, "name", 200) || need(args, "id", 120);
         const project = optional(args, "project", 80);
         const completionNote = optional(args, "note", 10_000);
         const found = await resolveNoteByNameOrId(store, name, project);
@@ -1439,7 +1445,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
       description: "List Directory members on an assignment group roster.",
       inputSchema: schema({ id: { ...str, description: "Group id, name, or slug." } }, ["id"]),
       async handler(args): Promise<McpToolResult> {
-        const members = await store.listGroupMembers(need(args, "id", 120));
+        const members = await store.listGroupMembers(optional(args, "id", 120) || need(args, "group", 120));
         if (members.length === 0) return { text: "This assignment group has no members yet." };
         return { text: members.map((m) => `- ${m.name} (@${m.handle}) [${m.kind}] id: ${m.id}`).join("\n") };
       },
@@ -1729,73 +1735,21 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     },
   ];
 
+  for (const tool of tools) {
+    if (!tool.description.includes("caller's Space")) {
+      tool.description = `${tool.description} Results are limited to the caller's Space.`;
+    }
+    tool.inputSchema.properties.space = {
+      type: "string",
+      description: "Optional Space id or slug. A key may pass only its own Space. A different Space returns not found.",
+    };
+  }
+
   return defineToolModule({
     name: "notes",
     version: "0.2.0",
     description:
       "Collaborative Board with Directory users/bots, caller/assigned_to/watch_list ownership, optional assignment groups and rosters, activity timeline, signed webhook delivery queue, label routing, changed-since polling, parent/subtask links, due dates, and webhook-first routing. Results are limited to the caller's Space.",
-    tools: tools.map(annotateBoardTool),
+    tools,
   });
-}
-
-const ADMIN_TOOLS = new Set([
-  "export_board",
-  "import_board",
-  "list_webhook_deliveries",
-  "list_global_webhooks",
-  "preview_delete_directory_member",
-  "test_directory_webhook",
-  "test_group_webhook",
-  "test_global_webhook",
-  "sweep_overdue",
-  "create_directory_member",
-  "update_directory_member",
-  "delete_directory_member",
-  "create_group",
-  "update_group",
-  "delete_group",
-  "add_group_member",
-  "remove_group_member",
-  "create_project",
-  "update_project",
-  "archive_project",
-  "retry_webhook_delivery",
-  "replay_failed_webhook_deliveries",
-  "revoke_grandfathered_lan_http",
-  "create_global_webhook",
-  "delete_global_webhook",
-]);
-
-const VERSION_TOOLS = new Set([
-  "update_note",
-  "append_to_note",
-  "add_to_named_note",
-  "complete",
-  "reopen_note",
-  "add_comment",
-  "set_project",
-  "set_tags",
-  "add_watcher",
-  "remove_watcher",
-  "link_records",
-  "unlink_records",
-  "delete_note",
-  "restore_note",
-  "update_directory_member",
-  "update_group",
-  "update_project",
-]);
-
-function annotateBoardTool(tool: McpToolDefinition): McpToolDefinition {
-  let description = tool.description.trim();
-  if (!description.endsWith(".")) description += ".";
-  if (ADMIN_TOOLS.has(tool.name)) description += " Requires an admin session or ADMIN_TOKEN.";
-  if (VERSION_TOOLS.has(tool.name)) {
-    description += " Pass expected_version from the last read. A stale or omitted version returns a version conflict with the current entity.";
-  }
-  if (tool.name === "claim") {
-    description += " Claim by id requires expected_version. Claim by title may omit it. The atomic claim decides the winner.";
-  }
-  description += " Results are limited to the caller's Space. A foreign Space id returns Not found.";
-  return { ...tool, description };
 }
