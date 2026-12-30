@@ -728,6 +728,9 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       return c.json(result);
     } catch (err) {
       const message = err instanceof Error ? err.message : "Import failed";
+      if (/duplicate key|unique constraint|23505|already exists/i.test(message)) {
+        return c.json({ error: "record id already exists" }, 409);
+      }
       if (/not found|foreign key|violates|constraint|sql/i.test(message)) {
         if (/not found|foreign key|violates/i.test(message)) return notFound(c);
         return c.json({ error: "Import failed" }, 400);
@@ -1260,7 +1263,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       notesStore.lastGeneratedSigningSecret = "";
       return c.json({ hook, ...(signingSecret ? { signingSecret } : {}) }, 201);
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Failed to save webhook" }, 400);
+      return routeError(c, err, "Failed to save webhook");
     }
   });
 

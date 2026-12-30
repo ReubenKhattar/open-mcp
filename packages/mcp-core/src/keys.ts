@@ -289,6 +289,7 @@ export class ApiKeyStore {
     error?: string;
     target?: string;
     actor?: string;
+    spaceId?: string;
   }): Promise<void> {
     const values = [
       randomUUID(),
@@ -305,7 +306,7 @@ export class ApiKeyStore {
       await this.db.query(
         `insert into mcp_key_events (id, key_id, key_label, kind, tool, ok, error, target, actor, space_id)
          values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-        [...values, currentSpaceId()],
+        [...values, input.spaceId?.trim() || currentSpaceId()],
       );
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -320,7 +321,23 @@ export class ApiKeyStore {
 
   async listEvents(options: { keyId?: string; limit?: number } = {}): Promise<KeyAuditEvent[]> {
     const limit = Math.min(Math.max(options.limit ?? 50, 1), 200);
+    const space = currentSpaceId();
     if (options.keyId) {
+      try {
+        const res = await this.db.query<EventRow>(
+          `select e.id, e.key_id, e.key_label, e.at, e.kind, e.tool, e.ok, e.error, e.target, e.actor
+           from mcp_key_events e
+           join mcp_keys k on k.id = e.key_id
+           where e.key_id = $1 and k.space_id = $2
+           order by e.at desc
+           limit $3`,
+          [options.keyId, space, limit],
+        );
+        return res.rows.map(toEventRecord);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (!/space_id/i.test(message)) throw err;
+      }
       const res = await this.db.query<EventRow>(
         `select id, key_id, key_label, at, kind, tool, ok, error, target, actor
          from mcp_key_events
@@ -330,6 +347,21 @@ export class ApiKeyStore {
         [options.keyId, limit],
       );
       return res.rows.map(toEventRecord);
+    }
+    try {
+      const res = await this.db.query<EventRow>(
+        `select e.id, e.key_id, e.key_label, e.at, e.kind, e.tool, e.ok, e.error, e.target, e.actor
+         from mcp_key_events e
+         join mcp_keys k on k.id = e.key_id
+         where k.space_id = $1
+         order by e.at desc
+         limit $2`,
+        [space, limit],
+      );
+      return res.rows.map(toEventRecord);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (!/space_id/i.test(message)) throw err;
     }
     const res = await this.db.query<EventRow>(
       `select id, key_id, key_label, at, kind, tool, ok, error, target, actor
