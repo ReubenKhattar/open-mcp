@@ -168,14 +168,27 @@ export function App() {
     const onFocus = () => {
       void loadConfig();
     };
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void loadConfig();
+    };
     window.addEventListener("hashchange", onHash);
     window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisible);
     return () => {
       setUnauthorizedHandler(null);
       window.removeEventListener("hashchange", onHash);
       window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisible);
     };
   }, []);
+
+  useEffect(() => {
+    if (!config?.authenticated) return;
+    const timer = window.setInterval(() => {
+      void loadConfig();
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [config?.authenticated]);
 
   useEffect(() => {
     if (!config || (config.authRequired && !config.authenticated)) return;
@@ -213,6 +226,7 @@ export function App() {
       source.onerror = () => {
         setLive(false);
         source?.close();
+        void loadConfig();
         timer = window.setTimeout(connect, retry);
         retry = Math.min(retry * 2, 15000);
       };
