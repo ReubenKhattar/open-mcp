@@ -20,6 +20,11 @@ import {
   flushMirrorQueue,
   prepareDatabase,
   resolveStateDir,
+  resolveSpaceRef,
+  listSpaces,
+  isBoardWideApiPath,
+  runWithSpace,
+  DEFAULT_SPACE_ID,
   sha256Hex,
   timingSafeEqualStr,
   type DbClient,
@@ -132,6 +137,7 @@ export async function createOpenMcpApp(
     serverVersion: "0.1.0",
     publicOrigin: config.publicUrl,
     staticToken: config.staticToken,
+    staticTokenSpace: config.mcpTokenSpace,
     allowQueryToken: config.allowQueryToken,
   });
 
@@ -457,6 +463,30 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
     }
     return adminDenied(c);
   });
+
+  // Default-Space adapter: the current UI sends no Space header, so missing
+  // X-Open-MCP-Space resolves to spc_default until PR 8 removes the adapter.
+  app.use("/api/*", async (c, next) => {
+    const path = c.req.path;
+    if (isBoardWideApiPath(path)) {
+      await next();
+      return;
+    }
+    const header = c.req.header("x-open-mcp-space")?.trim() || DEFAULT_SPACE_ID;
+    if (header === "board") {
+      return c.json({ error: "not_found", code: "not_found" }, 404);
+    }
+    const space = await resolveSpaceRef(db, header);
+    if (!space) return c.json({ error: "not_found", code: "not_found" }, 404);
+    c.header("X-Open-MCP-Space", space.id);
+    await runWithSpace(space.id, () => next());
+  });
+
+  app.get("/api/spaces", async (c) => c.json({ spaces: await listSpaces(db), addSpaceEnabled: false }));
+
+  app.post("/api/spaces", (c) =>
+    c.json({ error: "Add Space stays disabled until the v2 screens land.", code: "add_space_disabled" }, 403),
+  );
 
   app.get("/api/events", (c) => {
     const encoder = new TextEncoder();
