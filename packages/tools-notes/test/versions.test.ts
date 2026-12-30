@@ -122,4 +122,159 @@ describe("record versions, atomic claim, and import conflicts", () => {
     expect(claimed.isError).toBeFalsy();
     expect((await store.getNoteById(task.id))?.claimedBy).toBe("carol");
   });
+
+  it("keeps encrypted secret fields out of MCP conflict bodies", async () => {
+    const group = await store.createGroup({
+      name: "Secret Group",
+      webhookUrl: "https://example.com/group",
+      webhookBearer: "group-bearer-secret",
+      webhookSigningSecret: "group-signing-secret",
+    });
+    await store.updateGroup(group.id, { description: "changed", expectedVersion: group.version });
+    const stale = await registry.callTool("update_group", { id: group.id, description: "stale", expected_version: group.version }, ctx);
+    expect(stale.rpcError?.code).toBe(-32009);
+    expect(JSON.stringify(stale.rpcError)).not.toMatch(/_enc/);
+    expect(JSON.stringify(stale.rpcError?.data)).not.toContain("group-bearer-secret");
+
+    const member = await store.createMember({
+      name: "Secret Bot",
+      handle: "secret-bot",
+      kind: "bot",
+      webhookSecret: "member-secret",
+    });
+    await store.updateMember(member.id, { role: "Ops", expectedVersion: member.version });
+    const staleMember = await registry.callTool(
+      "update_directory_member",
+      { id: member.id, role: "Stale", expected_version: member.version },
+      ctx,
+    );
+    expect(JSON.stringify(staleMember.rpcError)).not.toMatch(/_enc/);
+
+    const hook = await store.saveHook({
+      name: "Secret Hook",
+      url: "https://example.com/hook",
+      bearer: "hook-secret",
+      signingSecret: "hook-signing",
+    });
+    await store.saveHook({
+      id: hook.id,
+      name: hook.name,
+      url: hook.url,
+      expectedVersion: hook.version,
+    });
+    const staleHook = await registry.callTool(
+      "create_global_webhook",
+      { id: hook.id, name: hook.name, url: hook.url, expected_version: hook.version },
+      ctx,
+    );
+    expect(JSON.stringify(staleHook.rpcError)).not.toMatch(/_enc/);
+  });
+
+  it("lets only one concurrent link with the same version succeed", async () => {
+    const from = await store.createNote({ title: "Link source", kind: "task", status: "open" });
+    const a = await store.createNote({ title: "Link A", kind: "task", status: "open" });
+    const b = await store.createNote({ title: "Link B", kind: "task", status: "open" });
+    const results = await Promise.allSettled([
+      store.linkRecords(from.id, a.id, "blocked_by", { expectedVersion: 1 }),
+      store.linkRecords(from.id, b.id, "blocked_by", { expectedVersion: 1 }),
+    ]);
+    expect(results.filter((item) => item.status === "fulfilled")).toHaveLength(1);
+    expect(results.filter((item) => item.status === "rejected")).toHaveLength(1);
+    const links = await store.listRecordLinks(from.id);
+    expect(links.links).toHaveLength(1);
+    expect((await store.getNoteById(from.id))?.version).toBe(2);
+  });
+
+  it("bumps both records on unlink, group roster changes, and project revive", async () => {
+    const from = await store.createNote({ title: "Unlink from", kind: "note" });
+    const to = await store.createNote({ title: "Unlink to", kind: "note" });
+    await store.linkRecords(from.id, to.id, "related_to", { expectedVersion: 1 });
+    const fromLinked = await store.getNoteById(from.id);
+    const toLinked = await store.getNoteById(to.id);
+    await store.unlinkRecords(from.id, to.id, "related_to", { expectedVersion: fromLinked!.version });
+    expect((await store.getNoteById(from.id))?.version).toBe(fromLinked!.version + 1);
+    expect((await store.getNoteById(to.id))?.version).toBe(toLinked!.version + 1);
+
+    const group = await store.createGroup({ name: "Roster Group" });
+    const member = await store.createMember({ name: "Roster Bot", handle: "roster-bot", kind: "bot" });
+    await store.addGroupMember(group.id, member.id);
+    const afterAdd = (await store.listGroups()).find((item) => item.id === group.id);
+    expect(afterAdd?.version).toBe(group.version + 1);
+    await store.removeGroupMember(group.id, member.id);
+    const afterRemove = (await store.listGroups()).find((item) => item.id === group.id);
+    expect(afterRemove?.version).toBe(afterAdd!.version + 1);
+
+    const project = await store.createProject({ name: "Revive Me" });
+    await store.archiveProject(project.id, project.version);
+    const revived = await store.createProject({ name: "Revive Me" });
+    expect(revived.archivedAt).toBeNull();
+    expect(revived.version).toBe(project.version + 2);
+  });
+
+  it("requires a version when upserting an existing directory member", async () => {
+    const member = await store.createMember({ name: "Upsert Bot", handle: "upsert-bot", kind: "bot" });
+    await expect(
+      store.createMember({ name: "Upsert Bot", handle: "upsert-bot", kind: "bot", role: "Changed", upsert: true }),
+    ).rejects.toMatchObject({ code: "version_required" });
+    const updated = await store.createMember({
+      name: "Upsert Bot",
+      handle: "upsert-bot",
+      kind: "bot",
+      role: "Changed",
+      upsert: true,
+      expectedVersion: member.version,
+    });
+    expect(updated.role).toBe("Changed");
+    const internal = await store.createMember({
+      name: "Upsert Bot",
+      handle: "upsert-bot",
+      kind: "bot",
+      role: "Setup",
+      upsert: true,
+      internal: true,
+    });
+    expect(internal.role).toBe("Setup");
+  });
+
+  it("includes version in list tool output", async () => {
+    await store.createGroup({ name: "Listed Group" });
+    await store.createProject({ name: "Listed Project" });
+    await store.createMember({ name: "Listed Bot", handle: "listed-bot", kind: "bot" });
+    await store.saveHook({ name: "Listed Hook", url: "https://example.com/listed" });
+    const groups = await registry.callTool("list_groups", {}, ctx);
+    const projects = await registry.callTool("list_projects", {}, ctx);
+    const directory = await registry.callTool("list_directory", {}, ctx);
+    const hooks = await registry.callTool("list_global_webhooks", {}, ctx);
+    expect(groups.text).toMatch(/version: \d+/);
+    expect(projects.text).toMatch(/version: \d+/);
+    expect(directory.text).toMatch(/version: \d+/);
+    expect(hooks.text).toMatch(/version: \d+/);
+  });
+
+  it("adds version columns to labels and spaces when those tables exist", async () => {
+    const isolated = await createDbClient({ pgliteDataDir: "memory://" });
+    try {
+      await runMigrations(isolated, CORE_MIGRATIONS);
+      await runMigrations(
+        isolated,
+        NOTES_MIGRATIONS.filter((migration) => migration.id !== "notes_0012_versions_and_dates"),
+      );
+      await isolated.exec("create table if not exists labels (id text primary key)");
+      await isolated.exec("create table if not exists spaces (id text primary key)");
+      await runMigrations(
+        isolated,
+        NOTES_MIGRATIONS.filter((migration) => migration.id === "notes_0012_versions_and_dates"),
+      );
+      const labels = await isolated.query<{ column_name: string }>(
+        "select column_name from information_schema.columns where table_name = 'labels' and column_name = 'version'",
+      );
+      const spaces = await isolated.query<{ column_name: string }>(
+        "select column_name from information_schema.columns where table_name = 'spaces' and column_name = 'version'",
+      );
+      expect(labels.rows).toHaveLength(1);
+      expect(spaces.rows).toHaveLength(1);
+    } finally {
+      await isolated.close();
+    }
+  });
 });

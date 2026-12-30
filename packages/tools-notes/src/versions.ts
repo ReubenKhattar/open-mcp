@@ -4,6 +4,19 @@ export function versionConflictMessage(version: number): string {
   return `Version conflict: current version is ${version}. Reload and retry.`;
 }
 
+const SECRET_FIELD = /(?:_enc|_encrypted)$/i;
+
+export function redactConflictCurrent(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map((item) => redactConflictCurrent(item));
+  if (!value || typeof value !== "object") return value;
+  const out: Record<string, unknown> = {};
+  for (const [key, nested] of Object.entries(value as Record<string, unknown>)) {
+    if (SECRET_FIELD.test(key)) continue;
+    out[key] = redactConflictCurrent(nested);
+  }
+  return out;
+}
+
 export class VersionConflictError extends Error {
   readonly code = "version_conflict" as const;
   readonly current: unknown;
@@ -12,7 +25,7 @@ export class VersionConflictError extends Error {
   constructor(current: unknown, currentVersion: number) {
     super(versionConflictMessage(currentVersion));
     this.name = "VersionConflictError";
-    this.current = current;
+    this.current = redactConflictCurrent(current);
     this.currentVersion = currentVersion;
   }
 }

@@ -54,6 +54,11 @@ export async function adminRequest(
     } else {
       const version = await currentVersion(instance, path);
       if (version) headers["If-Match"] = `"${version}"`;
+      if (path === "/api/directory" && init?.body) {
+        const body = JSON.parse(String(init.body)) as { handle?: string; name?: string };
+        const found = await instance.notesStore.findMember(String(body.handle || body.name || ""));
+        if (found) headers["If-Match"] = `"${found.version}"`;
+      }
       if (path === "/api/hooks" && init?.body) {
         const body = JSON.parse(String(init.body)) as { id?: string };
         if (body.id) {

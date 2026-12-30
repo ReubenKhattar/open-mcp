@@ -99,6 +99,150 @@ describe("REST version conflicts", () => {
     expect(payload.error?.data?.current?.body).toBe("two");
   });
 
+  it("keeps encrypted secret fields out of REST and MCP conflict bodies", async () => {
+    const created = await json("/api/groups", {
+      method: "POST",
+      body: JSON.stringify({
+        name: "Conflict Group",
+        webhookUrl: "https://example.com/conflict-group",
+        webhookBearer: "rest-group-bearer",
+        webhookSigningSecret: "rest-group-signing",
+      }),
+    });
+    const group = created.body.group as { id: string; version: number };
+    await json(`/api/groups/${group.id}`, {
+      method: "PATCH",
+      headers: { "If-Match": `"${group.version}"` },
+      body: JSON.stringify({ description: "changed" }),
+    });
+    const stale = await json(`/api/groups/${group.id}`, {
+      method: "PATCH",
+      skipVersion: true,
+      headers: { "If-Match": `"${group.version}"` },
+      body: JSON.stringify({ description: "stale" }),
+    });
+    expect(stale.res.status).toBe(409);
+    expect(JSON.stringify(stale.body)).not.toMatch(/_enc/);
+    expect(JSON.stringify(stale.body)).not.toContain("rest-group-bearer");
+
+    const memberCreated = await json("/api/directory", {
+      method: "POST",
+      body: JSON.stringify({ name: "Conflict Bot", handle: "conflict-bot", kind: "bot", webhookSecret: "member-secret" }),
+    });
+    const member = memberCreated.body.member as { id: string; version: number };
+    await json(`/api/directory/${member.id}`, {
+      method: "PATCH",
+      headers: { "If-Match": `"${member.version}"` },
+      body: JSON.stringify({ role: "Ops" }),
+    });
+    const staleMember = await json(`/api/directory/${member.id}`, {
+      method: "PATCH",
+      skipVersion: true,
+      headers: { "If-Match": `"${member.version}"` },
+      body: JSON.stringify({ role: "Stale" }),
+    });
+    expect(staleMember.res.status).toBe(409);
+    expect(JSON.stringify(staleMember.body)).not.toMatch(/_enc/);
+
+    const hookCreated = await json("/api/hooks", {
+      method: "POST",
+      body: JSON.stringify({ name: "Conflict Hook", url: "https://example.com/conflict-hook", bearer: "hook-secret" }),
+    });
+    const hook = hookCreated.body.hook as { id: string; version: number };
+    await json("/api/hooks", {
+      method: "POST",
+      body: JSON.stringify({ id: hook.id, name: hookCreated.body.hook && (hookCreated.body.hook as { name: string }).name, url: "https://example.com/conflict-hook" }),
+    });
+    const staleHook = await json("/api/hooks", {
+      method: "POST",
+      skipVersion: true,
+      headers: { "If-Match": `"${hook.version}"` },
+      body: JSON.stringify({ id: hook.id, name: "Conflict Hook", url: "https://example.com/conflict-hook" }),
+    });
+    expect(staleHook.res.status).toBe(409);
+    expect(JSON.stringify(staleHook.body)).not.toMatch(/_enc/);
+
+    const projectCreated = await json("/api/projects", {
+      method: "POST",
+      body: JSON.stringify({ name: "Conflict Project" }),
+    });
+    const project = projectCreated.body.project as { id: string; version: number };
+    await json(`/api/projects/${project.id}`, {
+      method: "PATCH",
+      headers: { "If-Match": `"${project.version}"` },
+      body: JSON.stringify({ description: "changed" }),
+    });
+    const staleProject = await json(`/api/projects/${project.id}`, {
+      method: "PATCH",
+      skipVersion: true,
+      headers: { "If-Match": `"${project.version}"` },
+      body: JSON.stringify({ description: "stale" }),
+    });
+    expect(staleProject.res.status).toBe(409);
+    expect(JSON.stringify(staleProject.body)).not.toMatch(/_enc/);
+
+    const noteCreated = await json("/api/board", {
+      method: "POST",
+      body: JSON.stringify({ title: "Conflict record", kind: "note" }),
+    });
+    const note = noteCreated.body.note as { id: string; version: number };
+    await json(`/api/board/${note.id}`, {
+      method: "PATCH",
+      headers: { "If-Match": `"${note.version}"` },
+      body: JSON.stringify({ body: "changed" }),
+    });
+    const staleNote = await json(`/api/board/${note.id}`, {
+      method: "PATCH",
+      skipVersion: true,
+      headers: { "If-Match": `"${note.version}"` },
+      body: JSON.stringify({ body: "stale" }),
+    });
+    expect(staleNote.res.status).toBe(409);
+    expect(JSON.stringify(staleNote.body)).not.toMatch(/_enc/);
+  });
+
+  it("requires a version when REST upserts an existing directory member", async () => {
+    const created = await json("/api/directory", {
+      method: "POST",
+      body: JSON.stringify({ name: "Upsert Api Bot", handle: "upsert-api-bot", kind: "bot" }),
+    });
+    const member = created.body.member as { id: string; version: number };
+    const missing = await json("/api/directory", {
+      method: "POST",
+      skipVersion: true,
+      body: JSON.stringify({ name: "Upsert Api Bot", handle: "upsert-api-bot", kind: "bot", role: "Changed", upsert: true }),
+    });
+    expect(missing.res.status).toBe(428);
+    const upserted = await json("/api/directory", {
+      method: "POST",
+      headers: { "If-Match": `"${member.version}"` },
+      body: JSON.stringify({ name: "Upsert Api Bot", handle: "upsert-api-bot", kind: "bot", role: "Changed", upsert: true }),
+    });
+    expect(upserted.res.status).toBe(201);
+    expect((upserted.body.member as { role: string }).role).toBe("Changed");
+  });
+
+  it("moves a done record back to in progress without claiming", async () => {
+    const created = await json("/api/board", {
+      method: "POST",
+      body: JSON.stringify({ title: "Done then progress", kind: "task", status: "open" }),
+    });
+    const note = created.body.note as { id: string; version: number };
+    const done = await json(`/api/board/${note.id}`, {
+      method: "PATCH",
+      headers: { "If-Match": `"${note.version}"` },
+      body: JSON.stringify({ status: "done" }),
+    });
+    const doneNote = done.body.note as { version: number };
+    const reopened = await json(`/api/board/${note.id}`, {
+      method: "PATCH",
+      headers: { "If-Match": `"${doneNote.version}"` },
+      body: JSON.stringify({ status: "in_progress" }),
+    });
+    expect(reopened.res.status).toBe(200);
+    expect((reopened.body.note as { status: string }).status).toBe("claimed");
+  });
+
   it("lets read, search, and create proceed without a version", async () => {
     const created = await json("/api/board", {
       method: "POST",

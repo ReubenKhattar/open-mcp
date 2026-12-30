@@ -563,20 +563,33 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
       const body = (await c.req.json()) as Record<string, unknown>;
       const expectedVersion = expectedVersionFrom(c, body);
       if (expectedVersion == null) return versionRequired(c);
-      if (body.status === "in_progress" || body.status === "claimed") {
-        const claimed = await notesStore.claimNote(id, {
-          expectedVersion,
-          claimedBy: body.claimedBy ? String(body.claimedBy) : undefined,
-          assignedToId: body.assignedToId ? String(body.assignedToId) : body.assigned_to_id ? String(body.assigned_to_id) : undefined,
-          actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
-          actor: body.actor ? String(body.actor) : undefined,
-        });
-        const extraKeys = Object.keys(body).filter((key) => !["status", "claimedBy", "assignedToId", "assigned_to_id", "actorId", "actor_id", "actor", "actorHandle", "actor_handle", "version", "expected_version", "expectedVersion"].includes(key));
-        if (extraKeys.length === 0) return c.json({ note: claimed });
-        body.version = claimed.version;
-      }
-      const note = await notesStore.updateNote(id, {
-        expectedVersion: body.status === "in_progress" || body.status === "claimed" ? Number(body.version) : expectedVersion,
+      const note = await notesStore.runInTransaction(async () => {
+        let version = expectedVersion;
+        const wantsProgress = body.status === "in_progress" || body.status === "claimed";
+        if (wantsProgress) {
+          const current = await notesStore.getNoteById(id);
+          if (!current) throw new Error(`Note not found: ${id}`);
+          let nextAssignee = current.assignedToId;
+          if (body.assignedToId !== undefined || body.assigned_to_id !== undefined) {
+            nextAssignee = String(body.assignedToId ?? body.assigned_to_id ?? "");
+          } else if (body.assignedTo !== undefined || body.assigned_to !== undefined) {
+            nextAssignee = await notesStore.resolveMemberId(String(body.assignedTo ?? body.assigned_to ?? ""));
+          }
+          if (nextAssignee !== current.assignedToId) {
+            const claimed = await notesStore.claimNote(id, {
+              expectedVersion: version,
+              claimedBy: body.claimedBy ? String(body.claimedBy) : undefined,
+              assignedToId: nextAssignee,
+              actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
+              actor: body.actor ? String(body.actor) : undefined,
+            });
+            version = claimed.version;
+            const extraKeys = Object.keys(body).filter((key) => !["status", "claimedBy", "assignedToId", "assigned_to_id", "assignedTo", "assigned_to", "actorId", "actor_id", "actor", "actorHandle", "actor_handle", "version", "expected_version", "expectedVersion"].includes(key));
+            if (extraKeys.length === 0) return claimed;
+          }
+        }
+        return notesStore.updateNote(id, {
+        expectedVersion: version,
         ...(body.title !== undefined ? { title: String(body.title) } : {}),
         ...(body.body !== undefined ? { body: String(body.body) } : {}),
         ...(body.project !== undefined ? { project: String(body.project) } : {}),
@@ -636,6 +649,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
         actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
         actor: body.actor ? String(body.actor) : undefined,
         actorHandle: body.actorHandle ? String(body.actorHandle) : body.actor_handle ? String(body.actor_handle) : undefined,
+        });
       });
       return c.json({ note });
     } catch (err) {
@@ -845,6 +859,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
     try {
       const body = (await c.req.json()) as Record<string, unknown>;
       notesStore.lastGeneratedSigningSecret = "";
+      const expectedVersion = expectedVersionFrom(c, body);
       const member = await notesStore.createMember({
         name: String(body.name ?? ""),
         handle: body.handle ? String(body.handle) : undefined,
@@ -861,12 +876,13 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
             ? body.webhook_events.map(String)
             : undefined,
         upsert: body.upsert !== false,
+        expectedVersion: expectedVersion ?? undefined,
       });
       const signingSecret = notesStore.lastGeneratedSigningSecret || undefined;
       notesStore.lastGeneratedSigningSecret = "";
       return c.json({ member, ...(signingSecret ? { signingSecret } : {}) }, 201);
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : "Failed to save directory member" }, 400);
+      return storeError(c, err, "Failed to save directory member");
     }
   });
 
@@ -1096,16 +1112,13 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
     const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
     const expectedVersion = expectedVersionFrom(c, body);
     if (expectedVersion == null) return versionRequired(c);
-    const projects = await notesStore.listProjects(true);
-    const needle = c.req.param("id").trim().toLowerCase();
-    const current = projects.find((project) => project.id === c.req.param("id") || project.slug === needle || project.name.toLowerCase() === needle);
-    if (!current) return c.json({ error: "not_found", code: "not_found" }, 404);
-    if (current.version !== expectedVersion) {
-      return c.json({ error: "Version conflict.", code: "version_conflict", current }, 409);
+    try {
+      const project = await notesStore.archiveProject(c.req.param("id"), expectedVersion);
+      if (!project) return c.json({ error: "not_found", code: "not_found" }, 404);
+      return c.json({ project });
+    } catch (err) {
+      return storeError(c, err, "Failed to archive project", 404);
     }
-    const project = await notesStore.archiveProject(c.req.param("id"));
-    if (!project) return c.json({ error: "Project not found" }, 404);
-    return c.json({ project });
   });
 
   app.patch("/api/projects/:id", async (c) => {

@@ -439,10 +439,23 @@ export function App() {
                 const expected_versions = Object.fromEntries(
                   selectedIds.map((id) => [id, notes.find((note) => note.id === id)?.version ?? 1]),
                 );
-                await apiFetch("/api/board/bulk", {
+                const result = await apiFetch<{
+                  notes: BoardNote[];
+                  results: { id: string; status: "updated" | "conflict"; current?: BoardNote }[];
+                }>("/api/board/bulk", {
                   method: "POST",
                   body: JSON.stringify({ ids: selectedIds, expected_versions, ...action, actor_id: actingAsId || undefined }),
                 });
+                const conflicts = (result.results ?? []).filter((item) => item.status === "conflict");
+                if (conflicts.length > 0) {
+                  setError(
+                    conflicts
+                      .map((item) => `${item.current?.title || item.id} changed while you were editing.`)
+                      .join(" "),
+                  );
+                } else {
+                  setError("");
+                }
                 setSelectedIds([]);
                 await loadWorkspace();
               }}

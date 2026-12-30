@@ -45,6 +45,13 @@ export async function adminJson(baseURL: string, path: string, init?: RequestIni
         init = { ...init, body: JSON.stringify({ ...payload, expected_versions }) };
       }
     }
+    if (path === "/api/directory" && init?.body) {
+      const payload = JSON.parse(String(init.body)) as { handle?: string; name?: string };
+      const listed = await fetch(`${baseURL}/api/directory`, { headers: { cookie } });
+      const body = (await listed.json()) as { members?: { handle: string; name: string; version?: number }[] };
+      const found = body.members?.find((item) => item.handle === payload.handle || item.name === payload.name);
+      if (found?.version) headers["If-Match"] = `"${found.version}"`;
+    }
     const member = path.match(/^\/api\/directory\/([^/]+)$/);
     if (member) {
       const listed = await fetch(`${baseURL}/api/directory`, { headers: { cookie } });

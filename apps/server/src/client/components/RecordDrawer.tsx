@@ -77,11 +77,13 @@ export function RecordDrawer({
     };
   }, [note.id, note.updatedAt]);
 
-  async function patch(fields: Record<string, unknown>) {
+  async function patch(fields: Record<string, unknown>): Promise<boolean> {
     try {
       await onPatch(note.id, { ...fields, actor_id: actorId || undefined });
+      return true;
     } catch (err) {
       setError(err instanceof Error ? err.message : "Save failed");
+      return false;
     }
   }
 
@@ -89,14 +91,12 @@ export function RecordDrawer({
     setSaving(true);
     setError("");
     try {
-      await patch({
+      const ok = await patch({
         title,
         body,
         tags: tagsText.split(",").map((t) => t.trim()).filter(Boolean),
       });
-      setEditing(false);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Save failed");
+      if (ok) setEditing(false);
     } finally {
       setSaving(false);
     }
@@ -397,7 +397,9 @@ export function RecordDrawer({
               className="secondary sm"
               disabled={!comment.trim()}
               onClick={() => {
-                void patch({ comment }).then(() => setComment(""));
+                void patch({ comment }).then((ok) => {
+                  if (ok) setComment("");
+                });
               }}
             >
               Add comment

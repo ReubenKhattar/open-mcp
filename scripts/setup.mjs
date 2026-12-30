@@ -338,6 +338,7 @@ async function main() {
           webhookUrl: botWebhook.trim() || undefined,
           webhookSecret: botSecret.trim() || undefined,
           upsert: true,
+          internal: true,
         });
       }
 

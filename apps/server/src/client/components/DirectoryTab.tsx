@@ -163,7 +163,12 @@ export function DirectoryTab({
         if (saved.signingSecret) setShownSecret(saved.signingSecret);
         setNotice(`Updated ${form.name}. They are selectable as Caller, Assigned To, and Watch List immediately.`);
       } else {
-        const saved = await apiFetch<{ member: DirectoryMember; signingSecret?: string }>("/api/directory", { method: "POST", body: JSON.stringify(payload) });
+        const existing = members.find((member) => member.handle === payload.handle);
+        const saved = await apiFetch<{ member: DirectoryMember; signingSecret?: string }>("/api/directory", {
+          method: "POST",
+          headers: versionHeaders(existing?.version),
+          body: JSON.stringify(payload),
+        });
         if (saved.signingSecret) setShownSecret(saved.signingSecret);
         setNotice(`Onboarded ${form.name}. They now appear in Caller, Assigned To, Watch List, and Acting as.`);
       }

@@ -626,7 +626,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     // 12. list_projects
     {
       name: "list_projects",
-      description: "List registered projects and project names currently in use on the board.",
+      description: "List registered projects and project names currently in use on the board, including each project's version.",
       inputSchema: schema({
         include_archived: { type: "boolean" },
       }),
@@ -651,7 +651,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           const count = counts.get(p.slug) ?? 0;
           const archived = p.archivedAt ? " [archived]" : "";
           const desc = p.description ? ` — ${p.description}` : "";
-          return `- ${p.name} (slug: ${p.slug}, notes: ${count})${archived}${desc}`;
+          return `- ${p.name} (slug: ${p.slug}, notes: ${count}, version: ${p.version})${archived}${desc}`;
         });
         return { text: lines.join("\n") || "No active projects." };
       },
@@ -990,7 +990,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     // 26. list_groups
     {
       name: "list_groups",
-      description: "List all registered assignment groups (queues/teams/agents).",
+      description: "List all registered assignment groups (queues/teams/agents), including each group's version.",
       inputSchema: schema({}),
       async handler(): Promise<McpToolResult> {
         const groups = await store.listGroups();
@@ -1001,7 +1001,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           const hook = g.webhookUrl ? ` | webhook: ${g.webhookUrl}` : "";
           const roster = g.members.length ? ` | members: ${g.members.map((m) => `@${m.handle}`).join(", ")}` : "";
           const desc = g.description ? ` — ${g.description}` : "";
-          return `- ${g.name} (id: ${g.id}, slug: ${g.slug}${hook}${roster})${desc}`;
+          return `- ${g.name} (id: ${g.id}, slug: ${g.slug}, version: ${g.version}${hook}${roster})${desc}`;
         });
         return { text: lines.join("\n") };
       },
@@ -1066,7 +1066,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
       ),
       async handler(args): Promise<McpToolResult> {
         const id = need(args, "id", 120);
-        const expectedVersion = await requireEntityVersion(await store.findGroup(id).then(async (row) => row ? { version: Number(row.version ?? 1), row } : null), args, `Assignment group not found: ${id}`);
+        const expectedVersion = await requireEntityVersion(await store.getGroup(id), args, `Assignment group not found: ${id}`);
         store.lastGeneratedSigningSecret = "";
         const updated = await store.updateGroup(id, {
           expectedVersion,
@@ -1128,8 +1128,8 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
         const projects = await store.listProjects(true);
         const needle = id.toLowerCase();
         const current = projects.find((project) => project.id === id || project.slug === needle || project.name.toLowerCase() === needle) ?? null;
-        await requireEntityVersion(current, args, `Active project not found: ${id}`);
-        const archived = await store.archiveProject(id);
+        const expectedVersion = await requireEntityVersion(current, args, `Active project not found: ${id}`);
+        const archived = await store.archiveProject(id, expectedVersion);
         if (!archived) throw new Error(`Active project not found: ${id}`);
         return {
           text: `Archived project "${archived.name}" (id: ${archived.id}).`,
@@ -1142,7 +1142,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     {
       name: "list_directory",
       description:
-        "List Directory users and bots with handle, role, webhook status, and label subscriptions. Secrets are never returned; has_webhook_secret and has_webhook_signing_secret indicate stored credentials.",
+        "List Directory users and bots with handle, role, webhook status, label subscriptions, and version. Secrets are never returned; has_webhook_secret and has_webhook_signing_secret indicate stored credentials.",
       inputSchema: schema({
         kind: { ...str, description: "Optional filter: user or bot." },
       }),
@@ -1160,7 +1160,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
               const labels = m.webhookLabels.length ? ` | labels: ${m.webhookLabels.join(",")}` : "";
               const grandfathered = m.lanHttpGrandfathered ? " | lan_http_grandfathered: true" : "";
               const role = m.role ? ` | ${m.role}` : "";
-              return `- ${m.name} (@${m.handle}) [${m.kind}]${role} | ${hook} | ${secret} | ${signing}${labels}${grandfathered} | id: ${m.id}`;
+              return `- ${m.name} (@${m.handle}) [${m.kind}]${role} | ${hook} | ${secret} | ${signing}${labels}${grandfathered} | version: ${m.version} | id: ${m.id}`;
             })
             .join("\n"),
         };
@@ -1171,7 +1171,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     {
       name: "create_directory_member",
       description:
-        "Onboard a Directory user or bot in one step: name, handle, kind, role, webhook URL, Bearer secret, optional HMAC signing secret, label subscriptions, and event preferences. Upserts when the handle already exists. Secrets are encrypted at rest and never returned except a generated signing secret shown once.",
+        "Onboard a Directory user or bot in one step: name, handle, kind, role, webhook URL, Bearer secret, optional HMAC signing secret, label subscriptions, and event preferences. Creating a new handle needs no version. Upserting an existing handle requires expected_version. Secrets are encrypted at rest and never returned except a generated signing secret shown once.",
       inputSchema: schema(
         {
           name: str,
@@ -1185,14 +1185,23 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           webhook_labels: { type: "array", items: str, description: "Record labels this member should receive, e.g. for:local-agent. Prefix with - to exclude a label, e.g. -watchdog. Excludes win over includes." },
           webhook_events: { type: "array", items: str },
           upsert: { type: "boolean" },
+          expected_version: { type: "integer", description: "Required when upserting an existing Directory member." },
         },
         ["name"],
       ),
       async handler(args): Promise<McpToolResult> {
         store.lastGeneratedSigningSecret = "";
+        const name = need(args, "name", 80);
+        const handle = optional(args, "handle", 64) || undefined;
+        const upsert = args.upsert !== false;
+        let expectedVersion: number | undefined;
+        if (upsert) {
+          const existing = await store.findMember(handle || name);
+          if (existing) expectedVersion = await requireEntityVersion(existing, args, `Directory member not found: ${handle || name}`);
+        }
         const member = await store.createMember({
-          name: need(args, "name", 80),
-          handle: optional(args, "handle", 64) || undefined,
+          name,
+          handle,
           kind: optional(args, "kind", 12) || "user",
           role: optional(args, "role", 80),
           webhookUrl: optional(args, "webhook_url", 500) || undefined,
@@ -1201,7 +1210,8 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
           generateSigningSecret: args.generate_signing_secret === true,
           webhookLabels: args.webhook_labels !== undefined ? parseLabelFilters(args.webhook_labels, { strict: true }).entries : undefined,
           webhookEvents: args.webhook_events !== undefined ? parseWebhookEvents(args.webhook_events) : undefined,
-          upsert: args.upsert !== false,
+          upsert,
+          expectedVersion,
         });
         const shown = store.lastGeneratedSigningSecret
           ? ` signing_secret (shown once): ${store.lastGeneratedSigningSecret}`
@@ -1647,14 +1657,14 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
 
     {
       name: "list_global_webhooks",
-      description: "List optional global firehose webhooks and their label filters. Empty filters fire for every record. Includes such as for:alfred limit the hook; excludes such as -watchdog skip matching records and win over includes. Bearer secrets are never returned; has_bearer indicates whether a secret is stored.",
+      description: "List optional global firehose webhooks, their label filters, and version. Empty filters fire for every record. Includes such as for:alfred limit the hook; excludes such as -watchdog skip matching records and win over includes. Bearer secrets are never returned; has_bearer indicates whether a secret is stored.",
       inputSchema: schema({}),
       async handler(): Promise<McpToolResult> {
         const hooks = await store.listHooks();
         if (hooks.length === 0) return { text: "No global firehose webhooks configured." };
         return {
           text: hooks
-            .map((h) => `- ${h.name} (${h.environment}) ${h.url} | has_bearer: ${h.hasBearer} | has_signing_secret: ${h.hasSigningSecret} | label_filters: ${h.webhookLabels.join(",") || "none"} | id: ${h.id}`)
+            .map((h) => `- ${h.name} (${h.environment}) ${h.url} | has_bearer: ${h.hasBearer} | has_signing_secret: ${h.hasSigningSecret} | label_filters: ${h.webhookLabels.join(",") || "none"} | version: ${h.version} | id: ${h.id}`)
             .join("\n"),
         };
       },
@@ -1734,7 +1744,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
     {
       name: "link_records",
       description:
-        "Link two Board records. kind is blocked_by (from is blocked by to) or related_to. Self-links and blocked_by cycles are rejected. Requires expected_version for the from record.",
+        "Link two Board records. kind is blocked_by (from is blocked by to) or related_to. Self-links and blocked_by cycles are rejected. Requires expected_version for the from record. The link and version bump commit together.",
       inputSchema: schema(
         {
           from_id: str,
@@ -1759,7 +1769,7 @@ export function createNotesToolModule(store: NotesStore): McpToolModule {
 
     {
       name: "unlink_records",
-      description: "Remove a blocked_by or related_to link between two Board records. Requires expected_version for the from record.",
+      description: "Remove a blocked_by or related_to link between two Board records. Requires expected_version for the from record. A successful unlink bumps the version of both records.",
       inputSchema: schema(
         {
           from_id: str,
