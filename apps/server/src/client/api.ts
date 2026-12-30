@@ -8,6 +8,14 @@ export interface AppConfig {
   authenticated: boolean;
   adminLocked?: boolean;
   insecureOpenAdmin?: boolean;
+  hasUiPassword?: boolean;
+  passwordConfigured?: boolean;
+  openAdminDisabled?: boolean;
+  localRequest?: boolean;
+  setupCodeRequired?: boolean;
+  canSetPassword?: boolean;
+  hostAllowlistPending?: boolean;
+  hostAllowlistWarning?: string;
   defaultProject: string;
   toolCount: number;
   modules: { name: string; version: string; description: string; toolCount: number }[];
@@ -233,6 +241,12 @@ export interface WebhookPingResult {
   text: string;
 }
 
+let unauthorizedHandler: (() => void) | null = null;
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
+}
+
 export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
     ...init,
@@ -243,6 +257,9 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> 
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
+    if (res.status === 401 && !path.startsWith("/api/auth/") && path !== "/api/config") {
+      unauthorizedHandler?.();
+    }
     throw new Error((data as { error?: string; text?: string }).error || (data as { text?: string }).text || `Request failed (${res.status})`);
   }
   return data as T;

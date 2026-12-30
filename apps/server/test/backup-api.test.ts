@@ -32,7 +32,7 @@ describe("backup upload, preview, and restore API", () => {
     const instance = await start(mkdtempSync(join(tmpdir(), "omcp-up-auth-")));
     const res = await instance.app.request("http://127.0.0.1:3000/api/backups/upload", {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", origin: "http://127.0.0.1:3000" },
       body: "{}",
     });
     expect(res.status).toBe(401);
@@ -347,6 +347,66 @@ describe("backup upload, preview, and restore API", () => {
     expect(statuses).toEqual([200, 409]);
     const again = await confirm();
     expect(again.status).toBe(409);
+  });
+
+  it("rejects a cookie-session backup mutation from a foreign Origin", async () => {
+    const instance = await start(mkdtempSync(join(tmpdir(), "omcp-bak-csrf-")));
+    const login = await instance.app.request("http://127.0.0.1:3000/api/auth/login", {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "http://127.0.0.1:3000" },
+      body: JSON.stringify({ password: TEST_ADMIN_PASSWORD }),
+    });
+    expect(login.status).toBe(200);
+    const cookie = (login.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+    const blocked = await instance.app.request("http://127.0.0.1:3000/api/backups", {
+      method: "POST",
+      headers: { "content-type": "application/json", cookie, origin: "https://evil.example" },
+      body: "{}",
+    });
+    expect(blocked.status).toBe(403);
+    expect(await blocked.json()).toMatchObject({ code: "origin_not_allowed" });
+  });
+
+  it("keeps install_kind and open_admin_disabled across preview and in-app restore", async () => {
+    const instance = await start(mkdtempSync(join(tmpdir(), "omcp-restore-markers-")));
+    await instance.db.query(
+      `insert into board_settings (key, value, updated_at) values ('install_kind', 'upgrade', now())
+       on conflict (key) do update set value = excluded.value, updated_at = now()`,
+    );
+    await instance.db.query(
+      `insert into board_settings (key, value, updated_at) values ('open_admin_disabled', 'false', now())
+       on conflict (key) do update set value = excluded.value, updated_at = now()`,
+    );
+    const created = await instance.app.request("http://127.0.0.1:3000/api/backups", {
+      method: "POST",
+      headers: adminHeaders(),
+      body: "{}",
+    });
+    const backup = await created.json() as { backup: { id: string } };
+    await instance.db.query("update board_settings set value = 'fresh' where key = 'install_kind'");
+    await instance.db.query("update board_settings set value = 'true' where key = 'open_admin_disabled'");
+    const preview = await instance.app.request(`http://127.0.0.1:3000/api/backups/${backup.backup.id}/restore?dry_run=1`, {
+      method: "POST",
+      headers: adminHeaders(),
+      body: "{}",
+    });
+    expect(preview.status).toBe(200);
+    const afterPreview = await instance.db.query<{ key: string; value: string }>(
+      "select key, value from board_settings where key in ('install_kind', 'open_admin_disabled')",
+    );
+    expect(afterPreview.rows.find((row) => row.key === "install_kind")?.value).toBe("fresh");
+    expect(afterPreview.rows.find((row) => row.key === "open_admin_disabled")?.value).toBe("true");
+    const restored = await instance.app.request(`http://127.0.0.1:3000/api/backups/${backup.backup.id}/restore`, {
+      method: "POST",
+      headers: adminHeaders(),
+      body: JSON.stringify({ confirm: true }),
+    });
+    expect(restored.status).toBe(200);
+    const afterRestore = await instance.db.query<{ key: string; value: string }>(
+      "select key, value from board_settings where key in ('install_kind', 'open_admin_disabled')",
+    );
+    expect(afterRestore.rows.find((row) => row.key === "install_kind")?.value).toBe("fresh");
+    expect(afterRestore.rows.find((row) => row.key === "open_admin_disabled")?.value).toBe("true");
   });
 
   it("records one restore completion hook per restored Space after in-app restore", async () => {

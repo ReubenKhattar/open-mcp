@@ -3,12 +3,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  AdminStore,
   ApiKeyStore,
   CORE_MIGRATIONS,
   createDbClient,
+  decryptBackup,
   ensureDenylist,
   prepareDatabase,
-  decryptBackup,
   encryptBackup,
   previewRestore,
   readBackupFile,
@@ -93,6 +94,45 @@ describe("encrypted backups", () => {
     expect(restoredFirst?.label).toBe("one");
     expect(restoredFirst?.status).toBe("active");
     expect(restoredSecond?.status).toBe("revoked");
+  });
+
+  it("excludes admin password, sessions, and setup tables and keeps current admin rows on restore", async () => {
+    const { db, stateDir, backupDir } = await openDb();
+    opened.push(db);
+    const store = new AdminStore(db);
+    await store.saveFirstPassword({ password: "twelve-chars!" });
+    const oldSession = await store.createSession({ userAgent: "BackupPhone" });
+    const created = await store.createSetupCode();
+    await store.consumeSetupCode(created.code);
+    const file = await writeBackup({ db, stateDir, backupDir, hookKey: HOOK, reason: "manual" });
+    const snapshot = decryptBackup(readBackupFile(file), HOOK);
+    expect(snapshot.tables.admin_password).toBeUndefined();
+    expect(snapshot.tables.admin_sessions).toBeUndefined();
+    expect(snapshot.tables.admin_setup_codes).toBeUndefined();
+    expect(snapshot.tables.admin_setup_grants).toBeUndefined();
+
+    await store.changePassword({ currentSessionId: oldSession.id, newPassword: "current-password!" });
+    const current = await store.createSession({ userAgent: "CurrentPhone" });
+    await restoreBackup({ db, stateDir, backupPath: file, hookKey: HOOK });
+    expect(await store.verifyUiPassword("current-password!")).toBe(true);
+    expect(await store.verifyUiPassword("twelve-chars!")).toBe(false);
+    expect(await store.findValidSession(current.token)).toBeTruthy();
+    const sessions = await store.listSessions();
+    expect(sessions.some((row) => row.userAgent === "CurrentPhone")).toBe(true);
+  });
+
+  it("keeps the current install_kind and never clears open_admin_disabled on restore", async () => {
+    const { db, stateDir, backupDir } = await openDb();
+    opened.push(db);
+    const store = new AdminStore(db);
+    await store.setSetting("install_kind", "upgrade");
+    await store.setSetting("open_admin_disabled", "false");
+    const file = await writeBackup({ db, stateDir, backupDir, hookKey: HOOK, reason: "manual" });
+    await store.setSetting("install_kind", "fresh");
+    await store.setSetting("open_admin_disabled", "true");
+    await restoreBackup({ db, stateDir, backupPath: file, hookKey: HOOK });
+    expect(await store.getSetting("install_kind")).toBe("fresh");
+    expect(await store.getSetting("open_admin_disabled")).toBe("true");
   });
 
   it("restores on the same install when the mirror is offline", async () => {
@@ -301,23 +341,17 @@ describe("encrypted backups", () => {
       "admin_setup_codes",
       "admin_setup_grants",
     ]);
-    await db.exec(`
-      create table admin_password (id text primary key, hash text not null);
-      create table admin_sessions (id text primary key);
-      create table admin_setup_codes (id text primary key);
-      create table admin_setup_grants (id text primary key);
-    `);
-    await db.query("insert into admin_password (id, hash) values ('1', 'live-hash')");
+    await db.query("insert into admin_password (id, password_hash) values ('1', 'live-hash')");
     const file = await writeBackup({ db, stateDir, backupDir, hookKey: HOOK, reason: "manual" });
     const snapshot = decryptBackup(readBackupFile(file), HOOK);
     expect(snapshot.tables.admin_password).toBeUndefined();
     expect(snapshot.tables.admin_sessions).toBeUndefined();
-    await db.query("update admin_password set hash = 'changed'");
+    await db.query("update admin_password set password_hash = 'changed' where id = '1'");
     const preview = await previewRestore({ db, stateDir, backupPath: file, hookKey: HOOK });
     expect(preview.schemaCompatible).toBe(true);
     await restoreBackup({ db, stateDir, backupPath: file, backupDir, hookKey: HOOK, live: true });
-    const row = await db.query<{ hash: string }>("select hash from admin_password where id = '1'");
-    expect(row.rows[0]?.hash).toBe("changed");
+    const row = await db.query<{ password_hash: string }>("select password_hash from admin_password where id = '1'");
+    expect(row.rows[0]?.password_hash).toBe("changed");
   });
 
   it("rejects malformed snapshots during preview with a clean error", async () => {
