@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { ApiError, apiFetch, getApiSpaceId, versionHeaders, type AppConfig, type BoardSettings, type DirectoryMember, type NoteHookRecord, type WebhookDelivery } from "../../api";
 import { errorMessage, optionalFetch } from "../../lib/optional-api";
-import { parseAuditRows, useInfiniteScroll } from "../../lib/paging";
+import { enqueuePage, parseAuditRows, useInfiniteScroll } from "../../lib/paging";
 import type { SpaceRecord } from "../../lib/space";
 import type { ThemePreference } from "../../lib/theme";
 import { strings } from "../../strings";
@@ -495,27 +495,55 @@ function DeliverySection({ settings, onSave, phone }: { settings: BoardSettings 
   const [deliveries, setDeliveries] = useState<WebhookDelivery[]>([]);
   const [cursor, setCursor] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const deliveryQueue = useRef(Promise.resolve());
+  const deliveryLoadedCount = useRef(50);
+  const deliveryCursorRef = useRef<string | null>(null);
+  deliveryCursorRef.current = cursor;
   useEffect(() => {
     setAttempts(String(settings?.webhookMaxAttempts ?? 8));
     setRetry(String(settings?.webhookRetryMs ?? 15000));
     setMaxAge(String(settings?.webhookMaxAgeMs ?? 86400000));
   }, [settings]);
   async function load(next?: string | null) {
-    setBusy(true);
-    try {
-      const params = new URLSearchParams({ limit: "50" });
-      if (next) params.set("cursor", next);
-      const data = await apiFetch<{ deliveries: WebhookDelivery[]; nextCursor?: string | null }>(`/api/webhooks/deliveries?${params.toString()}`);
-      setDeliveries((rows) => next ? [...rows, ...data.deliveries.filter((row) => !rows.some((item) => item.id === row.id))] : data.deliveries);
-      setCursor(data.nextCursor ?? null);
-    } catch {
-      if (!next) setDeliveries([]);
-    } finally {
-      setBusy(false);
-    }
+    await enqueuePage(deliveryQueue, async () => {
+      const cursorToLoad = next ? deliveryCursorRef.current : null;
+      setBusy(true);
+      try {
+        if (next) {
+          if (!cursorToLoad) return;
+          const params = new URLSearchParams({ limit: "50", cursor: cursorToLoad });
+          const data = await apiFetch<{ deliveries: WebhookDelivery[]; nextCursor?: string | null }>(`/api/webhooks/deliveries?${params.toString()}`);
+          setDeliveries((rows) => {
+            const merged = [...rows, ...data.deliveries.filter((row) => !rows.some((item) => item.id === row.id))];
+            deliveryLoadedCount.current = merged.length;
+            return merged;
+          });
+          deliveryCursorRef.current = data.nextCursor ?? null;
+          setCursor(data.nextCursor ?? null);
+          return;
+        }
+        let cursorNext: string | null = null;
+        let merged: WebhookDelivery[] = [];
+        do {
+          const params = new URLSearchParams({ limit: "50" });
+          if (cursorNext) params.set("cursor", cursorNext);
+          const data = await apiFetch<{ deliveries: WebhookDelivery[]; nextCursor?: string | null }>(`/api/webhooks/deliveries?${params.toString()}`);
+          merged = [...merged, ...data.deliveries.filter((row) => !merged.some((item) => item.id === row.id))];
+          cursorNext = data.nextCursor ?? null;
+        } while (cursorNext && merged.length < deliveryLoadedCount.current);
+        deliveryLoadedCount.current = merged.length;
+        setDeliveries(merged);
+        deliveryCursorRef.current = cursorNext;
+        setCursor(cursorNext);
+      } catch {
+        if (!next) setDeliveries([]);
+      } finally {
+        setBusy(false);
+      }
+    });
   }
   useEffect(() => { void load(); }, []);
-  const sentinel = useInfiniteScroll(Boolean(phone && cursor), () => { if (cursor) void load(cursor); }, busy);
+  const sentinel = useInfiniteScroll(Boolean(phone && cursor), () => { if (deliveryCursorRef.current) void load(deliveryCursorRef.current); }, busy);
   return (
     <section className="card" id="settings-delivery">
       <h2>{strings.delivery}</h2>
@@ -546,7 +574,7 @@ function DeliverySection({ settings, onSave, phone }: { settings: BoardSettings 
         </table>
       )}
       {cursor && (phone ? <div ref={sentinel} className="infinite-sentinel" /> : (
-        <div className="load-more-row"><button type="button" className="secondary" disabled={busy} onClick={() => void load(cursor)}>{strings.loadMore}</button></div>
+        <div className="load-more-row"><button type="button" className="secondary" disabled={busy} onClick={() => void load(deliveryCursorRef.current)}>{strings.loadMore}</button></div>
       ))}
       <button type="button" className="secondary" onClick={() => void apiFetch("/api/webhooks/deliveries/replay-failed", { method: "POST" })}>Replay failed</button>
     </section>

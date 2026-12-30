@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   apiFetch,
   versionHeaders,
@@ -15,7 +15,7 @@ import {
   type WebhookPingResult,
 } from "../../api";
 import { errorMessage } from "../../lib/optional-api";
-import { useInfiniteScroll } from "../../lib/paging";
+import { enqueuePage, useInfiniteScroll } from "../../lib/paging";
 import { strings } from "../../strings";
 
 export function DesktopMembers({
@@ -209,6 +209,12 @@ function MemberDetail({
   const [preview, setPreview] = useState<MemberDeletePreview | null>(null);
   const [revokeKeys, setRevokeKeys] = useState(true);
   const [loading, setLoading] = useState(true);
+  const deliveryQueue = useRef(Promise.resolve());
+  const deliveryLoadedCount = useRef(50);
+  const deliveryMemberId = useRef(member.id);
+  const deliveryCursorRef = useRef<string | null>(null);
+  deliveryCursorRef.current = deliveryCursor;
+  deliveryMemberId.current = member.id;
 
   useEffect(() => {
     setName(member.name);
@@ -221,22 +227,50 @@ function MemberDetail({
 
   useEffect(() => {
     let cancelled = false;
+    const memberId = member.id;
+    deliveryLoadedCount.current = 50;
     setLoading(true);
-    void Promise.all([
-      apiFetch<{ deliveries: WebhookDelivery[]; nextCursor?: string | null }>(`/api/webhooks/deliveries?target_type=member&target_id=${encodeURIComponent(member.id)}&limit=50`).catch(() => ({ deliveries: [] as WebhookDelivery[], nextCursor: null })),
-      apiFetch<{ keys: ApiKeyRecord[] }>("/api/keys").catch(() => ({ keys: [] as ApiKeyRecord[] })),
-    ]).then(([deliveryData, keyData]) => {
+    void enqueuePage(deliveryQueue, async () => {
       if (cancelled) return;
-      setDeliveries(deliveryData.deliveries.filter((row) => row.targetId === member.id));
-      setDeliveryCursor(deliveryData.nextCursor ?? null);
-      setKeys(keyData.keys.filter((key) => key.memberId === member.id));
-    }).finally(() => {
-      if (!cancelled) setLoading(false);
+      try {
+        const [deliveryData, keyData] = await Promise.all([
+          apiFetch<{ deliveries: WebhookDelivery[]; nextCursor?: string | null }>(`/api/webhooks/deliveries?target_type=member&target_id=${encodeURIComponent(memberId)}&limit=50`).catch(() => ({ deliveries: [] as WebhookDelivery[], nextCursor: null })),
+          apiFetch<{ keys: ApiKeyRecord[] }>("/api/keys").catch(() => ({ keys: [] as ApiKeyRecord[] })),
+        ]);
+        if (cancelled || deliveryMemberId.current !== memberId) return;
+        const rows = deliveryData.deliveries.filter((row) => row.targetId === memberId);
+        deliveryLoadedCount.current = rows.length;
+        setDeliveries(rows);
+        deliveryCursorRef.current = deliveryData.nextCursor ?? null;
+        setDeliveryCursor(deliveryData.nextCursor ?? null);
+        setKeys(keyData.keys.filter((key) => key.memberId === memberId));
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
     });
     return () => {
       cancelled = true;
     };
   }, [member.id]);
+
+  async function loadMoreDeliveries() {
+    const memberId = member.id;
+    await enqueuePage(deliveryQueue, async () => {
+      const cursor = deliveryCursorRef.current;
+      if (!cursor || deliveryMemberId.current !== memberId) return;
+      const data = await apiFetch<{ deliveries: WebhookDelivery[]; nextCursor?: string | null }>(
+        `/api/webhooks/deliveries?target_type=member&target_id=${encodeURIComponent(memberId)}&limit=50&cursor=${encodeURIComponent(cursor)}`,
+      );
+      if (deliveryMemberId.current !== memberId) return;
+      setDeliveries((current) => {
+        const merged = [...current, ...data.deliveries.filter((row) => !current.some((item) => item.id === row.id))];
+        deliveryLoadedCount.current = merged.length;
+        return merged;
+      });
+      deliveryCursorRef.current = data.nextCursor ?? null;
+      setDeliveryCursor(data.nextCursor ?? null);
+    });
+  }
 
   async function saveIdentity() {
     setError("");
@@ -358,12 +392,7 @@ function MemberDetail({
         {deliveryCursor && (
           <DeliveryPager
             phone={Boolean(phone)}
-            cursor={deliveryCursor}
-            memberId={member.id}
-            onPage={(rows, next) => {
-              setDeliveries((current) => [...current, ...rows.filter((row) => !current.some((item) => item.id === row.id))]);
-              setDeliveryCursor(next);
-            }}
+            onLoadMore={() => { void loadMoreDeliveries(); }}
           />
         )}
       </section>
@@ -601,24 +630,17 @@ function GroupDetail({
 
 function DeliveryPager({
   phone,
-  cursor,
-  memberId,
-  onPage,
+  onLoadMore,
 }: {
   phone: boolean;
-  cursor: string;
-  memberId: string;
-  onPage: (rows: WebhookDelivery[], next: string | null) => void;
+  onLoadMore: () => void;
 }) {
   const [busy, setBusy] = useState(false);
   async function loadMore() {
     if (busy) return;
     setBusy(true);
     try {
-      const data = await apiFetch<{ deliveries: WebhookDelivery[]; nextCursor?: string | null }>(
-        `/api/webhooks/deliveries?target_type=member&target_id=${encodeURIComponent(memberId)}&limit=50&cursor=${encodeURIComponent(cursor)}`,
-      );
-      onPage(data.deliveries, data.nextCursor ?? null);
+      await onLoadMore();
     } finally {
       setBusy(false);
     }

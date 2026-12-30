@@ -5,6 +5,12 @@ export function parseAuditRows<T>(data: { audit?: T[]; rows?: T[]; items?: T[] }
   return data.audit ?? data.rows ?? data.items ?? [];
 }
 
+export function enqueuePage(queue: { current: Promise<void> }, task: () => Promise<void>) {
+  const run = queue.current.then(task, task);
+  queue.current = run.then(() => undefined, () => undefined);
+  return run;
+}
+
 export function useInfiniteScroll(enabled: boolean, onLoadMore: () => void, disabled = false) {
   const ref = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
