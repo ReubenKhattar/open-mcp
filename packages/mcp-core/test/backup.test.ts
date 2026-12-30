@@ -14,6 +14,7 @@ import {
   previewRestore,
   readBackupFile,
   restoreBackup,
+  restorePreservedAdminMarkers,
   runMigrations,
   writeBackup,
   BACKUP_SKIP_TABLES,
@@ -132,6 +133,30 @@ describe("encrypted backups", () => {
     await store.setSetting("open_admin_disabled", "true");
     await restoreBackup({ db, stateDir, backupPath: file, hookKey: HOOK });
     expect(await store.getSetting("install_kind")).toBe("fresh");
+    expect(await store.getSetting("open_admin_disabled")).toBe("true");
+  });
+
+  it("recreates board_settings and keeps install markers when restoring a pre-notes_0006 backup", async () => {
+    const { db, stateDir, backupDir } = await openDb();
+    opened.push(db);
+    const store = new AdminStore(db);
+    await store.setSetting("install_kind", "upgrade");
+    await store.setSetting("open_admin_disabled", "true");
+    const file = await writeBackup({ db, stateDir, backupDir, hookKey: HOOK, reason: "manual" });
+    const snapshot = decryptBackup(readBackupFile(file), HOOK);
+    delete snapshot.tables.board_settings;
+    snapshot.tables.open_mcp_migrations = (snapshot.tables.open_mcp_migrations ?? []).filter((row) => {
+      const id = String(row.id ?? "");
+      return id !== "notes_0006_reliable_queue" && !id.startsWith("core_0004") && !id.startsWith("core_0005");
+    });
+    const oldPath = join(backupDir, "pre-notes-0006.json");
+    writeFileSync(oldPath, JSON.stringify(encryptBackup(snapshot, HOOK, "manual")));
+    await db.query("drop table if exists board_settings");
+    await restorePreservedAdminMarkers(db, { installKind: "upgrade", openAdminWasDisabled: true });
+    expect(await store.getSetting("install_kind")).toBe("upgrade");
+    expect(await store.getSetting("open_admin_disabled")).toBe("true");
+    await restoreBackup({ db, stateDir, backupPath: oldPath, hookKey: HOOK, rollbackPreV2: true });
+    expect(await store.getSetting("install_kind")).toBe("upgrade");
     expect(await store.getSetting("open_admin_disabled")).toBe("true");
   });
 

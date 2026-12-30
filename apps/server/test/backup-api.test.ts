@@ -4,7 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { serve } from "@hono/node-server";
 import { afterEach, describe, expect, it } from "vitest";
-import { BACKUP_UPLOAD_MAX_BYTES } from "@open-mcp/core";
+import {
+  BACKUP_UPLOAD_MAX_BYTES,
+  decryptBackup,
+  encryptBackup,
+  readBackupFile,
+  restoreBackup,
+  writeBackup,
+} from "@open-mcp/core";
 import { createOpenMcpApp, type OpenMcpAppInstance } from "../src/server/app.js";
 import { TEST_ADMIN_PASSWORD, adminHeaders } from "./admin-auth.js";
 
@@ -407,6 +414,113 @@ describe("backup upload, preview, and restore API", () => {
     );
     expect(afterRestore.rows.find((row) => row.key === "install_kind")?.value).toBe("fresh");
     expect(afterRestore.rows.find((row) => row.key === "open_admin_disabled")?.value).toBe("true");
+  });
+
+  it("keeps install markers and locked admin after restoring a pre-notes_0006 backup", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "omcp-pre-notes-0006-"));
+    const instance = await createOpenMcpApp({
+      pgliteDataDir: dataDir,
+      publicUrl: "http://127.0.0.1:3000",
+      hookSecret: HOOK,
+      adminPassword: "",
+      adminToken: "",
+      insecureOpenAdmin: true,
+    });
+    opened.push(instance);
+    await instance.db.query(
+      `insert into board_settings (key, value, updated_at) values ('install_kind', 'upgrade', now())
+       on conflict (key) do update set value = excluded.value, updated_at = now()`,
+    );
+    await instance.db.query(
+      `insert into board_settings (key, value, updated_at) values ('open_admin_disabled', 'true', now())
+       on conflict (key) do update set value = excluded.value, updated_at = now()`,
+    );
+    const locked = await instance.app.request("http://127.0.0.1:3000/api/keys");
+    expect(locked.status).toBe(403);
+
+    const backupPath = await writeBackup({
+      db: instance.db,
+      stateDir: dataDir,
+      backupDir: join(dataDir, "backups"),
+      hookKey: HOOK,
+      reason: "manual",
+    });
+    const snapshot = decryptBackup(readBackupFile(backupPath), HOOK);
+    delete snapshot.tables.board_settings;
+    snapshot.tables.open_mcp_migrations = (snapshot.tables.open_mcp_migrations ?? []).filter((row) => {
+      const id = String(row.id ?? "");
+      return id !== "notes_0006_reliable_queue" && !id.startsWith("core_0004") && !id.startsWith("core_0005") && !id.startsWith("core_0007");
+    });
+    const oldBytes = Buffer.from(JSON.stringify(encryptBackup(snapshot, HOOK, "manual")));
+    const oldPath = join(dataDir, "backups", "pre-notes-0006.json");
+    writeFileSync(oldPath, oldBytes);
+
+    await restoreBackup({
+      db: instance.db,
+      stateDir: dataDir,
+      backupPath: oldPath,
+      backupDir: join(dataDir, "backups"),
+      hookKey: HOOK,
+      rollbackPreV2: true,
+    });
+    const markers = await instance.db.query<{ key: string; value: string }>(
+      "select key, value from board_settings where key in ('install_kind', 'open_admin_disabled')",
+    );
+    expect(markers.rows.find((row) => row.key === "install_kind")?.value).toBe("upgrade");
+    expect(markers.rows.find((row) => row.key === "open_admin_disabled")?.value).toBe("true");
+    const after = await instance.app.request("http://127.0.0.1:3000/api/keys");
+    expect(after.status).toBe(403);
+  });
+
+  it("refuses live in-app and upload restore of a pre-notes_0006 backup and keeps admin markers", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "omcp-pre-notes-live-"));
+    const instance = await start(dataDir);
+    await instance.db.query(
+      `insert into board_settings (key, value, updated_at) values ('install_kind', 'fresh', now())
+       on conflict (key) do update set value = excluded.value, updated_at = now()`,
+    );
+    await instance.db.query(
+      `insert into board_settings (key, value, updated_at) values ('open_admin_disabled', 'true', now())
+       on conflict (key) do update set value = excluded.value, updated_at = now()`,
+    );
+    const backupPath = await writeBackup({
+      db: instance.db,
+      stateDir: dataDir,
+      backupDir: join(dataDir, "backups"),
+      hookKey: HOOK,
+      reason: "manual",
+    });
+    const snapshot = decryptBackup(readBackupFile(backupPath), HOOK);
+    delete snapshot.tables.board_settings;
+    snapshot.tables.open_mcp_migrations = (snapshot.tables.open_mcp_migrations ?? []).filter((row) => {
+      const id = String(row.id ?? "");
+      return id !== "notes_0006_reliable_queue" && !id.startsWith("core_0004") && !id.startsWith("core_0005") && !id.startsWith("core_0007");
+    });
+    const oldBytes = Buffer.from(JSON.stringify(encryptBackup(snapshot, HOOK, "manual")));
+    const upload = await instance.app.request("http://127.0.0.1:3000/api/backups/upload", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${TEST_ADMIN_PASSWORD}`,
+        "content-type": "application/json",
+      },
+      body: oldBytes,
+    });
+    expect(upload.status).toBe(200);
+    const uploaded = await upload.json() as { backup: { id: string }; preview: { schemaCompatible: boolean } };
+    expect(uploaded.preview.schemaCompatible).toBe(false);
+    const restored = await instance.app.request(`http://127.0.0.1:3000/api/backups/${uploaded.backup.id}/restore`, {
+      method: "POST",
+      headers: adminHeaders(),
+      body: JSON.stringify({ confirm: true }),
+    });
+    expect(restored.status).toBe(400);
+    const markers = await instance.db.query<{ key: string; value: string }>(
+      "select key, value from board_settings where key in ('install_kind', 'open_admin_disabled')",
+    );
+    expect(markers.rows.find((row) => row.key === "install_kind")?.value).toBe("fresh");
+    expect(markers.rows.find((row) => row.key === "open_admin_disabled")?.value).toBe("true");
+    const denied = await instance.app.request("http://127.0.0.1:3000/api/keys");
+    expect(denied.status).toBe(401);
   });
 
   it("records one restore completion hook per restored Space after in-app restore", async () => {

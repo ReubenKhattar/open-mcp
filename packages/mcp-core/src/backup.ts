@@ -375,6 +375,45 @@ function snapshotIsPreSpaces(snapshot: BackupSnapshot): boolean {
   return !note || !("space_id" in note);
 }
 
+async function tableExists(tx: DbClient, table: string): Promise<boolean> {
+  const res = await tx.query<{ table_name: string }>(
+    `select table_name from information_schema.tables
+      where table_schema = 'public' and table_name = $1`,
+    [table],
+  );
+  return res.rows.length > 0;
+}
+
+/** Recreate board_settings if a pre-notes_0006 restore dropped it, then write the live install markers. */
+export async function restorePreservedAdminMarkers(
+  tx: DbClient,
+  markers: { installKind: string; openAdminWasDisabled: boolean },
+): Promise<void> {
+  if (!markers.installKind && !markers.openAdminWasDisabled) return;
+  if (!(await tableExists(tx, "board_settings"))) {
+    await tx.query(`
+      create table if not exists board_settings (
+        key text primary key,
+        value text not null default '',
+        updated_at timestamptz not null default now()
+      )
+    `);
+  }
+  if (markers.installKind) {
+    await tx.query(
+      `insert into board_settings (key, value, updated_at) values ('install_kind', $1, now())
+       on conflict (key) do update set value = excluded.value, updated_at = now()`,
+      [markers.installKind],
+    );
+  }
+  if (markers.openAdminWasDisabled) {
+    await tx.query(
+      `insert into board_settings (key, value, updated_at) values ('open_admin_disabled', 'true', now())
+       on conflict (key) do update set value = excluded.value, updated_at = now()`,
+    );
+  }
+}
+
 async function dropSpaceSchemaForRollback(tx: DbClient): Promise<void> {
   const spaces = await tx.query<{ table_name: string }>(
     `select table_name from information_schema.tables
@@ -854,19 +893,10 @@ export async function restoreBackup(options: {
       );
       if (projects.rows.length) await restorePr1UniqueConstraints(tx);
     }
-    if (settingsTable.rows.length && currentInstallKind) {
-      await tx.query(
-        `insert into board_settings (key, value, updated_at) values ('install_kind', $1, now())
-         on conflict (key) do update set value = excluded.value, updated_at = now()`,
-        [currentInstallKind],
-      );
-    }
-    if (settingsTable.rows.length && openAdminWasDisabled) {
-      await tx.query(
-        `insert into board_settings (key, value, updated_at) values ('open_admin_disabled', 'true', now())
-         on conflict (key) do update set value = excluded.value, updated_at = now()`,
-      );
-    }
+    await restorePreservedAdminMarkers(tx, {
+      installKind: currentInstallKind,
+      openAdminWasDisabled,
+    });
     await resetOwnedSequences(tx);
     const keys = await tx.query<{ id: string; token_hash: string; status: string }>(
       "select id, token_hash, status from mcp_keys",
