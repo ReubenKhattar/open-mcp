@@ -203,6 +203,32 @@ describe("encrypted backups", () => {
     expect(row.rows[0]?.label).toBe("changed");
   });
 
+  it("stops before migrating when the freshness check fails", async () => {
+    const { db, stateDir, backupDir } = await openDb();
+    opened.push(db);
+    const keys = new ApiKeyStore(db, { stateDir, hookKey: HOOK });
+    await keys.createKey({ label: "keep" });
+    const failing: DbClient = {
+      driver: db.driver,
+      query: async (sql, params) => {
+        if (sql.includes("information_schema.tables")) throw new Error("freshness probe failed");
+        return db.query(sql, params);
+      },
+      exec: (sql) => db.exec(sql),
+      withTransaction: (fn) => db.withTransaction(fn),
+      close: async () => undefined,
+    };
+    await expect(prepareDatabase({
+      db: failing,
+      migrations: [...CORE_MIGRATIONS, { id: "core_freshness_probe", sql: "create table freshness_probe (id text)" }],
+      stateDir,
+      backupDir,
+      hookKey: HOOK,
+    })).rejects.toThrow("freshness probe failed");
+    const applied = await db.query<{ id: string }>("select id from open_mcp_migrations where id = 'core_freshness_probe'");
+    expect(applied.rows).toHaveLength(0);
+  });
+
   it("refuses to start when the denylist file is unreadable", async () => {
     const stateDir = mkdtempSync(join(tmpdir(), "omcp-bad-deny-"));
     writeFileSync(join(stateDir, "revoked-keys.json"), "{not-json");

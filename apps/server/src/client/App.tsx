@@ -50,6 +50,8 @@ export function App() {
   const [keyCount, setKeyCount] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [denylistWarning, setDenylistWarning] = useState("");
+  const landedRef = useRef(Boolean(viewFromHash()));
   const [filters, setFilters] = useState<BoardFilters>({ ...EMPTY_FILTERS, slice: sliceForView(viewFromHash() ?? "board") });
   const [viewMode, setViewMode] = useState<"table" | "kanban">("table");
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -107,6 +109,15 @@ export function App() {
       setKeyCount(keys.keys.filter((k) => k.status === "active").length);
       setHealthy(Boolean(health.ok));
       setRefreshToken((n) => n + 1);
+      void apiFetch<{ denylistWarning?: string | null }>("/api/settings")
+        .then((data) => setDenylistWarning(data.denylistWarning || ""))
+        .catch(() => undefined);
+      if (!landedRef.current && !viewFromHash()) {
+        const setupDone = (board.members?.length ?? 0) > 0 || keys.keys.some((k) => k.status === "active");
+        selectView(setupDone ? "board" : "setup");
+        landedRef.current = true;
+        setLanded(true);
+      }
       if (!actingAsId && board.members?.[0]) {
         const stored = localStorage.getItem(ACTING_AS_KEY);
         const next = stored && board.members.some((m) => m.id === stored)
@@ -151,9 +162,10 @@ export function App() {
     if (!config || (config.authRequired && !config.authenticated)) return;
     void (async () => {
       const loaded = await loadWorkspace();
-      if (!loaded || landed) return;
+      if (!loaded || landedRef.current) return;
       const setupDone = (loaded.board.members?.length ?? 0) > 0 || loaded.keys.keys.some((k) => k.status === "active");
       selectView(setupDone ? "board" : "setup");
+      landedRef.current = true;
       setLanded(true);
     })();
   }, [config?.authenticated, filters.includeTrashed]);
@@ -381,6 +393,11 @@ export function App() {
             </div>
           )}
           {error && <div className="error-banner">{error}</div>}
+          {denylistWarning && (
+            <div className="error-banner" role="status">
+              {denylistWarning}
+            </div>
+          )}
           {boardView && (
             <BoardWorkspace
               title={boardTitle}
