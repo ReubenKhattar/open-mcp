@@ -495,5 +495,19 @@ describe("Space isolation on REST, MCP, SSE, search, counts, and sweeps", () => 
     expect(inWork.res.status).toBe(200);
     const stillDefault = await rest(`/api/board/${ids.defaultNoteId}`, { space: DEFAULT_SPACE_ID });
     expect(stillDefault.res.status).toBe(200);
+
+    const foreign = await rest(`/api/board/${ids.workNoteId}/copy`, {
+      space: DEFAULT_SPACE_ID,
+      method: "POST",
+      body: JSON.stringify({ target_space_id: WORK_SPACE_ID }),
+    });
+    expectNotFound(foreign.res.status, foreign.body);
+
+    const missingTarget = await rest(`/api/board/${ids.defaultNoteId}/copy`, {
+      space: DEFAULT_SPACE_ID,
+      method: "POST",
+      body: JSON.stringify({ target_space_id: "spc_missing" }),
+    });
+    expectNotFound(missingTarget.res.status, missingTarget.body);
   });
 });
