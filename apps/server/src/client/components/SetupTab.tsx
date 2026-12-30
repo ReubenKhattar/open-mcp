@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { apiFetch, deriveHandle, ROUTING_EVENTS, type ApiKeyRecord, type AppConfig, type DirectoryMember, type MemberKind } from "../api";
+import { BackupsPanel } from "./BackupsPanel";
 
 type ClientKind = "generic" | "cursor" | "claude";
 
@@ -332,6 +333,8 @@ export function SetupTab({
           </div>
         </div>
       </div>
+
+      <BackupsPanel />
     </div>
   );
 }

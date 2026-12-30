@@ -128,6 +128,46 @@ function quoteIdent(name: string): string {
   return `"${name}"`;
 }
 
+export interface WriteBackupResult {
+  path: string;
+  filename: string;
+  mirrorCopied: boolean;
+  mirrorError: string;
+}
+
+export function backupFilename(createdAt: string, reason: string): string {
+  return `${createdAt.replace(/[:.]/g, "-")}-${reason}.json`;
+}
+
+export async function writeBackupDetailed(options: {
+  db: DbClient;
+  stateDir: string;
+  backupDir: string;
+  hookKey: string;
+  reason: string;
+  mirrorDir?: string;
+}): Promise<WriteBackupResult> {
+  const snapshot = await snapshotDatabase(options.db, options.stateDir);
+  const header = encryptBackup(snapshot, options.hookKey, options.reason);
+  mkdirSync(options.backupDir, { recursive: true });
+  const filename = backupFilename(header.created_at, options.reason);
+  const file = join(options.backupDir, filename);
+  durableWriteJson(file, header);
+  let mirrorCopied = false;
+  let mirrorError = "";
+  if (options.mirrorDir?.trim()) {
+    try {
+      mkdirSync(options.mirrorDir, { recursive: true });
+      durableWriteJson(join(options.mirrorDir, filename), header);
+      mirrorCopied = true;
+    } catch (err) {
+      // Local backup stays. Mirror failure is reported by the caller.
+      mirrorError = err instanceof Error ? err.message : String(err);
+    }
+  }
+  return { path: file, filename, mirrorCopied, mirrorError };
+}
+
 export async function writeBackup(options: {
   db: DbClient;
   stateDir: string;
@@ -136,20 +176,7 @@ export async function writeBackup(options: {
   reason: string;
   mirrorDir?: string;
 }): Promise<string> {
-  const snapshot = await snapshotDatabase(options.db, options.stateDir);
-  const header = encryptBackup(snapshot, options.hookKey, options.reason);
-  mkdirSync(options.backupDir, { recursive: true });
-  const file = join(options.backupDir, `${header.created_at.replace(/[:.]/g, "-")}-${options.reason}.json`);
-  durableWriteJson(file, header);
-  if (options.mirrorDir?.trim()) {
-    try {
-      mkdirSync(options.mirrorDir, { recursive: true });
-      durableWriteJson(join(options.mirrorDir, `${header.created_at.replace(/[:.]/g, "-")}-${options.reason}.json`), header);
-    } catch {
-      // Local backup stays. Mirror failure is reported by the caller if needed.
-    }
-  }
-  return file;
+  return (await writeBackupDetailed(options)).path;
 }
 
 export function readBackupFile(path: string): BackupHeader {
@@ -419,7 +446,7 @@ export async function prepareDatabase(options: {
 export function listBackupFiles(backupDir: string): string[] {
   if (!existsSync(backupDir)) return [];
   return readdirSync(backupDir)
-    .filter((name) => name.endsWith(".json"))
+    .filter((name) => name.endsWith(".json") && name !== "backup-index.json")
     .map((name) => join(backupDir, name))
     .filter((path) => statSync(path).isFile());
 }

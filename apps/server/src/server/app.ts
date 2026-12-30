@@ -17,6 +17,9 @@ import {
   publicOriginFromRequest,
   backupDir,
   denylistMirrorWarning,
+  BackupManager,
+  BACKUP_UPLOAD_MAX_BYTES,
+  createBackupToolModule,
   flushMirrorQueue,
   prepareDatabase,
   resolveStateDir,
@@ -120,8 +123,17 @@ export async function createOpenMcpApp(
     });
   }
 
+  const backups = new BackupManager({
+    db,
+    stateDir,
+    backupDir: backupDir(stateDir),
+    hookKey: config.hookSecret,
+    mirrorDir: process.env.OPEN_MCP_BACKUP_MIRROR_DIR,
+  });
+
   const registry = new McpToolRegistry();
   registry.register(createNotesToolModule(notesStore));
+  registry.register(createBackupToolModule(backups));
 
   const mcpHandler = createMcpHttpHandler({
     registry,
@@ -132,6 +144,7 @@ export async function createOpenMcpApp(
     serverVersion: "0.1.0",
     publicOrigin: config.publicUrl,
     staticToken: config.staticToken,
+    adminToken: config.adminToken,
     allowQueryToken: config.allowQueryToken,
   });
 
@@ -1231,9 +1244,94 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
   });
 
   app.get("/api/settings", async (c) => c.json({
-    settings: await notesStore.getSettings(),
+    settings: {
+      ...(await notesStore.getSettings()),
+      backupSchedule: await backups.readSchedule(),
+    },
     denylistWarning: denylistMirrorWarning(stateDir),
   }));
+
+  app.get("/api/backups", async (c) => c.json(await backups.list()));
+
+  app.post("/api/backups", async (c) => {
+    try {
+      const backup = await backups.create("manual");
+      return c.json({ backup }, 201);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Backup failed";
+      return c.json({ error: message }, 400);
+    }
+  });
+
+  app.post("/api/backups/upload", async (c) => {
+    try {
+      const contentLength = Number(c.req.header("content-length") || 0);
+      if (contentLength > BACKUP_UPLOAD_MAX_BYTES) {
+        return c.json({ error: `Backup upload exceeds the ${BACKUP_UPLOAD_MAX_BYTES} byte limit.` }, 413);
+      }
+      const contentType = c.req.header("content-type") || "";
+      let bytes: Buffer;
+      if (contentType.includes("multipart/form-data")) {
+        const body = await c.req.parseBody();
+        const file = body.file ?? body.backup;
+        if (!file || typeof file === "string") {
+          return c.json({ error: "Backup file is required." }, 400);
+        }
+        bytes = Buffer.from(await file.arrayBuffer());
+      } else {
+        bytes = Buffer.from(await c.req.arrayBuffer());
+      }
+      if (bytes.length > BACKUP_UPLOAD_MAX_BYTES) {
+        return c.json({ error: `Backup upload exceeds the ${BACKUP_UPLOAD_MAX_BYTES} byte limit.` }, 413);
+      }
+      const uploaded = await backups.upload(bytes);
+      return c.json(uploaded);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Upload failed" }, 400);
+    }
+  });
+
+  app.get("/api/backups/:id/download", async (c) => {
+    try {
+      const path = await backups.filePath(c.req.param("id"));
+      const record = await backups.find(c.req.param("id"));
+      const body = readFileSync(path);
+      return new Response(body, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Content-Disposition": `attachment; filename="${record?.filename || "backup.json"}"`,
+        },
+      });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Backup not found", code: "not_found" }, 404);
+    }
+  });
+
+  app.post("/api/backups/:id/restore", async (c) => {
+    try {
+      const dryRun = c.req.query("dry_run") === "1" || c.req.query("dry_run") === "true";
+      const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+      const result = await backups.restore(c.req.param("id"), {
+        dryRun,
+        keepKeysInactive: Boolean(body.keepKeysInactive ?? body.keep_keys_inactive),
+        revokeAllRestoredKeys: Boolean(body.revokeAllRestoredKeys ?? body.revoke_all_restored_keys),
+      });
+      return c.json(result);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Restore failed" }, 400);
+    }
+  });
+
+  app.delete("/api/backups/:id", async (c) => {
+    try {
+      const confirm = c.req.query("confirm") === "1" || c.req.query("confirm") === "true";
+      await backups.delete(c.req.param("id"), confirm);
+      return c.json({ ok: true });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "Delete failed" }, 400);
+    }
+  });
 
   app.post("/api/webhooks/revoke-grandfathered-lan-http", async (c) => {
     try {
@@ -1264,7 +1362,19 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
           ? { webhookMaxAgeMs: Number(body.webhookMaxAgeMs ?? body.webhook_max_age_ms) }
           : {}),
       });
-      return c.json({ settings });
+      const interval = body.backupInterval ?? body.backup_interval;
+      const retention = (body.backupRetention ?? body.backup_retention) as Record<string, unknown> | undefined;
+      const backupSchedule = interval !== undefined || retention
+        ? await backups.updateSchedule({
+            ...(interval !== undefined ? { interval: String(interval) as "off" | "hourly" | "daily" } : {}),
+            ...(retention ? { retention: {
+              scheduled: Number(retention.scheduled),
+              manual: Number(retention.manual),
+              pre_restore: Number(retention.pre_restore ?? retention.preRestore),
+            } } : {}),
+          })
+        : await backups.readSchedule();
+      return c.json({ settings: { ...settings, backupSchedule } });
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : "Failed to update settings" }, 400);
     }
@@ -1325,6 +1435,13 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
     mirrorTimer.unref();
   }
 
+  const backupTimer = setInterval(() => {
+    void backups.runScheduledIfDue().catch(() => undefined);
+  }, 60_000);
+  if (typeof backupTimer === "object" && "unref" in backupTimer) {
+    backupTimer.unref();
+  }
+
   return {
     app,
     db,
@@ -1336,6 +1453,7 @@ ${adminSecret || adminLocked ? '<label>Admin Password<input type="password" name
     async close() {
       if (sweepTimer) clearInterval(sweepTimer);
       if (mirrorTimer) clearInterval(mirrorTimer);
+      clearInterval(backupTimer);
       await notesStore.close();
       await db.close();
     },

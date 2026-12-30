@@ -1,0 +1,112 @@
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  BackupManager,
+  CORE_MIGRATIONS,
+  createDbClient,
+  prepareDatabase,
+  type DbClient,
+} from "../src/index.js";
+
+const HOOK = "unit-test-secret-encryption-key-2026";
+
+async function openManager(mirrorDir?: string): Promise<{
+  db: DbClient;
+  manager: BackupManager;
+  stateDir: string;
+  backupDir: string;
+}> {
+  const stateDir = mkdtempSync(join(tmpdir(), "omcp-ret-"));
+  const backupDir = join(stateDir, "backups");
+  const db = await createDbClient({ pgliteDataDir: join(stateDir, "db") });
+  await prepareDatabase({
+    db,
+    migrations: CORE_MIGRATIONS,
+    stateDir,
+    backupDir,
+    hookKey: HOOK,
+  });
+  await db.exec(`
+    create table if not exists board_settings (
+      key text primary key,
+      value text not null,
+      updated_at timestamptz not null default now()
+    );
+  `);
+  const manager = new BackupManager({ db, stateDir, backupDir, hookKey: HOOK, mirrorDir });
+  return { db, manager, stateDir, backupDir };
+}
+
+async function pause(): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, 5));
+}
+
+describe("backup scheduler and retention", () => {
+  const opened: DbClient[] = [];
+  afterEach(async () => {
+    while (opened.length) await opened.pop()?.close();
+  });
+
+  it("creates a scheduled backup when the daily interval is due", async () => {
+    const { db, manager } = await openManager();
+    opened.push(db);
+    const created = await manager.runScheduledIfDue();
+    expect(created?.reason).toBe("scheduled");
+    const listed = await manager.list();
+    expect(listed.backups.some((row) => row.reason === "scheduled" && row.status === "ok")).toBe(true);
+    expect(await manager.runScheduledIfDue()).toBeNull();
+  });
+
+  it("keeps the newest scheduled and manual backups and never prunes protected backups", async () => {
+    const { db, manager } = await openManager();
+    opened.push(db);
+    await manager.updateSchedule({
+      interval: "off",
+      retention: { scheduled: 2, manual: 2, pre_restore: 1 },
+    });
+    for (let i = 0; i < 3; i++) {
+      await manager.create("manual");
+      await pause();
+    }
+    for (let i = 0; i < 3; i++) {
+      await manager.create("scheduled");
+      await pause();
+    }
+    await manager.create("pre_restore");
+    await pause();
+    await manager.create("pre_restore");
+    await pause();
+    const protectedReset = await manager.create("pre_reset");
+    await pause();
+    await manager.create("pre_reset");
+    await pause();
+    const protectedMigration = await manager.create("pre_migration");
+    await manager.applyRetention();
+    const listed = await manager.list();
+    const ok = listed.backups.filter((row) => row.status === "ok");
+    expect(ok.filter((row) => row.reason === "manual")).toHaveLength(2);
+    expect(ok.filter((row) => row.reason === "scheduled")).toHaveLength(2);
+    expect(ok.filter((row) => row.reason === "pre_restore")).toHaveLength(1);
+    expect(ok.filter((row) => row.reason === "pre_reset").length).toBeGreaterThanOrEqual(2);
+    expect(ok.some((row) => row.id === protectedReset.id)).toBe(true);
+    expect(ok.some((row) => row.id === protectedMigration.id)).toBe(true);
+    await expect(manager.delete(protectedReset.id, false)).rejects.toThrow("Delete protected backup");
+    expect((await manager.find(protectedReset.id))?.id).toBe(protectedReset.id);
+  });
+
+  it("keeps the local backup and records a mirror warning when the mirror write fails", async () => {
+    const blocked = join(mkdtempSync(join(tmpdir(), "omcp-mirror-block-")), "not-a-dir");
+    writeFileSync(blocked, "nope");
+    const { db, manager } = await openManager(blocked);
+    opened.push(db);
+    const created = await manager.create("manual");
+    expect(created.status).toBe("ok");
+    expect(created.filename).toBeTruthy();
+    const listed = await manager.list();
+    expect(listed.mirror.configured).toBe(true);
+    expect(listed.mirror.warning.length).toBeGreaterThan(0);
+    expect(listed.backups.some((row) => row.id === created.id && row.status === "ok")).toBe(true);
+  });
+});

@@ -76,4 +76,24 @@ export const CORE_MIGRATIONS: DbMigration[] = [
       create index if not exists mcp_keys_member_id_idx on mcp_keys (member_id);
     `,
   },
+  {
+    id: "core_0007_backup_catalog",
+    sql: `
+      create table if not exists backup_catalog (
+        id text primary key,
+        file_name text not null default '',
+        scope text not null default 'board',
+        space_id text not null default '',
+        reason text not null,
+        status text not null default 'ok',
+        byte_size integer not null default 0,
+        protected boolean not null default false,
+        created_at timestamptz not null default now(),
+        error text not null default ''
+      );
+
+      create index if not exists backup_catalog_created_idx on backup_catalog (created_at desc);
+      create index if not exists backup_catalog_reason_idx on backup_catalog (reason, scope, space_id, created_at desc);
+    `,
+  },
 ];

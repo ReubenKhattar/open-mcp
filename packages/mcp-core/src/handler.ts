@@ -25,6 +25,7 @@ export interface McpHandlerOptions {
   serverVersion?: string;
   publicOrigin?: string;
   staticToken?: string;
+  adminToken?: string;
   allowQueryToken?: boolean;
 }
 
@@ -94,6 +95,10 @@ export function createMcpHttpHandler(options: McpHandlerOptions) {
 
   async function resolveIdentity(token: string | null): Promise<McpAuthIdentity | null> {
     if (!token) return null;
+
+    if (options.adminToken?.trim() && timingSafeEqualStr(token, options.adminToken.trim())) {
+      return { kind: "admin_token", id: "admin", label: "admin-token" };
+    }
 
     if (options.staticToken?.trim() && timingSafeEqualStr(token, options.staticToken.trim())) {
       return { kind: "static_token", id: "static", label: "static-token" };
