@@ -44,7 +44,7 @@ import {
 import { AdminAuthLimiter, adminClientIp, socketRemoteAddress } from "./admin-rate-limit.js";
 import { loadConfig, type ServerConfig } from "./config.js";
 import { ChangeBus } from "./events.js";
-import { DEFAULT_SPACE_NAME, cancelDeliveriesForReset, resetBoardSpace } from "./board-reset.js";
+import { BOARD_RESET_CONFIRM, DEFAULT_SPACE_NAME, cancelDeliveriesForReset, resetBoardSpace, resetWholeBoard } from "./board-reset.js";
 import { runConnectTest } from "./connect-test.js";
 import { ensureFirstRunState, readFirstRunState, updateFirstRunState } from "./first-run.js";
 import { blocksOpenAdminFallback, presentedWellFormedOmcpBearer } from "./open-admin-credentials.js";
@@ -54,6 +54,8 @@ import {
   cookieShouldBeSecure,
   hasRegisteredPublicHost,
   hostnameFromUrl,
+  parseAllowedHostInput,
+  stripHostPort,
   isLocalRequest,
   isLoopbackAddress,
   originAllowed,
@@ -150,6 +152,9 @@ export async function createOpenMcpApp(
   const notesBeforeSeed = await notesStore.listAllNotes(true);
   const adminStore = new AdminStore(db);
   await registerAllowedHostFromUrl(adminStore, config.publicUrl);
+  if (["1", "true", "yes", "on"].includes(String(process.env.OPEN_MCP_RESET_ALLOWED_HOSTS ?? "").trim().toLowerCase())) {
+    await adminStore.clearAllowedHosts();
+  }
   await ensureInstallMarkers(adminStore, await boardHasExistingData(db));
   await ensureFirstRunState(db, {
     hadBoardData: membersBeforeSeed.length > 0 || notesBeforeSeed.length > 0,
@@ -316,13 +321,61 @@ export async function createOpenMcpApp(
     return bearer || (c.req.header("x-admin-token") ?? "");
   }
 
+  function presentedApiKeyToken(c: AdminContext): string {
+    const presented = machineCredential(c);
+    if (presented.startsWith("omcp_")) return presented;
+    const headerKey = (c.req.header("x-api-key") ?? "").trim();
+    if (headerKey.startsWith("omcp_")) return headerKey;
+    return "";
+  }
+
   function machineAuthorized(c: AdminContext): boolean {
     const presented = machineCredential(c);
     if (!presented) return false;
+    if (presented.startsWith("omcp_")) return false;
     if (config.adminToken && secretsMatch(presented, config.adminToken)) return true;
     // Existing installs and tests still send ADMIN_PASSWORD as a machine bearer.
     if (!hasUiPassword && config.adminPassword && secretsMatch(presented, config.adminPassword)) return true;
     return false;
+  }
+
+  function apiKeyFrom(c: AdminContext): { id: string; memberId: string | null; spaceId: string } | undefined {
+    return (c as unknown as { get: (key: string) => unknown }).get("apiKey") as
+      | { id: string; memberId: string | null; spaceId: string }
+      | undefined;
+  }
+
+  function isKeyRecordRoute(method: string, path: string): boolean {
+    const verb = method.toUpperCase();
+    if (path === "/api/events" || path === "/api/changes" || path === "/api/settings") return verb === "GET";
+    if (path === "/api/directory" || path === "/api/groups" || path === "/api/projects" || path === "/api/labels") {
+      return verb === "GET";
+    }
+    if (path.startsWith("/api/groups/") && path.endsWith("/members")) return verb === "GET";
+    if (path === "/api/board" || path.startsWith("/api/board/")) {
+      if (path === "/api/board/export" || path === "/api/board/import" || path === "/api/board/reset") return false;
+      if (path === "/api/board/sweep-overdue") return false;
+      return verb === "GET" || verb === "POST" || verb === "PATCH";
+    }
+    return false;
+  }
+
+  async function actorOverrideDenied(
+    c: AdminContext,
+    body: Record<string, unknown>,
+  ): Promise<Response | null> {
+    const key = apiKeyFrom(c);
+    if (!key?.memberId) return null;
+    const actorId = String(body.actorId ?? body.actor_id ?? "").trim();
+    const actorHandle = String(body.actorHandle ?? body.actor_handle ?? "").trim();
+    const actor = String(body.actor ?? "").trim();
+    if (!actorId && !actorHandle && !actor) return null;
+    const member = await notesStore.findMember(actorId || actorHandle || actor);
+    if (member?.id === key.memberId) return null;
+    return c.json({
+      error: "This key cannot act as another member.",
+      code: "actor_override_forbidden",
+    }, 403);
   }
 
   function notFound(c: Parameters<Parameters<Hono["use"]>[1]>[0]) {
@@ -351,6 +404,7 @@ export async function createOpenMcpApp(
     // Credential-like material never falls back to open admin.
     if (blocksOpenAdminFallback(c.req.raw)) return false;
     if (presentedWellFormedOmcpBearer(c.req.header("authorization"))) return false;
+    if (presentedApiKeyToken(c)) return false;
     if (insecureOpenAdminActive()) return true;
     if (machineCredential(c)) {
       // A presented machine credential must be valid. Do not fall through to the cookie.
@@ -418,6 +472,30 @@ export async function createOpenMcpApp(
 
   const app = new Hono();
 
+  const CONTENT_SECURITY_POLICY = [
+    "default-src 'self'",
+    "script-src 'self'",
+    "style-src 'self'",
+    "img-src 'self' data:",
+    "font-src 'self'",
+    "connect-src 'self'",
+    "worker-src 'self'",
+    "manifest-src 'self'",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+  ].join("; ");
+
+  app.use("*", async (c, next) => {
+    await next();
+    c.header("Content-Security-Policy", CONTENT_SECURITY_POLICY);
+    c.header("X-Content-Type-Options", "nosniff");
+    c.header("Referrer-Policy", "no-referrer");
+    c.header("X-Frame-Options", "DENY");
+    c.header("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+  });
+
   app.use("*", async (c, next) => {
     await refreshAdminState();
     const host = currentHost(c);
@@ -453,6 +531,11 @@ export async function createOpenMcpApp(
     // Skip Origin only for a verified machine credential with no session cookie.
     // A dummy Authorization header must not bypass CSRF on a cookie session.
     if (machineAuthorized(c) && !cookieSession) {
+      await next();
+      return;
+    }
+    const presentedKey = presentedApiKeyToken(c);
+    if (presentedKey && !cookieSession && await keyStore.verifyToken(presentedKey)) {
       await next();
       return;
     }
@@ -528,11 +611,7 @@ export async function createOpenMcpApp(
 
     const html = `<!doctype html>
 <html><head><meta charset="utf-8"><title>Authorize ${escapeHtml(config.serverName)}</title>
-<style>body{font-family:system-ui,sans-serif;max-width:440px;margin:4rem auto;padding:1.5rem;background:#0f172a;color:#e2e8f0}
-.card{background:#1e293b;border:1px solid #334155;border-radius:12px;padding:1.5rem}
-input,button{width:100%;padding:0.65rem;border-radius:8px;margin-top:0.75rem;box-sizing:border-box}
-input{background:#0f172a;color:#f8fafc;border:1px solid #475569}
-button{background:#2563eb;color:#fff;border:none;font-weight:600;cursor:pointer}</style></head>
+<link rel="stylesheet" href="/oauth-consent.css"></head>
 <body><div class="card">
 <h2>Authorize MCP Client</h2>
 <p><strong>${escapeHtml(client.clientName || client.clientId)}</strong> wants access to <code>${escapeHtml(config.serverName)}</code>.</p>
@@ -845,6 +924,17 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       await next();
       return;
     }
+    const presented = presentedApiKeyToken(c);
+    if (presented) {
+      const key = await keyStore.verifyToken(presented);
+      if (!key) return c.json({ error: "Unauthorized" }, 401);
+      if (!isKeyRecordRoute(c.req.method, path)) {
+        return c.json({ error: "This action requires admin.", code: "admin_required" }, 403);
+      }
+      (c as unknown as { set: (k: string, v: unknown) => void }).set("apiKey", key);
+      await next();
+      return;
+    }
     if (!adminLockedNow() && presentedAdminCredential(c)) {
       const ip = clientIp(c);
       if (loginLimiter.isLimited(ip)) {
@@ -872,35 +962,6 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
     });
   });
 
-  app.get("/api/sessions", async (c) => {
-    const sessions = await adminStore.listSessions();
-    const current = await sessionFromRequest(c);
-    return c.json({
-      sessions: sessions.map((session) => ({
-        ...session,
-        current: session.id === current?.id,
-      })),
-    });
-  });
-
-  app.delete("/api/sessions", async (c) => {
-    await adminStore.deleteAllSessions();
-    deleteCookie(c, "omcp_admin", { path: "/" });
-    await adminStore.recordAudit({
-      actorType: "admin_session",
-      actorLabel: "admin",
-      action: "logout",
-      entityType: "session",
-      summary: "Admin signed out every device.",
-    });
-    return c.json({ ok: true });
-  });
-
-  app.delete("/api/sessions/:id", async (c) => {
-    await adminStore.deleteSessionById(c.req.param("id"));
-    return c.json({ ok: true });
-  });
-
   // PR 8 removes the default-Space adapter. Space-scoped admin calls require X-Open-MCP-Space.
   app.use("/api/*", async (c, next) => {
     const path = c.req.path;
@@ -908,10 +969,26 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       await next();
       return;
     }
-    const header = c.req.header("x-open-mcp-space")?.trim() || "";
+    // Board reset is install-wide and must not require a Space header.
+    // Space export/reset still read X-Open-MCP-Space inside the handler.
+    if (path === "/api/board/reset" || path === "/api/board/export") {
+      await next();
+      return;
+    }
+    const key = apiKeyFrom(c);
+    const header = key?.spaceId || c.req.header("x-open-mcp-space")?.trim() || "";
     if (!header) return c.json({ error: "Space required.", code: "space_required" }, 400);
     if (header === "board") {
       return c.json({ error: "not_found", code: "not_found" }, 404);
+    }
+    if (key?.spaceId) {
+      const requested = c.req.header("x-open-mcp-space")?.trim() || "";
+      if (requested && requested !== "board") {
+        const requestedSpace = await resolveSpaceRef(db, requested);
+        if (!requestedSpace || requestedSpace.id !== key.spaceId) {
+          return c.json({ error: "not_found", code: "not_found" }, 404);
+        }
+      }
     }
     return runWithSpaceLookupCache(async () => {
       const space = await resolveSpaceRef(db, header);
@@ -1009,22 +1086,6 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
     }
   });
 
-  app.use("/api/*", async (c, next) => {
-    await next();
-    const method = c.req.method.toUpperCase();
-    if (method === "GET" || method === "HEAD" || method === "OPTIONS") return;
-    if (!insecureOpenAdminActive()) return;
-    if (c.res.status >= 400) return;
-    await adminStore.recordAudit({
-      actorType: "admin_session",
-      actorLabel: "open-admin",
-      action: "open_admin_mutation",
-      entityType: "http",
-      entityId: c.req.path,
-      summary: `Open-admin ${method} ${c.req.path}`,
-    });
-  });
-
   app.get("/api/sessions", async (c) => {
     const sessions = await adminStore.listSessions();
     const current = await sessionFromRequest(c);
@@ -1055,7 +1116,8 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
   });
 
   app.get("/api/events", async (c) => {
-    const requested = c.req.header("x-open-mcp-space")?.trim() || "";
+    const key = apiKeyFrom(c);
+    const requested = key?.spaceId || c.req.header("x-open-mcp-space")?.trim() || "";
     if (!requested) return c.json({ error: "Space required.", code: "space_required" }, 400);
     const space = await resolveSpaceRef(db, requested);
     if (!space) return c.json({ error: "not_found", code: "not_found" }, 404);
@@ -1121,28 +1183,20 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
     try {
       const body = (await c.req.json().catch(() => ({}))) as { scope?: string; confirm?: string };
       const scope = body.scope === "board" ? "board" : "space";
-      const spaceHeader = c.req.header("x-open-mcp-space")?.trim() ?? "";
-      if (scope === "space" && !spaceHeader) {
-        return c.json({ error: "Space required.", code: "space_required" }, 400);
-      }
-      const spaceId = spaceHeader || DEFAULT_SPACE_ID;
-      if (scope === "space" && spaceId !== DEFAULT_SPACE_ID && spaceId !== "default") {
-        return c.json({ error: "Unknown Space.", code: "space_not_found" }, 404);
-      }
-      const expected = scope === "board" ? "RESET" : DEFAULT_SPACE_NAME;
-      if (String(body.confirm ?? "") !== expected) {
-        return c.json({ error: `Type ${expected} to confirm the reset.`, code: "confirm_required" }, 400);
-      }
-      const result = await resetBoardSpace({
-        db,
-        notesStore,
-        stateDir,
-        hookKey: config.hookSecret,
-        spaceId: DEFAULT_SPACE_ID,
-        ownerName: process.env.OPEN_MCP_OWNER_NAME?.trim() || "Owner",
-        ownerHandle: process.env.OPEN_MCP_OWNER_HANDLE?.trim() || undefined,
-      });
+      const ownerName = process.env.OPEN_MCP_OWNER_NAME?.trim() || "Owner";
+      const ownerHandle = process.env.OPEN_MCP_OWNER_HANDLE?.trim() || undefined;
       if (scope === "board") {
+        if (String(body.confirm ?? "") !== BOARD_RESET_CONFIRM) {
+          return c.json({ error: `Type ${BOARD_RESET_CONFIRM} to confirm the reset.`, code: "confirm_required" }, 400);
+        }
+        const result = await resetWholeBoard({
+          db,
+          notesStore,
+          stateDir,
+          hookKey: config.hookSecret,
+          ownerName,
+          ownerHandle,
+        });
         await adminStore.setSetting("first_run", JSON.stringify({
           status: "in_progress",
           step: "password",
@@ -1150,17 +1204,50 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
           keyId: null,
           updatedAt: new Date().toISOString(),
         }));
+        await adminStore.recordAudit({
+          spaceId: "board",
+          actorType: "admin_session",
+          actorLabel: "admin",
+          action: "board_reset",
+          entityType: "space",
+          entityId: "board",
+          summary: "Board reset completed.",
+        });
+        return c.json({ ok: true, scope, backup: result.backupName });
       }
+
+      const spaceHeader = c.req.header("x-open-mcp-space")?.trim() ?? "";
+      if (!spaceHeader) {
+        return c.json({ error: "Space required.", code: "space_required" }, 400);
+      }
+      if (spaceHeader === "board") {
+        return c.json({ error: "not_found", code: "not_found" }, 404);
+      }
+      const space = await resolveSpaceRef(db, spaceHeader);
+      if (!space) return c.json({ error: "not_found", code: "not_found" }, 404);
+      const expected = space.name || DEFAULT_SPACE_NAME;
+      if (String(body.confirm ?? "") !== expected) {
+        return c.json({ error: `Type ${expected} to confirm the reset.`, code: "confirm_required" }, 400);
+      }
+      const result = await runWithSpace(space.id, () => resetBoardSpace({
+        db,
+        notesStore,
+        stateDir,
+        hookKey: config.hookSecret,
+        spaceId: space.id,
+        ownerName,
+        ownerHandle,
+      }));
       await adminStore.recordAudit({
         spaceId: "board",
         actorType: "admin_session",
         actorLabel: "admin",
-        action: scope === "board" ? "board_reset" : "space_reset",
+        action: "space_reset",
         entityType: "space",
-        entityId: scope === "board" ? "board" : DEFAULT_SPACE_ID,
-        summary: scope === "board" ? "Board reset completed." : `Space ${DEFAULT_SPACE_NAME} reset completed.`,
+        entityId: space.id,
+        summary: `Space ${space.name} reset completed.`,
       });
-      return c.json({ ok: true, scope, spaceId: DEFAULT_SPACE_ID, backupPath: result.backupPath });
+      return c.json({ ok: true, scope, spaceId: space.id, backup: result.backupName });
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : "Reset failed" }, 400);
     }
@@ -1213,6 +1300,12 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
     try {
       const id = c.req.param("id");
       const body = (await c.req.json()) as Record<string, unknown>;
+      const denied = await actorOverrideDenied(c, body);
+      if (denied) return denied;
+      const key = apiKeyFrom(c);
+      if (key?.memberId && !body.actorId && !body.actor_id && !body.actor) {
+        body.actor_id = key.memberId;
+      }
       const current = await notesStore.getNoteById(id);
       const requestedVersion = typeof body.version === "number" ? body.version : undefined;
       const currentVersion = current
@@ -1317,8 +1410,41 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
   });
 
   app.get("/api/board/export", async (c) => {
-    const payload = await notesStore.exportBoard();
-    return c.json(payload);
+    const scope = c.req.query("scope") === "board" ? "board" : "space";
+    if (scope === "board") {
+      const spaces = await listSpaces(db);
+      const exported = [];
+      for (const space of spaces) {
+        const payload = await runWithSpace(space.id, () => notesStore.exportBoard());
+        exported.push({ spaceId: space.id, spaceSlug: space.slug, name: space.name, ...payload });
+      }
+      const body = {
+        version: 2,
+        exportedAt: new Date().toISOString(),
+        scope: "board",
+        spaces: exported,
+      };
+      return new Response(JSON.stringify(body), {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Content-Disposition": 'attachment; filename="board-export.json"',
+        },
+      });
+    }
+    const spaceHeader = c.req.header("x-open-mcp-space")?.trim() ?? "";
+    if (!spaceHeader) return c.json({ error: "Space required.", code: "space_required" }, 400);
+    if (spaceHeader === "board") return c.json({ error: "not_found", code: "not_found" }, 404);
+    const space = await resolveSpaceRef(db, spaceHeader);
+    if (!space) return c.json({ error: "not_found", code: "not_found" }, 404);
+    const payload = await runWithSpace(space.id, () => notesStore.exportBoard());
+    return new Response(JSON.stringify({ ...payload, scope: "space", spaceId: space.id, spaceSlug: space.slug }), {
+      status: 200,
+      headers: {
+        "Content-Type": "application/json; charset=utf-8",
+        "Content-Disposition": `attachment; filename="space-${space.slug}-export.json"`,
+      },
+    });
   });
 
   app.post("/api/board/import", async (c) => {
@@ -1372,6 +1498,12 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
   app.post("/api/board/bulk", async (c) => {
     try {
       const body = (await c.req.json()) as Record<string, unknown>;
+      const denied = await actorOverrideDenied(c, body);
+      if (denied) return denied;
+      const key = apiKeyFrom(c);
+      if (key?.memberId && !body.actorId && !body.actor_id && !body.actor) {
+        body.actor_id = key.memberId;
+      }
       const ids = Array.isArray(body.ids) ? body.ids.map(String) : [];
       const notes = await notesStore.bulkUpdate(ids, {
         assignedToId: body.assignedToId !== undefined ? String(body.assignedToId ?? "") : body.assigned_to_id !== undefined ? String(body.assigned_to_id ?? "") : undefined,
@@ -1495,6 +1627,12 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
   app.post("/api/board/:id/comment", async (c) => {
     try {
       const body = (await c.req.json()) as Record<string, unknown>;
+      const denied = await actorOverrideDenied(c, body);
+      if (denied) return denied;
+      const key = apiKeyFrom(c);
+      if (key?.memberId && !body.actorId && !body.actor_id && !body.actor) {
+        body.actor_id = key.memberId;
+      }
       const note = await notesStore.appendToNote(c.req.param("id"), String(body.comment ?? body.text ?? ""), {
         actorId: body.actorId ? String(body.actorId) : body.actor_id ? String(body.actor_id) : undefined,
         actor: body.actor ? String(body.actor) : undefined,
@@ -2018,8 +2156,32 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
     try {
       const body = (await c.req.json()) as { host?: string; url?: string; confirm?: boolean };
       if (body.confirm !== true) return c.json({ error: "Confirm the host before registering it.", code: "confirm_required" }, 400);
-      const parsed = hostnameFromUrl(body.url || body.host);
-      if (!parsed?.host) return c.json({ error: "Host is required." }, 400);
+      const parsed = parseAllowedHostInput(body.url || body.host);
+      if ("error" in parsed) return c.json({ error: parsed.error, code: "invalid_host" }, 400);
+      const requestHost = stripHostPort(currentHost(c));
+      const originHeader = c.req.header("origin") ?? "";
+      let originHost = "";
+      let originHttps: boolean | undefined;
+      try {
+        if (originHeader) {
+          const originUrl = new URL(originHeader);
+          originHost = originUrl.hostname.toLowerCase();
+          originHttps = originUrl.protocol === "https:";
+        }
+      } catch {
+        originHost = "";
+      }
+      const currentListed = allowedOriginForHost(currentHost(c), allowedOrigins);
+      const requestHttps = currentListed?.https ?? originHttps;
+      if (
+        (parsed.host === requestHost && requestHttps !== undefined && parsed.https !== requestHttps) ||
+        (originHost && parsed.host === originHost && originHttps !== undefined && parsed.https !== originHttps)
+      ) {
+        return c.json({
+          error: "Refusing to change the http/https scheme of the host serving this request. That change would lock out same-origin writes, including the write that would undo it.",
+          code: "host_scheme_conflict",
+        }, 409);
+      }
       await adminStore.registerAllowedHost(parsed.host, parsed.https);
       await refreshAdminState();
       await adminStore.recordAudit({
@@ -2107,6 +2269,17 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
     }
   });
 
+  app.get("/oauth-consent.css", (c) => {
+    const candidates = [
+      resolve(process.cwd(), "public/oauth-consent.css"),
+      resolve(process.cwd(), "dist/client/oauth-consent.css"),
+      resolve(process.cwd(), "apps/server/public/oauth-consent.css"),
+    ];
+    const file = candidates.find((path) => existsSync(path));
+    if (!file) return c.text("Not found", 404);
+    return c.body(readFileSync(file), 200, { "Content-Type": "text/css; charset=utf-8" });
+  });
+
   // ---- Static Client UI (built Vite SPA) ----
   const clientDistDir = overrides.clientDistDir ?? resolve(process.cwd(), "dist/client");
   if (existsSync(clientDistDir)) {
@@ -2126,13 +2299,20 @@ ${passwordConfigured() || adminLockedNow() ? '<label>Admin Password<input type="
       const content = readFileSync(target);
       return new Response(content, {
         status: 200,
-        headers: { "Content-Type": MIME_TYPES[ext] ?? "application/octet-stream" },
+        headers: {
+          "Content-Type": MIME_TYPES[ext] ?? "application/octet-stream",
+          "Content-Security-Policy": CONTENT_SECURITY_POLICY,
+          "X-Content-Type-Options": "nosniff",
+          "Referrer-Policy": "no-referrer",
+          "X-Frame-Options": "DENY",
+          "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+        },
       });
     });
   } else {
     app.get("/", (c) =>
       c.html(
-        `<!doctype html><html><body style="font-family:system-ui;padding:2rem"><h1>${escapeHtml(config.serverName)}</h1><p>MCP endpoint is live at <code>/mcp</code>. Build the web UI with <code>pnpm build</code> or run Vite dev server.</p></body></html>`,
+        `<!doctype html><html><head><link rel="stylesheet" href="/oauth-consent.css"></head><body class="fallback"><h1>${escapeHtml(config.serverName)}</h1><p>MCP endpoint is live at <code>/mcp</code>. Build the web UI with <code>pnpm build</code> or run Vite dev server.</p></body></html>`,
       ),
     );
   }
